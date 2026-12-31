@@ -219,6 +219,18 @@ describe('P0 #1 & P1 #9 Security hardening & bot validation', () => {
         expect(okRes.result.content).toBe('safe content');
       }
 
+      // Allowed: file inside current daemon workspace / repo root (e.g. package.json)
+      const workspaceFileRes = await callRpc<{ content: string; name: string }>(
+        base,
+        daemon.authToken,
+        'preview.readFile',
+        { path: path.join(process.cwd(), 'package.json') },
+      );
+      expect('result' in workspaceFileRes).toBe(true);
+      if ('result' in workspaceFileRes) {
+        expect(workspaceFileRes.result.name).toBe('package.json');
+      }
+
       // Blocked: /etc/hosts without baseDir
       const etcRes = await callRpc(base, daemon.authToken, 'preview.readFile', {
         path: '/etc/hosts',

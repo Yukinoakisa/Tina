@@ -5,8 +5,10 @@ import { TinaError } from '@tina/core';
 import type { DaemonConfig } from './config.js';
 import { RpcRouter } from './rpc/router.js';
 import {
+  getGitRepoRoot,
   readPreviewDiff,
   readPreviewFile,
+  resolveRealPathSafe,
   type PreviewAccessPolicy,
 } from './services/preview.js';
 import {
@@ -65,6 +67,27 @@ export class TinaDaemon {
       path.join(os.tmpdir(), 'tina-attachments'),
     ]);
     const allowedFiles = new Set<string>();
+
+    // Allow current Daemon workspace / Git repository root (excluding overly broad system/home/tmp roots)
+    const isSafeWorkspaceRoot = async (candidate: string): Promise<boolean> => {
+      const real = await resolveRealPathSafe(candidate);
+      const parsed = path.parse(real);
+      if (real === parsed.root) return false;
+      const realHome = await resolveRealPathSafe(os.homedir());
+      if (real === realHome) return false;
+      const realTmp = await resolveRealPathSafe(os.tmpdir());
+      if (real === realTmp) return false;
+      return true;
+    };
+
+    const daemonCwd = process.cwd();
+    if (await isSafeWorkspaceRoot(daemonCwd)) {
+      allowedRoots.add(daemonCwd);
+    }
+    const repoRoot = await getGitRepoRoot(daemonCwd);
+    if (repoRoot && (await isSafeWorkspaceRoot(repoRoot))) {
+      allowedRoots.add(repoRoot);
+    }
 
     for (const project of store.listProjects()) {
       if (project.rootPath) allowedRoots.add(project.rootPath);

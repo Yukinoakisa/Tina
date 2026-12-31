@@ -16,6 +16,7 @@ import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@
 import { extractPreviewChips } from '../lib/content-parser.js';
 import { useImeGuard } from '../lib/ime-guard.js';
 import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
+import { MarkdownContent } from './MarkdownContent.js';
 import { QueuedMessagesCard } from './QueuedMessagesCard.js';
 import {
   LiveTurnActivity,
@@ -65,6 +66,7 @@ function statusBadge(status: ItemStatus): { label: string; className: string } {
  */
 export function RightItemsPane() {
   const {
+    theme,
     projects,
     items,
     approvals,
@@ -368,13 +370,22 @@ export function RightItemsPane() {
                 {turn.content && (
                   <div
                     data-role={turn.role}
-                    className={`max-w-[88%] min-w-0 rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
+                    className={
                       isUser
-                        ? 'rounded-br-[4px] bg-[var(--bg-bubble-user)] text-ink'
-                        : 'rounded-bl-[4px] bg-[var(--bg-bubble-ai)] text-ink shadow-[var(--shadow-card)]'
-                    }`}
+                        ? 'max-w-[88%] min-w-0 rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]'
+                        : 'w-full max-w-[92%] min-w-0 overflow-hidden rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-ink shadow-[var(--shadow-card)]'
+                    }
                   >
-                    {turn.content}
+                    {isUser ? (
+                      turn.content
+                    ) : (
+                      <MarkdownContent
+                        content={turn.content}
+                        theme={theme}
+                        sessionId={effectiveItemSessionId ?? undefined}
+                        compact
+                      />
+                    )}
                   </div>
                 )}
 
@@ -436,8 +447,14 @@ export function RightItemsPane() {
                 />
               </div>
               {activeItemStreaming.text && (
-                <div className="max-w-[88%] min-w-0 rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                  {activeItemStreaming.text}
+                <div className="w-full max-w-[92%] min-w-0 overflow-hidden rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-ink shadow-[var(--shadow-card)]">
+                  <MarkdownContent
+                    content={activeItemStreaming.text}
+                    isAnimating
+                    theme={theme}
+                    sessionId={effectiveItemSessionId ?? undefined}
+                    compact
+                  />
                 </div>
               )}
             </div>

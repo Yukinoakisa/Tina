@@ -1,6 +1,17 @@
-import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type MouseEvent,
+} from 'react';
 import {
   Streamdown,
+  defaultRehypePlugins,
   extractTableDataFromElement,
   tableDataToCSV,
   tableDataToMarkdown,
@@ -21,6 +32,7 @@ import {
 } from 'shiki';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 import type { ThemeMode } from '@tina/core';
+import { useOptionalTinaStore } from '../store/useTinaStore.js';
 
 const LIGHT_SHIKI_THEME = 'github-light-default';
 const DARK_SHIKI_THEME = 'github-dark-default';
@@ -334,7 +346,227 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
   );
 }
 
+const MarkdownSessionContext = createContext<string | undefined>(undefined);
+
+/**
+ * Converts a `file://` (or internal `tina-file://` passthrough) URL (including
+ * URL-encoded UTF-8 / CJK paths and optional `#L10-L20` line-range fragments)
+ * into a local filesystem path.
+ */
+export function parseFileUrlToLocalPath(href: string | undefined | null): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!/^(?:file|tina-file):\/\//i.test(trimmed)) return null;
+  const normalizedHref = trimmed.replace(/^tina-file:\/\//i, 'file://');
+
+  const decodeSafe = (value: string): string => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+
+  try {
+    const parsed = new URL(normalizedHref);
+    if (parsed.protocol !== 'file:') return null;
+    const rawPath =
+      parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost'
+        ? `/${parsed.hostname}${parsed.pathname}`
+        : parsed.pathname;
+    let decoded = decodeSafe(rawPath);
+    if (/^\/[a-zA-Z]:\//.test(decoded)) {
+      decoded = decoded.slice(1);
+    }
+    return decoded || null;
+  } catch {
+    const withoutScheme = normalizedHref
+      .replace(/^file:\/\/(?:localhost)?/i, '')
+      .replace(/[?#].*$/, '');
+    let decoded = decodeSafe(withoutScheme);
+    if (/^\/[a-zA-Z]:\//.test(decoded)) {
+      decoded = decoded.slice(1);
+    }
+    return decoded || null;
+  }
+}
+
+/**
+ * Converts an absolute local file path into a standards-compliant `file://` URL.
+ */
+export function toLocalFileUrl(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;
+  return `file://${encodeURI(prefixed)}`;
+}
+
+/**
+ * Opens an external URL (`http://`, `https://`, or local `.html` `file://`) in
+ * the system default browser via Electron's `window.tina.openExternal` bridge,
+ * falling back to `window.open` in browser mode.
+ */
+export function openExternalUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  if (window.tina?.openExternal) {
+    void window.tina.openExternal(url);
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+type AnchorProps = ComponentProps<'a'> & { node?: unknown };
+
+function MarkdownLink({
+  href,
+  children,
+  className,
+  node: _node,
+  onClick,
+  ...rest
+}: AnchorProps) {
+  const store = useOptionalTinaStore();
+  const contextSessionId = useContext(MarkdownSessionContext);
+  const effectiveSessionId = contextSessionId ?? store?.activeSessionId ?? undefined;
+
+  if (!href || href === 'streamdown:incomplete-link') {
+    return (
+      <a
+        href={href}
+        onClick={(e) => {
+          e.preventDefault();
+          onClick?.(e);
+        }}
+        className={className}
+        {...rest}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  const localFilePath = parseFileUrlToLocalPath(href);
+  if (localFilePath) {
+    const displayHref = href.trim().replace(/^tina-file:\/\//i, 'file://');
+    const fileName =
+      localFilePath.split(/[\\/]/).filter(Boolean).pop() ?? localFilePath;
+    const handleFileClick = (e: MouseEvent<HTMLAnchorElement>) => {
+      e.preventDefault();
+      onClick?.(e);
+      store?.openPreview({
+        kind: 'file',
+        path: localFilePath,
+        sessionId: effectiveSessionId,
+        title: fileName,
+      });
+    };
+    return (
+      <a
+        href={displayHref}
+        data-link-kind="file"
+        data-file-path={localFilePath}
+        title={localFilePath}
+        onClick={handleFileClick}
+        className={`cursor-pointer font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
+        {...rest}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  if (/^https?:\/\//i.test(href.trim())) {
+    const targetUrl = href.trim();
+    const handleExternalClick = (e: MouseEvent<HTMLAnchorElement>) => {
+      e.preventDefault();
+      onClick?.(e);
+      openExternalUrl(targetUrl);
+    };
+    return (
+      <a
+        href={targetUrl}
+        data-link-kind="external"
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={handleExternalClick}
+        className={`cursor-pointer font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
+        {...rest}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  return (
+    <a href={href} onClick={onClick} className={className} {...rest}>
+      {children}
+    </a>
+  );
+}
+
+// Preserve `file://` anchor hrefs across rehype-sanitize & rehype-harden by
+// rewriting `<a href="file://...">` to internal `tina-file://...` before hardening,
+// while keeping all XSS / javascript: / data: protections 100% intact.
+interface HastLikeNode {
+  type?: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: HastLikeNode[];
+}
+
+function rehypePreserveFileLinks() {
+  const walk = (node: HastLikeNode | undefined): void => {
+    if (!node) return;
+    if (
+      node.type === 'element' &&
+      node.tagName === 'a' &&
+      node.properties &&
+      typeof node.properties['href'] === 'string' &&
+      /^file:\/\//i.test(node.properties['href'].trim())
+    ) {
+      node.properties['href'] = node.properties['href']
+        .trim()
+        .replace(/^file:\/\//i, 'tina-file://');
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
+  };
+  return (tree: HastLikeNode) => {
+    walk(tree);
+  };
+}
+
+const STREAMDOWN_REHYPE_PLUGINS = (() => {
+  const plugins = Object.values(defaultRehypePlugins);
+  const sanitizeTuple = defaultRehypePlugins['sanitize'];
+  const transformed = plugins.map((p) => {
+    if (p === sanitizeTuple && Array.isArray(sanitizeTuple) && sanitizeTuple.length >= 2) {
+      const [sanitizeFn, schema] = sanitizeTuple as [unknown, Record<string, unknown>];
+      const protocols =
+        (schema?.['protocols'] as Record<string, unknown> | undefined) ?? {};
+      const hrefProtocols = Array.isArray(protocols['href'])
+        ? (protocols['href'] as string[])
+        : ['http', 'https', 'mailto', 'tel', 'streamdown'];
+      const extendedSchema = {
+        ...schema,
+        protocols: {
+          ...protocols,
+          href: hrefProtocols.includes('tina-file')
+            ? hrefProtocols
+            : [...hrefProtocols, 'tina-file'],
+        },
+      };
+      return [sanitizeFn, extendedSchema] as typeof p;
+    }
+    return p;
+  });
+  return [rehypePreserveFileLinks as (typeof transformed)[number], ...transformed];
+})();
+
 const MARKDOWN_COMPONENTS: Components = {
+  a: MarkdownLink,
   table: MarkdownTable,
 };
 
@@ -343,25 +575,39 @@ const STREAMDOWN_CONTROLS = {
   code: { copy: true, download: false },
 } as const;
 
+const STREAMDOWN_LINK_SAFETY = {
+  enabled: false,
+} as const;
+
 interface MarkdownContentProps {
   content: string;
   isAnimating?: boolean;
   theme?: ThemeMode;
+  sessionId?: string;
+  compact?: boolean;
   className?: string;
 }
 
 /**
  * Streaming-safe Markdown renderer built on Vercel's `streamdown` with
  * dual-theme Shiki syntax highlighting, commercial-grade horizontal-scrolling
- * GFM tables, and Warm Paper / Graphite tokens.
+ * GFM tables, unified `http(s)://` external browser & `file://` Preview Split Pane
+ * link routing, and Warm Paper / Graphite tokens.
  */
 export const MarkdownContent = memo(function MarkdownContent({
   content,
   isAnimating = false,
   theme,
+  sessionId,
+  compact = false,
   className = '',
 }: MarkdownContentProps) {
-  const shikiTheme = useMemo<[typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME, typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME]>(() => {
+  const shikiTheme = useMemo<
+    [
+      typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME,
+      typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME,
+    ]
+  >(() => {
     if (theme === 'dark') {
       return [DARK_SHIKI_THEME, DARK_SHIKI_THEME];
     }
@@ -372,21 +618,25 @@ export const MarkdownContent = memo(function MarkdownContent({
   }, [theme]);
 
   return (
-    <div
-      data-markdown-theme={theme ?? 'auto'}
-      className={`tina-prose w-full min-w-0 max-w-full overflow-x-hidden break-words ${className}`.trim()}
-    >
-      <Streamdown
-        isAnimating={isAnimating}
-        plugins={STREAMDOWN_PLUGINS}
-        shikiTheme={shikiTheme}
-        components={MARKDOWN_COMPONENTS}
-        controls={STREAMDOWN_CONTROLS}
-        tableMaxHeight={0}
+    <MarkdownSessionContext.Provider value={sessionId}>
+      <div
+        data-markdown-theme={theme ?? 'auto'}
+        className={`tina-prose ${compact ? 'tina-prose-compact ' : ''}w-full min-w-0 max-w-full overflow-x-hidden break-words ${className}`.trim()}
       >
-        {content}
-      </Streamdown>
-    </div>
+        <Streamdown
+          isAnimating={isAnimating}
+          plugins={STREAMDOWN_PLUGINS}
+          rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
+          shikiTheme={shikiTheme}
+          components={MARKDOWN_COMPONENTS}
+          controls={STREAMDOWN_CONTROLS}
+          linkSafety={STREAMDOWN_LINK_SAFETY}
+          tableMaxHeight={0}
+        >
+          {content}
+        </Streamdown>
+      </div>
+    </MarkdownSessionContext.Provider>
   );
 });
 

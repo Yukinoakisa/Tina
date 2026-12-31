@@ -492,11 +492,19 @@ function registerIpcHandlers(): void {
     if (typeof targetUrl !== 'string') return false;
     try {
       const parsed = new URL(targetUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return false;
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        await shell.openExternal(parsed.toString());
+        return true;
       }
-      await shell.openExternal(parsed.toString());
-      return true;
+      if (parsed.protocol === 'file:') {
+        const localPath = fileURLToPath(parsed);
+        const ext = path.extname(localPath).toLowerCase();
+        if (ext === '.html' || ext === '.htm') {
+          await shell.openExternal(parsed.toString());
+          return true;
+        }
+      }
+      return false;
     } catch {
       return false;
     }

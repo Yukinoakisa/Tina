@@ -893,7 +893,11 @@ export function CenterChatPane() {
                 />
 
                 {/* Borderless, bubbleless AI Markdown body */}
-                <MarkdownContent content={turn.content} theme={theme} />
+                <MarkdownContent
+                  content={turn.content}
+                  theme={theme}
+                  sessionId={activeSession?.id}
+                />
 
                 {/* Interactive Diff / File / URL cards that slide out the Preview Split Pane */}
                 {chips.length > 0 && (
@@ -943,7 +947,12 @@ export function CenterChatPane() {
                 streaming={streaming}
               />
               {streaming.text && (
-                <MarkdownContent content={streaming.text} isAnimating theme={theme} />
+                <MarkdownContent
+                  content={streaming.text}
+                  isAnimating
+                  theme={theme}
+                  sessionId={activeSession?.id}
+                />
               )}
             </article>
           )}

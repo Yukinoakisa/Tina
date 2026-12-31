@@ -1,8 +1,10 @@
 import { Component, useEffect, useState, type ReactNode } from 'react';
 import { PatchDiff } from '@pierre/diffs/react';
 import {
+  Code2,
   Columns2,
   ExternalLink,
+  Eye,
   FileCode2,
   GitCompareArrows,
   Globe,
@@ -11,7 +13,12 @@ import {
 } from 'lucide-react';
 import type { PreviewDiffResult, PreviewFileResult, ThemeMode } from '@tina/core';
 import { useTinaStore, type PreviewTab } from '../store/useTinaStore.js';
-import { MarkdownContent, ShikiCodeBlock } from './MarkdownContent.js';
+import {
+  MarkdownContent,
+  ShikiCodeBlock,
+  openExternalUrl,
+  toLocalFileUrl,
+} from './MarkdownContent.js';
 
 class DiffErrorBoundary extends Component<
   { fallback: ReactNode; children: ReactNode },
@@ -225,9 +232,14 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<PreviewFileResult | null>(null);
+  const [htmlViewMode, setHtmlViewMode] = useState<'preview' | 'source'>('preview');
 
   const filePath = tab.target.kind === 'file' ? tab.target.path : '';
   const fileSessionId = tab.target.kind === 'file' ? tab.target.sessionId : undefined;
+
+  useEffect(() => {
+    setHtmlViewMode('preview');
+  }, [filePath]);
 
   useEffect(() => {
     if (!filePath) return;
@@ -267,14 +279,73 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
 
   const isImage = file.mimeType.startsWith('image/');
   const isMarkdown = file.language === 'markdown';
+  const isHtml =
+    (file.mimeType === 'text/html' ||
+      file.language === 'html' ||
+      /\.(?:html|htm)$/i.test(file.name)) &&
+    file.content !== null;
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
-      <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-[11.5px] text-ink-muted">
-        <span className="truncate font-mono">{file.path}</span>
-        <span className="shrink-0 tabular-nums">
-          {(file.sizeBytes / 1024).toFixed(1)} KB
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2 text-[11.5px] text-ink-muted">
+        <span className="min-w-0 flex-1 truncate font-mono" title={file.path}>
+          {file.path}
         </span>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {isHtml && (
+            <>
+              <div
+                role="group"
+                data-testid="html-view-toggle"
+                aria-label="HTML preview mode"
+                className="inline-flex items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
+              >
+                <button
+                  type="button"
+                  data-testid="html-view-preview-btn"
+                  aria-pressed={htmlViewMode === 'preview'}
+                  onClick={() => setHtmlViewMode('preview')}
+                  className={`inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11.5px] transition-colors ${
+                    htmlViewMode === 'preview'
+                      ? 'bg-elevated font-medium text-ink shadow-[var(--shadow-card)]'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Eye size={12} strokeWidth={1.5} />
+                  <span>网页预览</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="html-view-source-btn"
+                  aria-pressed={htmlViewMode === 'source'}
+                  onClick={() => setHtmlViewMode('source')}
+                  className={`inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11.5px] transition-colors ${
+                    htmlViewMode === 'source'
+                      ? 'bg-elevated font-medium text-ink shadow-[var(--shadow-card)]'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Code2 size={12} strokeWidth={1.5} />
+                  <span>源码</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                data-testid="html-open-external-btn"
+                onClick={() => openExternalUrl(toLocalFileUrl(file.path))}
+                title="在默认浏览器打开"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 text-[11.5px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+              >
+                <ExternalLink size={12} strokeWidth={1.5} />
+                <span>在默认浏览器打开</span>
+              </button>
+            </>
+          )}
+          <span className="shrink-0 tabular-nums">
+            {(file.sizeBytes / 1024).toFixed(1)} KB
+          </span>
+        </div>
       </div>
       <div className="tina-inset-divider" />
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">
@@ -286,9 +357,21 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
               className="max-h-[70vh] max-w-full rounded-md shadow-[var(--shadow-card)] object-contain"
             />
           </div>
+        ) : isHtml && htmlViewMode === 'preview' ? (
+          <iframe
+            data-testid="html-preview-iframe"
+            title={file.name}
+            srcDoc={file.content ?? ''}
+            sandbox="allow-scripts allow-forms"
+            className="h-full w-full border-0 bg-white"
+          />
         ) : isMarkdown && file.content !== null ? (
           <div className="p-5">
-            <MarkdownContent content={file.content} theme={theme} />
+            <MarkdownContent
+              content={file.content}
+              theme={theme}
+              sessionId={fileSessionId}
+            />
           </div>
         ) : file.content !== null ? (
           <ShikiCodeBlock

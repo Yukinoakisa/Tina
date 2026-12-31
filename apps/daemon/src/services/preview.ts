@@ -28,6 +28,7 @@ const EXT_INFO: Record<string, { mimeType: string; language: string | null; isBi
   '.mdx': { mimeType: 'text/markdown', language: 'markdown' },
   '.css': { mimeType: 'text/css', language: 'css' },
   '.html': { mimeType: 'text/html', language: 'html' },
+  '.htm': { mimeType: 'text/html', language: 'html' },
   '.yml': { mimeType: 'text/yaml', language: 'yaml' },
   '.yaml': { mimeType: 'text/yaml', language: 'yaml' },
   '.sh': { mimeType: 'text/x-shellscript', language: 'bash' },
@@ -288,6 +289,14 @@ const MAX_UNTRACKED_DIFF_BYTES = 512 * 1024;
  */
 export async function getGitHeadSha(worktreePath: string): Promise<string | null> {
   const out = await runGitSafe(['rev-parse', '--verify', 'HEAD'], path.resolve(worktreePath));
+  return out?.trim() || null;
+}
+
+/**
+ * Returns the Git repository top-level directory for a path, or null if not in a Git repo.
+ */
+export async function getGitRepoRoot(cwd: string): Promise<string | null> {
+  const out = await runGitSafe(['rev-parse', '--show-toplevel'], path.resolve(cwd));
   return out?.trim() || null;
 }
 
