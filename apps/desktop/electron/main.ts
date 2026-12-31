@@ -566,7 +566,7 @@ function registerIpcHandlers(): void {
       }
       const rawBase64 = payload.dataBase64.replace(/^data:[^;]+;base64,/, '');
       const buffer = Buffer.from(rawBase64, 'base64');
-      if (buffer.length === 0 || buffer.length > 25 * 1024 * 1024) {
+      if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
         return null;
       }
 

@@ -91,16 +91,27 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-function extractLocalFilePath(file: File): string {
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_MB_LABEL = '20 MB';
+
+function isAbsoluteLocalPath(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    /^[a-zA-Z]:[\\/]/.test(value) ||
+    value.startsWith('\\\\')
+  );
+}
+
+function extractLocalFilePath(file: File): string | null {
   const fromBridge = window.tina?.getPathForFile?.(file);
-  if (fromBridge && fromBridge.trim().length > 0) {
-    return fromBridge;
+  if (fromBridge && isAbsoluteLocalPath(fromBridge.trim())) {
+    return fromBridge.trim();
   }
   const legacyPath = (file as File & { path?: unknown }).path;
-  if (typeof legacyPath === 'string' && legacyPath.trim().length > 0) {
-    return legacyPath;
+  if (typeof legacyPath === 'string' && isAbsoluteLocalPath(legacyPath.trim())) {
+    return legacyPath.trim();
   }
-  return file.name;
+  return null;
 }
 
 function hasDraggedFiles(dt: DataTransfer | null): boolean {
@@ -132,6 +143,7 @@ export function CenterChatPane() {
     switchSessionModel,
     switchSessionHarness,
     openPreview,
+    notify,
   } = useTinaStore();
 
   const [draft, setDraft] = useState('');
@@ -273,10 +285,22 @@ export function CenterChatPane() {
 
   const appendAttachments = (incoming: ComposerAttachment[]) => {
     if (incoming.length === 0) return;
+    const accepted: ComposerAttachment[] = [];
+    for (const item of incoming) {
+      if (!item.path || !isAbsoluteLocalPath(item.path)) {
+        notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+        continue;
+      }
+      if (typeof item.size === 'number' && item.size > MAX_ATTACHMENT_BYTES) {
+        notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${item.name}`, 'warning');
+        continue;
+      }
+      accepted.push(item);
+    }
+    if (accepted.length === 0) return;
     setAttachments((prev) => {
       const next = [...prev];
-      for (const item of incoming) {
-        if (!item.path) continue;
+      for (const item of accepted) {
         if (!next.some((existing) => existing.path === item.path)) {
           next.push(item);
         }
@@ -306,26 +330,34 @@ export function CenterChatPane() {
       return;
     }
 
-    // Graceful browser / non-Electron fallback
-    fileInputRef.current?.click();
+    // Browser / non-Electron mode cannot expose real local absolute paths
+    notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     if (files.length > 0) {
-      appendAttachments(
-        files.map((file) => {
-          const filePath = extractLocalFilePath(file);
-          const kind = classifyFile(file.name, file.type || undefined);
-          return {
-            name: file.name,
-            path: filePath,
-            kind,
-            size: file.size,
-            ...(file.type ? { mimeType: file.type } : {}),
-          };
-        }),
-      );
+      const mapped: ComposerAttachment[] = [];
+      for (const file of files) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${file.name}`, 'warning');
+          continue;
+        }
+        const filePath = extractLocalFilePath(file);
+        if (!filePath) {
+          notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+          continue;
+        }
+        const kind = classifyFile(file.name, file.type || undefined);
+        mapped.push({
+          name: file.name,
+          path: filePath,
+          kind,
+          size: file.size,
+          ...(file.type ? { mimeType: file.type } : {}),
+        });
+      }
+      appendAttachments(mapped);
     }
     e.target.value = '';
   };
@@ -361,19 +393,27 @@ export function CenterChatPane() {
     const droppedFiles = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
     if (droppedFiles.length === 0) return;
 
-    appendAttachments(
-      droppedFiles.map((file) => {
-        const filePath = extractLocalFilePath(file);
-        const kind = classifyFile(file.name, file.type || undefined);
-        return {
-          name: file.name || filePath.split('/').pop() || filePath,
-          path: filePath,
-          kind,
-          size: file.size,
-          ...(file.type ? { mimeType: file.type } : {}),
-        };
-      }),
-    );
+    const mapped: ComposerAttachment[] = [];
+    for (const file of droppedFiles) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${file.name}`, 'warning');
+        continue;
+      }
+      const filePath = extractLocalFilePath(file);
+      if (!filePath) {
+        notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+        continue;
+      }
+      const kind = classifyFile(file.name, file.type || undefined);
+      mapped.push({
+        name: file.name || filePath.split('/').pop() || filePath,
+        path: filePath,
+        kind,
+        size: file.size,
+        ...(file.type ? { mimeType: file.type } : {}),
+      });
+    }
+    appendAttachments(mapped);
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -407,6 +447,13 @@ export function CenterChatPane() {
     void (async () => {
       for (const file of imageFiles) {
         const fallbackName = file.name || `pasted-image-${Date.now()}.png`;
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          notify(
+            `文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${fallbackName}`,
+            'warning',
+          );
+          continue;
+        }
         const mimeType = file.type || 'image/png';
         if (window.tina?.saveClipboardImage) {
           try {
@@ -421,10 +468,14 @@ export function CenterChatPane() {
               continue;
             }
           } catch {
-            // Fall back to direct file metadata below.
+            // Fall back to direct local path check below.
           }
         }
-        const resolvedPath = extractLocalFilePath(file) || fallbackName;
+        const resolvedPath = extractLocalFilePath(file);
+        if (!resolvedPath) {
+          notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+          continue;
+        }
         appendAttachments([
           {
             name: fallbackName,

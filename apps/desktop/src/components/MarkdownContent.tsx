@@ -1,14 +1,220 @@
-import { memo, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   Streamdown,
   extractTableDataFromElement,
   tableDataToCSV,
   tableDataToMarkdown,
+  type BundledLanguage,
+  type CodeHighlighterPlugin,
   type Components,
+  type HighlightOptions,
+  type HighlightResult,
+  type PluginConfig,
 } from 'streamdown';
 import { Check, Copy, Table as TableIcon } from 'lucide-react';
-import { codeToHtml } from 'shiki';
+import {
+  bundledLanguages,
+  createHighlighter,
+  type BundledLanguage as ShikiBundledLanguage,
+  type BundledTheme as ShikiBundledTheme,
+  type Highlighter,
+} from 'shiki';
+import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 import type { ThemeMode } from '@tina/core';
+
+const LIGHT_SHIKI_THEME = 'github-light-default';
+const DARK_SHIKI_THEME = 'github-dark-default';
+
+const LANG_ALIASES: Record<string, string> = {
+  ts: 'typescript',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  sh: 'bash',
+  zsh: 'bash',
+  shell: 'bash',
+  py: 'python',
+  yml: 'yaml',
+  md: 'markdown',
+  rs: 'rust',
+  txt: 'text',
+  plaintext: 'text',
+};
+
+const SUPPORTED_SHIKI_LANGS = Object.keys(bundledLanguages) as BundledLanguage[];
+const SUPPORTED_LANG_SET = new Set<string>(SUPPORTED_SHIKI_LANGS);
+
+function normalizeShikiLanguage(raw: string | undefined): string {
+  const lower = (raw ?? '').trim().toLowerCase();
+  if (!lower) return 'text';
+  const mapped = LANG_ALIASES[lower] ?? lower;
+  return SUPPORTED_LANG_SET.has(mapped) ? mapped : 'text';
+}
+
+let sharedHighlighterPromise: Promise<Highlighter> | null = null;
+let resolvedHighlighter: Highlighter | null = null;
+const loadingLanguages = new Map<string, Promise<void>>();
+const highlightCache = new Map<string, HighlightResult>();
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 300;
+
+function getSharedShikiHighlighter(): Promise<Highlighter> {
+  if (resolvedHighlighter) {
+    return Promise.resolve(resolvedHighlighter);
+  }
+  if (!sharedHighlighterPromise) {
+    sharedHighlighterPromise = createHighlighter({
+      themes: [LIGHT_SHIKI_THEME, DARK_SHIKI_THEME],
+      langs: [],
+      engine: createJavaScriptRegexEngine(),
+    })
+      .then((hl) => {
+        resolvedHighlighter = hl;
+        return hl;
+      })
+      .catch((err) => {
+        sharedHighlighterPromise = null;
+        throw err;
+      });
+  }
+  return sharedHighlighterPromise;
+}
+
+function setHighlightCache(key: string, result: HighlightResult): void {
+  if (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldestKey = highlightCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      highlightCache.delete(oldestKey);
+    }
+  }
+  highlightCache.set(key, result);
+}
+
+function tokenizeWithHighlighter(
+  highlighter: Highlighter,
+  code: string,
+  lang: string,
+  lightTheme: string,
+  darkTheme: string,
+): HighlightResult {
+  const tokenized = highlighter.codeToTokens(code, {
+    lang: lang as ShikiBundledLanguage,
+    themes: {
+      light: lightTheme,
+      dark: darkTheme,
+    },
+  });
+  return {
+    bg: tokenized.bg,
+    fg: tokenized.fg,
+    rootStyle: tokenized.rootStyle,
+    tokens: tokenized.tokens,
+  };
+}
+
+function createTinaShikiPlugin(): CodeHighlighterPlugin {
+  return {
+    name: 'shiki',
+    type: 'code-highlighter',
+    getThemes: () => [LIGHT_SHIKI_THEME, DARK_SHIKI_THEME],
+    getSupportedLanguages: () => SUPPORTED_SHIKI_LANGS,
+    supportsLanguage: (language: BundledLanguage) => {
+      const normalized = normalizeShikiLanguage(String(language));
+      return normalized !== 'text';
+    },
+    highlight(
+      options: HighlightOptions,
+      callback?: (result: HighlightResult) => void,
+    ): HighlightResult | null {
+      const lang = normalizeShikiLanguage(String(options.language ?? 'text'));
+      if (lang === 'text') {
+        return null;
+      }
+
+      const lightTheme =
+        typeof options.themes?.[0] === 'string' ? options.themes[0] : LIGHT_SHIKI_THEME;
+      const darkTheme =
+        typeof options.themes?.[1] === 'string' ? options.themes[1] : DARK_SHIKI_THEME;
+
+      const cacheKey = `${lang}\0${lightTheme}\0${darkTheme}\0${options.code}`;
+      const cached = highlightCache.get(cacheKey);
+      if (cached) {
+        return cached;
+      }
+
+      if (resolvedHighlighter) {
+        const loadedLangs = resolvedHighlighter.getLoadedLanguages();
+        const loadedThemes = resolvedHighlighter.getLoadedThemes();
+        if (
+          loadedLangs.includes(lang) &&
+          loadedThemes.includes(lightTheme) &&
+          loadedThemes.includes(darkTheme)
+        ) {
+          try {
+            const result = tokenizeWithHighlighter(
+              resolvedHighlighter,
+              options.code,
+              lang,
+              lightTheme,
+              darkTheme,
+            );
+            if (!options.isIncomplete) {
+              setHighlightCache(cacheKey, result);
+            }
+            return result;
+          } catch {
+            return null;
+          }
+        }
+      }
+
+      if (!callback) {
+        return null;
+      }
+
+      void (async () => {
+        try {
+          const highlighter = await getSharedShikiHighlighter();
+          for (const themeName of [lightTheme, darkTheme]) {
+            if (!highlighter.getLoadedThemes().includes(themeName)) {
+              await highlighter.loadTheme(themeName as ShikiBundledTheme);
+            }
+          }
+          if (!highlighter.getLoadedLanguages().includes(lang)) {
+            let loadPromise = loadingLanguages.get(lang);
+            if (!loadPromise) {
+              loadPromise = highlighter
+                .loadLanguage(lang as ShikiBundledLanguage)
+                .finally(() => {
+                  loadingLanguages.delete(lang);
+                });
+              loadingLanguages.set(lang, loadPromise);
+            }
+            await loadPromise;
+          }
+          const result = tokenizeWithHighlighter(
+            highlighter,
+            options.code,
+            lang,
+            lightTheme,
+            darkTheme,
+          );
+          if (!options.isIncomplete) {
+            setHighlightCache(cacheKey, result);
+          }
+          callback(result);
+        } catch {
+          // Gracefully keep plain-text fallback on unsupported grammars.
+        }
+      })();
+
+      return null;
+    },
+  };
+}
+
+const STREAMDOWN_PLUGINS: PluginConfig = {
+  code: createTinaShikiPlugin(),
+};
 
 async function copyPlainText(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -143,17 +349,34 @@ interface MarkdownContentProps {
 
 /**
  * Streaming-safe Markdown renderer built on Vercel's `streamdown` with
- * commercial-grade horizontal-scrolling GFM tables and Warm Paper / Graphite tokens.
+ * dual-theme Shiki syntax highlighting, commercial-grade horizontal-scrolling
+ * GFM tables, and Warm Paper / Graphite tokens.
  */
 export const MarkdownContent = memo(function MarkdownContent({
   content,
   isAnimating = false,
+  theme,
   className = '',
 }: MarkdownContentProps) {
+  const shikiTheme = useMemo<[typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME, typeof LIGHT_SHIKI_THEME | typeof DARK_SHIKI_THEME]>(() => {
+    if (theme === 'dark') {
+      return [DARK_SHIKI_THEME, DARK_SHIKI_THEME];
+    }
+    if (theme === 'light') {
+      return [LIGHT_SHIKI_THEME, LIGHT_SHIKI_THEME];
+    }
+    return [LIGHT_SHIKI_THEME, DARK_SHIKI_THEME];
+  }, [theme]);
+
   return (
-    <div className={`tina-prose ${className}`.trim()}>
+    <div
+      data-markdown-theme={theme ?? 'auto'}
+      className={`tina-prose ${className}`.trim()}
+    >
       <Streamdown
         isAnimating={isAnimating}
+        plugins={STREAMDOWN_PLUGINS}
+        shikiTheme={shikiTheme}
         components={MARKDOWN_COMPONENTS}
         controls={STREAMDOWN_CONTROLS}
         tableMaxHeight={0}
@@ -180,23 +403,37 @@ export function ShikiCodeBlock({ code, language, theme }: ShikiCodeBlockProps) {
 
   useEffect(() => {
     let cancelled = false;
-    const lang = language || 'text';
-    const shikiTheme = theme === 'dark' ? 'github-dark-default' : 'github-light-default';
+    const lang = normalizeShikiLanguage(language ?? 'text');
+    const shikiTheme = theme === 'dark' ? DARK_SHIKI_THEME : LIGHT_SHIKI_THEME;
 
-    void codeToHtml(code, {
-      lang,
-      theme: shikiTheme,
-    })
-      .then((html) => {
+    void (async () => {
+      try {
+        const highlighter = await getSharedShikiHighlighter();
+        if (lang !== 'text' && !highlighter.getLoadedLanguages().includes(lang)) {
+          let loadPromise = loadingLanguages.get(lang);
+          if (!loadPromise) {
+            loadPromise = highlighter
+              .loadLanguage(lang as ShikiBundledLanguage)
+              .finally(() => {
+                loadingLanguages.delete(lang);
+              });
+            loadingLanguages.set(lang, loadPromise);
+          }
+          await loadPromise;
+        }
+        const html = highlighter.codeToHtml(code, {
+          lang: lang as ShikiBundledLanguage,
+          theme: shikiTheme,
+        });
         if (!cancelled) {
           setHighlightedHtml(html);
         }
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) {
           setHighlightedHtml(null);
         }
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;

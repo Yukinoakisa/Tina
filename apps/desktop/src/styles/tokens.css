@@ -54,6 +54,7 @@
   --table-divider: rgba(24, 24, 27, 0.075);
   --code-block-bg: #f4f3ee;
   --code-block-body-bg: #ffffff;
+  --code-line-number: #8b8b96;
 
   /* Streamdown / shadcn semantic CSS variable mappings (Warm Paper) */
   --background: var(--bg-canvas);
@@ -146,6 +147,7 @@
   --table-divider: rgba(255, 255, 255, 0.075);
   --code-block-bg: #1b1b1f;
   --code-block-body-bg: #121215;
+  --code-line-number: #828294;
 
   /* Streamdown / shadcn semantic CSS variable mappings (Graphite) */
   --background: var(--bg-canvas);
@@ -478,9 +480,14 @@ body,
   margin: 0;
   padding: 0;
   border-radius: 0;
-  background: transparent;
+  background-color: transparent !important;
   box-shadow: none;
   overflow: visible;
+}
+
+.tina-prose [data-streamdown="code-block-body"] code > span::before {
+  color: var(--code-line-number) !important;
+  opacity: 1 !important;
 }
 
 /* Standalone pre fallback */

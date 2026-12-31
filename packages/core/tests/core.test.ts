@@ -430,4 +430,50 @@ describe('@tina/core schema & primitives', () => {
       'Round 2 thought',
     );
   });
+
+  it('marks unfinished tool calls as interrupted (never completed) when reconstructing an aborted turn', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        id: 'e_abort_1',
+        sessionId: 's_abort',
+        timestamp: '2026-12-31T00:00:00.000Z',
+        type: 'turn_user',
+        turnId: 't_abort',
+        content: 'Run long build',
+      },
+      {
+        id: 'e_abort_2',
+        sessionId: 's_abort',
+        timestamp: '2026-12-31T00:00:01.000Z',
+        type: 'tool_call',
+        turnId: 't_abort',
+        toolCallId: 'tc_running_only',
+        toolName: 'run_command',
+        inputSummary: 'sleep 60',
+      },
+      {
+        id: 'e_abort_3',
+        sessionId: 's_abort',
+        timestamp: '2026-12-31T00:00:02.000Z',
+        type: 'turn_assistant',
+        turnId: 't_abort',
+        content: '',
+        harnessId: 'mock',
+        modelId: 'mock-fast',
+        thinkingLevel: 'medium',
+        aborted: true,
+      },
+    ];
+
+    const active = reconstructActiveTurns(
+      parseTranscriptJsonl(entries.map(serializeTranscriptEntry).join('')),
+    );
+    const assistant = active.find((t) => t.role === 'assistant' && t.turnId === 't_abort');
+    expect(assistant?.toolCalls?.[0]?.status).toBe('interrupted');
+    expect(assistant?.toolCalls?.[0]?.ok).toBeUndefined();
+    expect(assistant?.steps?.[0]).toMatchObject({
+      kind: 'tools',
+      status: 'interrupted',
+    });
+  });
 });

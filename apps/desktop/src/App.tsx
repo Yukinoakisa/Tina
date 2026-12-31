@@ -18,7 +18,10 @@ function WorkbenchShell() {
     sidebarCollapsed,
     setSidebarCollapsed,
     setSelectedItemId,
+    commandPaletteOpen,
     setCommandPaletteOpen,
+    settingsOpen,
+    setSettingsOpen,
     openSettings,
     previewTabs,
     closeAllPreviews,
@@ -43,7 +46,7 @@ function WorkbenchShell() {
     };
   }, [setSelectedItemId]);
 
-  // Global keyboard shortcuts: ⌘\, ⌘K, ⌘,, Esc
+  // Global keyboard shortcuts: ⌘\, ⌘K, ⌘,, and priority-ordered Esc
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -57,19 +60,52 @@ function WorkbenchShell() {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
       } else if (e.key === 'Escape') {
+        // Priority: ConfirmDialog > CommandPalette > BotEditorModal > SettingsModal > PreviewSplitPane
+        const hasConfirmDialog = Boolean(
+          document.querySelector(
+            '[data-testid="delete-bot-confirm-dialog"], [data-testid="confirm-dialog"]',
+          ),
+        );
+        if (hasConfirmDialog) {
+          // Let Base UI Dialog dismiss only the top confirmation dialog without touching layers behind it.
+          return;
+        }
+        if (commandPaletteOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setCommandPaletteOpen(false);
+          return;
+        }
+        if (botEditorOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setBotEditorOpen(false);
+          return;
+        }
+        if (settingsOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSettingsOpen(false);
+          return;
+        }
         if (hasPreview) {
+          e.preventDefault();
           closeAllPreviews();
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    botEditorOpen,
     closeAllPreviews,
+    commandPaletteOpen,
     hasPreview,
     openSettings,
     setCommandPaletteOpen,
+    setSettingsOpen,
     setSidebarCollapsed,
+    settingsOpen,
   ]);
 
   const handleOpenBotEditor = (bot: Bot | null) => {

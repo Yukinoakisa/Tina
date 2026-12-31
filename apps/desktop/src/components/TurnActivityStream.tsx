@@ -3,6 +3,7 @@ import {
   Brain,
   Check,
   ChevronRight,
+  CircleSlash,
   Loader2,
   Wrench,
   XCircle,
@@ -128,7 +129,13 @@ function ToolDetailBody({
           <span>工具执行中…</span>
         </div>
       )}
-      {!hasAny && !isLiveRunning && (
+      {!outputDetail && !isLiveRunning && tool.status === 'interrupted' && (
+        <div className="flex items-center gap-1.5 font-sans text-[11px] text-needs-you">
+          <CircleSlash size={11} strokeWidth={1.75} className="shrink-0" />
+          <span>工具执行已中断</span>
+        </div>
+      )}
+      {!hasAny && !isLiveRunning && tool.status !== 'interrupted' && (
         <div className="font-sans text-[11px] text-ink-muted">无入参或输出详情</div>
       )}
     </div>
@@ -185,8 +192,20 @@ function MultiToolSubItem({
             />
           ) : status === 'error' || tool.ok === false ? (
             <XCircle size={12} strokeWidth={1.75} className="shrink-0 text-danger" />
+          ) : status === 'interrupted' ? (
+            <CircleSlash
+              size={12}
+              strokeWidth={1.75}
+              data-testid={`tool-icon-interrupted-${tool.toolCallId}`}
+              className="shrink-0 text-needs-you"
+            />
           ) : (
-            <Check size={12} strokeWidth={2} className="shrink-0 text-done" />
+            <Check
+              size={12}
+              strokeWidth={2}
+              data-testid={`tool-icon-completed-${tool.toolCallId}`}
+              className="shrink-0 text-done"
+            />
           )}
           <span className="shrink-0 font-mono font-medium text-ink">
             {tool.toolName}
@@ -200,7 +219,7 @@ function MultiToolSubItem({
 
         <span className="flex shrink-0 items-center gap-1.5">
           {status === 'interrupted' && (
-            <span className="text-[10.5px] text-ink-muted">已中断</span>
+            <span className="text-[10.5px] font-medium text-needs-you">已中断</span>
           )}
           {displayDurationMs !== undefined && (
             <span className="font-mono text-[11px] text-ink-muted tabular-nums">
@@ -416,7 +435,8 @@ function ToolsStepRow({
   const failedCount = calls.filter(
     (tc) => tc.status === 'error' || tc.ok === false,
   ).length;
-  const isInterrupted = step.status === 'interrupted';
+  const interruptedCount = calls.filter((tc) => tc.status === 'interrupted').length;
+  const isInterrupted = step.status === 'interrupted' || interruptedCount > 0;
   const isRunning = Boolean(runningTool) || (isLive && step.status === 'running');
 
   const durationMs = (() => {
@@ -472,6 +492,12 @@ function ToolsStepRow({
             strokeWidth={1.75}
             className="shrink-0 text-danger"
           />
+        ) : isInterrupted ? (
+          <CircleSlash
+            size={compact ? 11.5 : 12.5}
+            strokeWidth={1.75}
+            className="shrink-0 text-needs-you"
+          />
         ) : (
           <Wrench
             size={compact ? 11.5 : 12.5}
@@ -521,7 +547,9 @@ function ToolsStepRow({
         )}
 
         {isInterrupted && (
-          <span className="shrink-0 text-[11px] text-ink-muted">{' · 已中断'}</span>
+          <span className="shrink-0 text-[11px] font-medium text-needs-you">
+            {' · 已中断'}
+          </span>
         )}
         {durationMs !== undefined && (
           <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">

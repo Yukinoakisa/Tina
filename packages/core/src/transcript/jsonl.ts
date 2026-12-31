@@ -208,6 +208,8 @@ export function synthesizeLegacyTurnSteps(input: {
   const hasThinkingTokens =
     typeof input.thinkingTokens === 'number' && input.thinkingTokens > 0;
 
+  const wasCancelled = Boolean(input.interrupted || input.aborted);
+
   if (hasReasoningText || hasThinkingTokens) {
     const step: TurnThinkingStep = {
       id: `step_${steps.length + 1}`,
@@ -219,7 +221,7 @@ export function synthesizeLegacyTurnSteps(input: {
       ...(typeof input.thinkingDurationMs === 'number' && input.thinkingDurationMs > 0
         ? { durationMs: input.thinkingDurationMs }
         : {}),
-      status: input.interrupted ? 'interrupted' : 'completed',
+      status: wasCancelled ? 'interrupted' : 'completed',
     };
     steps.push(step);
   }
@@ -230,7 +232,7 @@ export function synthesizeLegacyTurnSteps(input: {
       status:
         tc.status && tc.status !== 'running'
           ? tc.status
-          : input.interrupted
+          : wasCancelled
             ? 'interrupted'
             : tc.ok === false
               ? 'error'
@@ -239,6 +241,8 @@ export function synthesizeLegacyTurnSteps(input: {
     const hasFailure = normalizedCalls.some(
       (tc) => tc.status === 'error' || tc.ok === false,
     );
+    const hasInterrupted =
+      wasCancelled || normalizedCalls.some((tc) => tc.status === 'interrupted');
     const totalMs = normalizedCalls.reduce((acc, tc) => acc + (tc.durationMs ?? 0), 0);
     const step: TurnToolsStep = {
       id: `step_${steps.length + 1}`,
@@ -247,7 +251,7 @@ export function synthesizeLegacyTurnSteps(input: {
       startedAt: ts,
       endedAt: ts,
       ...(totalMs > 0 ? { durationMs: totalMs } : {}),
-      status: input.interrupted
+      status: hasInterrupted
         ? 'interrupted'
         : hasFailure
           ? 'failed'
@@ -312,8 +316,10 @@ function normalizePersistedSteps(
     const hasFailure = normalizedCalls.some(
       (tc) => tc.status === 'error' || tc.ok === false,
     );
-    const stepStatus =
-      step.status === 'running'
+    const hasInterrupted = normalizedCalls.some((tc) => tc.status === 'interrupted');
+    const stepStatus = hasInterrupted
+      ? 'interrupted'
+      : step.status === 'running'
         ? wasInterrupted || wasAborted
           ? 'interrupted'
           : hasFailure
@@ -415,13 +421,14 @@ export function reconstructActiveTurns(
           : {}),
       });
     } else if (entry.type === 'turn_assistant') {
+      const wasCancelled = Boolean(entry.interrupted || entry.aborted);
       const rawCalls = toolCallsByTurn.get(entry.turnId);
       const calls = rawCalls?.map((call) => ({
         ...call,
         status:
           call.status && call.status !== 'running'
             ? call.status
-            : entry.interrupted
+            : wasCancelled
               ? ('interrupted' as const)
               : call.ok === false
                 ? ('error' as const)

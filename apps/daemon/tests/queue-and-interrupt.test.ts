@@ -781,10 +781,13 @@ rl.on('line', (line) => {
       });
       await waitUntil(() => started);
 
+      const specPath = path.join(dir, 'spec.md');
+      await fs.writeFile(specPath, '# Spec\n', 'utf8');
+
       const steerRes = await daemon.services.controlPlane.sendMessage({
         sessionId: session.id,
         prompt: 'Steer direction now',
-        attachments: [{ path: '/tmp/spec.md' }],
+        attachments: [{ path: specPath }],
         deliveryMode: 'interrupt',
       });
       expect(steerRes.steered).toBe(true);
@@ -792,7 +795,7 @@ rl.on('line', (line) => {
         {
           externalSessionId: 'ext_steer_99',
           prompt: 'Steer direction now',
-          attachments: ['/tmp/spec.md'],
+          attachments: [specPath],
         },
       ]);
 

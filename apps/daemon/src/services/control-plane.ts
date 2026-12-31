@@ -1,4 +1,6 @@
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   buildTinaSystemPrompt,
@@ -57,7 +59,11 @@ import { makeId, type TinaStore } from '../storage/sqlite-store.js';
 import type { TranscriptStore } from '../storage/transcript-store.js';
 import { sanitizeWorktreeSlug, type WorktreeManager } from '../worktree/manager.js';
 import { distillItemMemory } from './memory-distiller.js';
-import { getGitHeadSha, summarizeWorktreeDiff } from './preview.js';
+import {
+  getGitHeadSha,
+  resolveRealPathSafe,
+  summarizeWorktreeDiff,
+} from './preview.js';
 import type { DaemonEventBus } from './registry.js';
 
 type CancelKind = 'manual_stop' | 'interrupt_now' | 'system';
@@ -104,15 +110,19 @@ class TurnStepRecorder {
     } else {
       for (const tc of step.toolCalls) {
         if (tc.status === 'running') {
-          tc.endedAt = endedAt;
-          tc.status =
-            mode === 'interrupted'
-              ? 'interrupted'
-              : tc.ok === false
-                ? 'error'
-                : 'completed';
+          if (mode === 'interrupted') {
+            tc.endedAt = endedAt;
+            tc.status = 'interrupted';
+          } else if (tc.ok === false) {
+            tc.endedAt = endedAt;
+            tc.status = 'error';
+          } else if (tc.ok === true) {
+            tc.endedAt = endedAt;
+            tc.status = 'completed';
+          }
         }
       }
+      const hasRunning = step.toolCalls.some((tc) => tc.status === 'running');
       const hasFailure = step.toolCalls.some(
         (tc) => tc.status === 'error' || tc.ok === false,
       );
@@ -127,9 +137,11 @@ class TurnStepRecorder {
       step.durationMs = wallMs > 0 ? wallMs : maxToolMs;
       step.status = hasInterrupted
         ? 'interrupted'
-        : hasFailure
-          ? 'failed'
-          : 'completed';
+        : hasRunning
+          ? 'running'
+          : hasFailure
+            ? 'failed'
+            : 'completed';
     }
 
     this.activeStep = null;
@@ -351,10 +363,16 @@ class TurnStepRecorder {
                   : 'completed';
           }
         }
-        if (step.status === 'running') {
-          const hasFailure = step.toolCalls.some(
-            (tc) => tc.status === 'error' || tc.ok === false,
-          );
+        const hasInterrupted = step.toolCalls.some(
+          (tc) => tc.status === 'interrupted',
+        );
+        const hasFailure = step.toolCalls.some(
+          (tc) => tc.status === 'error' || tc.ok === false,
+        );
+        if (hasInterrupted) {
+          step.endedAt = endedAt;
+          step.status = 'interrupted';
+        } else if (step.status === 'running') {
           step.endedAt = endedAt;
           step.status =
             closeMode === 'interrupted'
@@ -424,6 +442,7 @@ export class ControlPlane {
   private readonly startingSessions = new Set<string>();
   private readonly cancelledStartingSessions = new Set<string>();
   private readonly interruptingSessions = new Set<string>();
+  private tinaMainCreateInFlight: Promise<Session> | null = null;
   private cachedHarnesses: HarnessDescriptor[] | null = null;
 
   constructor(private readonly deps: ControlPlaneDeps) {}
@@ -558,6 +577,87 @@ export class ControlPlane {
   // Deterministic Session Management, Dispatch & Main <-> Item Sync
   // ---------------------------------------------------------------------------
 
+  private async validateAttachments(
+    attachments?: Array<{ path: string; mimeType?: string }>,
+  ): Promise<void> {
+    if (!attachments || attachments.length === 0) return;
+
+    const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+    const home = os.homedir();
+    const forbiddenRoots = [
+      path.join(home, '.ssh'),
+      path.join(home, '.gnupg'),
+      path.join(home, '.aws'),
+      path.join(home, '.kube'),
+      path.join(home, '.tina', 'state'),
+      path.join(home, '.tina', 'run'),
+      ...(process.platform !== 'win32'
+        ? ['/etc', '/private/etc', '/proc', '/sys']
+        : []),
+    ];
+
+    for (const att of attachments) {
+      const rawPath = typeof att?.path === 'string' ? att.path.trim() : '';
+      if (!rawPath || rawPath.includes('\0') || !path.isAbsolute(rawPath)) {
+        throw new TinaError(
+          'VALIDATION_ERROR',
+          `Invalid attachment path (must be an existing absolute file path): ${att?.path ?? ''}`,
+        );
+      }
+
+      const realTarget = await resolveRealPathSafe(rawPath);
+      for (const forbidden of forbiddenRoots) {
+        const realForbidden = await resolveRealPathSafe(forbidden);
+        const rel = path.relative(realForbidden, realTarget);
+        if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+          throw new TinaError(
+            'FORBIDDEN',
+            `Attachment path points to a restricted location: ${rawPath}`,
+          );
+        }
+      }
+
+      let stat;
+      try {
+        stat = await fs.stat(realTarget);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new TinaError(
+            'VALIDATION_ERROR',
+            `Attachment file does not exist: ${rawPath}`,
+          );
+        }
+        throw new TinaError(
+          'VALIDATION_ERROR',
+          `Unable to inspect attachment file: ${rawPath}`,
+        );
+      }
+
+      if (!stat.isFile()) {
+        throw new TinaError(
+          'VALIDATION_ERROR',
+          `Attachment path is not a regular file: ${rawPath}`,
+        );
+      }
+
+      if (stat.size > MAX_ATTACHMENT_BYTES) {
+        throw new TinaError(
+          'VALIDATION_ERROR',
+          `Attachment file exceeds 20 MB limit (${stat.size} bytes): ${path.basename(rawPath)}`,
+        );
+      }
+
+      try {
+        await fs.access(realTarget, fsConstants.R_OK);
+      } catch {
+        throw new TinaError(
+          'VALIDATION_ERROR',
+          `Attachment file is not readable: ${rawPath}`,
+        );
+      }
+    }
+  }
+
   async createSession(input: {
     botId: string;
     itemId?: string | null;
@@ -574,6 +674,59 @@ export class ControlPlane {
     createWorktree?: boolean;
     worktreeSlug?: string;
   }): Promise<Session> {
+    const resolvedKind: SessionKind =
+      input.kind ?? (input.itemId ? 'item_primary' : 'bot_main');
+    const isTinaDefaultMain =
+      input.botId === TINA_SYSTEM_BOT_ID &&
+      resolvedKind === 'bot_main' &&
+      !input.itemId &&
+      input.title === 'Tina · Main';
+
+    if (isTinaDefaultMain) {
+      if (this.tinaMainCreateInFlight) {
+        return this.tinaMainCreateInFlight;
+      }
+      const existingMain = this.deps.store
+        .listSessions({
+          botId: TINA_SYSTEM_BOT_ID,
+          kind: 'bot_main',
+          includeArchived: false,
+        })
+        .find((s) => s.status !== 'archived' && s.title === 'Tina · Main');
+      if (existingMain) {
+        return existingMain;
+      }
+      const pending = this.createSessionInternal(input, resolvedKind).finally(() => {
+        if (this.tinaMainCreateInFlight === pending) {
+          this.tinaMainCreateInFlight = null;
+        }
+      });
+      this.tinaMainCreateInFlight = pending;
+      return pending;
+    }
+
+    return this.createSessionInternal(input, resolvedKind);
+  }
+
+  private async createSessionInternal(
+    input: {
+      botId: string;
+      itemId?: string | null;
+      projectId?: string | null;
+      kind?: SessionKind;
+      title?: string | null;
+      harnessId?: HarnessId | null;
+      modelId?: string | null;
+      thinkingLevel?: ThinkingLevel;
+      worktreePath?: string | null;
+      branchName?: string | null;
+      repoPath?: string | null;
+      baseRef?: string | null;
+      createWorktree?: boolean;
+      worktreeSlug?: string;
+    },
+    resolvedKind: SessionKind,
+  ): Promise<Session> {
     const bot = this.deps.store.getBot(input.botId);
     if (!bot) {
       throw new TinaError('NOT_FOUND', `Bot not found: ${input.botId}`);
@@ -593,7 +746,7 @@ export class ControlPlane {
       botId: bot.id,
       itemId: input.itemId ?? null,
       projectId: resolvedProjectId,
-      kind: input.kind ?? (input.itemId ? 'item_primary' : 'bot_main'),
+      kind: resolvedKind,
       title: input.title ?? `${bot.name} · New chat`,
       harnessId: resolved.harnessId,
       modelId: resolved.modelId,
@@ -681,6 +834,7 @@ export class ControlPlane {
     if (!input.prompt || !input.prompt.trim()) {
       throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
     }
+    await this.validateAttachments(input.attachments);
 
     const resolvedLinkedItemId = this.resolveLinkedItemId(
       session,
@@ -1345,6 +1499,7 @@ export class ControlPlane {
     if (!input.itemId?.trim()) {
       throw new TinaError('VALIDATION_ERROR', 'itemId is required');
     }
+    await this.validateAttachments(input.attachments);
 
     const botForDispatch = this.deps.store.getBot(input.botId);
     const existingPrimary =
@@ -1462,6 +1617,7 @@ export class ControlPlane {
     cwd?: string;
   }): Promise<SessionTurnResult> {
     const { session } = input;
+    await this.validateAttachments(input.attachments);
     if (this.activeRuns.has(session.id)) {
       throw new TinaError(
         'SESSION_BUSY',

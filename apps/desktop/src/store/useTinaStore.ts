@@ -98,6 +98,25 @@ function parseIsoMs(iso: string | undefined, fallbackMs: number): number {
   return Number.isFinite(parsed) ? parsed : fallbackMs;
 }
 
+interface BootstrapSnapshot {
+  httpUrl: string;
+  projects: Project[];
+  bots: Bot[];
+  items: Item[];
+  approvals: Approval[];
+  harnesses: HarnessDescriptor[];
+  globalSettings: GlobalSettings | null;
+  sessions: Session[];
+  preferredMainId: string | null;
+}
+
+// Single-flight bootstrap deduplication keyed by client instance so React
+// <StrictMode> double-mount effects never race two cold-start `Tina · Main` creations.
+const inFlightBootstrapByClient = new WeakMap<
+  TinaDaemonClientLike,
+  Promise<BootstrapSnapshot>
+>();
+
 function closeActiveStepInSteps(
   steps: readonly TurnStep[],
   nowMs: number,
@@ -1161,105 +1180,133 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const ep = await client.init();
-      setDaemonHttpUrl(ep.httpUrl);
+      let pending = inFlightBootstrapByClient.get(client);
+      if (!pending) {
+        pending = (async (): Promise<BootstrapSnapshot> => {
+          const ep = await client.init();
 
-      const [
-        projectsRes,
-        botsRes,
-        sessionsRes,
-        itemsRes,
-        approvalsRes,
-        harnessesRes,
-        settingsRes,
-      ] = await Promise.all([
-        client.call('projects.list'),
-        client.call('bots.list'),
-        client.call('sessions.list'),
-        client.call('items.list'),
-        client.call('approvals.list'),
-        client.call('harness.scan', { forceRescan: false }),
-        client.call('settings.get').catch(() => null),
-      ]);
+          const [
+            projectsRes,
+            botsRes,
+            sessionsRes,
+            itemsRes,
+            approvalsRes,
+            harnessesRes,
+            settingsRes,
+          ] = await Promise.all([
+            client.call('projects.list'),
+            client.call('bots.list'),
+            client.call('sessions.list'),
+            client.call('items.list'),
+            client.call('approvals.list'),
+            client.call('harness.scan', { forceRescan: false }),
+            client.call('settings.get').catch(() => null),
+          ]);
 
-      setProjects(projectsRes.projects);
-      setBots(botsRes.bots);
-      setItems(itemsRes.items);
-      setApprovals(approvalsRes.approvals);
-      setHarnesses(harnessesRes.harnesses);
-      if (settingsRes?.settings) {
-        setGlobalSettings(settingsRes.settings);
-      }
-
-      let nextSessions = sessionsRes.sessions;
-      const tinaBot = botsRes.bots.find((b) => b.id === TINA_SYSTEM_BOT_ID);
-      // Ensure Tina always has a primary non-archived workspace chat session ready on first boot.
-      const existingTinaActive = findLatestActiveSessionForBot(
-        nextSessions,
-        TINA_SYSTEM_BOT_ID,
-      );
-      if (!existingTinaActive) {
-        const resolved = resolvePreferredHarnessAndModel(
-          harnessesRes.harnesses,
-          tinaBot?.defaultHarnessId,
-          tinaBot?.defaultModelId,
-        );
-        const created = await client.call('sessions.create', {
-          botId: TINA_SYSTEM_BOT_ID,
-          kind: 'bot_main',
-          title: 'Tina · Main',
-          harnessId: resolved.harnessId,
-          modelId: resolved.modelId,
-        });
-        nextSessions = [created.session, ...nextSessions];
-      }
-
-      const preferredMain =
-        findLatestActiveSessionForBot(nextSessions, TINA_SYSTEM_BOT_ID) ??
-        nextSessions.find((s) => s.status !== 'archived' && s.kind !== 'item_primary') ??
-        nextSessions.find((s) => s.status !== 'archived') ??
-        null;
-
-      if (preferredMain && harnessesRes.harnesses.length > 0) {
-        const resolved = resolvePreferredHarnessAndModel(
-          harnessesRes.harnesses,
-          preferredMain.harnessId,
-          preferredMain.modelId,
-        );
-        if (
-          resolved.harnessId !== preferredMain.harnessId ||
-          resolved.modelId !== preferredMain.modelId
-        ) {
-          try {
-            const updatedRes = await client.call('sessions.update', {
-              sessionId: preferredMain.id,
+          let nextSessions = sessionsRes.sessions;
+          const tinaBot = botsRes.bots.find((b) => b.id === TINA_SYSTEM_BOT_ID);
+          // Ensure Tina always has a primary non-archived workspace chat session ready on first boot.
+          const existingTinaActive = findLatestActiveSessionForBot(
+            nextSessions,
+            TINA_SYSTEM_BOT_ID,
+          );
+          if (!existingTinaActive) {
+            const resolved = resolvePreferredHarnessAndModel(
+              harnessesRes.harnesses,
+              tinaBot?.defaultHarnessId,
+              tinaBot?.defaultModelId,
+            );
+            const created = await client.call('sessions.create', {
+              botId: TINA_SYSTEM_BOT_ID,
+              kind: 'bot_main',
+              title: 'Tina · Main',
               harnessId: resolved.harnessId,
               modelId: resolved.modelId,
             });
-            if (updatedRes?.session) {
-              nextSessions = nextSessions.map((s) =>
-                s.id === updatedRes.session.id ? updatedRes.session : s,
-              );
-            } else {
-              nextSessions = nextSessions.map((s) =>
-                s.id === preferredMain.id
-                  ? { ...s, harnessId: resolved.harnessId, modelId: resolved.modelId }
-                  : s,
-              );
-            }
-          } catch {
-            // Non-fatal if sessions.update is unavailable on an older daemon or mock.
+            nextSessions = nextSessions.some((s) => s.id === created.session.id)
+              ? nextSessions
+              : [created.session, ...nextSessions];
           }
-        }
+
+          const preferredMain =
+            findLatestActiveSessionForBot(nextSessions, TINA_SYSTEM_BOT_ID) ??
+            nextSessions.find((s) => s.status !== 'archived' && s.kind !== 'item_primary') ??
+            nextSessions.find((s) => s.status !== 'archived') ??
+            null;
+
+          if (preferredMain && harnessesRes.harnesses.length > 0) {
+            const resolved = resolvePreferredHarnessAndModel(
+              harnessesRes.harnesses,
+              preferredMain.harnessId,
+              preferredMain.modelId,
+            );
+            if (
+              resolved.harnessId !== preferredMain.harnessId ||
+              resolved.modelId !== preferredMain.modelId
+            ) {
+              try {
+                const updatedRes = await client.call('sessions.update', {
+                  sessionId: preferredMain.id,
+                  harnessId: resolved.harnessId,
+                  modelId: resolved.modelId,
+                });
+                if (updatedRes?.session) {
+                  nextSessions = nextSessions.map((s) =>
+                    s.id === updatedRes.session.id ? updatedRes.session : s,
+                  );
+                } else {
+                  nextSessions = nextSessions.map((s) =>
+                    s.id === preferredMain.id
+                      ? { ...s, harnessId: resolved.harnessId, modelId: resolved.modelId }
+                      : s,
+                  );
+                }
+              } catch {
+                // Non-fatal if sessions.update is unavailable on an older daemon or mock.
+              }
+            }
+          }
+
+          return {
+            httpUrl: ep.httpUrl,
+            projects: projectsRes.projects,
+            bots: botsRes.bots,
+            items: itemsRes.items,
+            approvals: approvalsRes.approvals,
+            harnesses: harnessesRes.harnesses,
+            globalSettings: settingsRes?.settings ?? null,
+            sessions: nextSessions,
+            preferredMainId: preferredMain?.id ?? null,
+          };
+        })().finally(() => {
+          if (inFlightBootstrapByClient.get(client) === pending) {
+            inFlightBootstrapByClient.delete(client);
+          }
+        });
+        inFlightBootstrapByClient.set(client, pending);
       }
 
-      setSessions(nextSessions);
-      sessionsRef.current = nextSessions;
+      const snapshot = await pending;
+      setDaemonHttpUrl(snapshot.httpUrl);
+      setProjects(snapshot.projects);
+      setBots(snapshot.bots);
+      setItems(snapshot.items);
+      setApprovals(snapshot.approvals);
+      setHarnesses(snapshot.harnesses);
+      if (snapshot.globalSettings) {
+        setGlobalSettings(snapshot.globalSettings);
+      }
+
+      setSessions(snapshot.sessions);
+      sessionsRef.current = snapshot.sessions;
       setActiveSessionId((curr) => {
-        if (curr && nextSessions.some((s) => s.id === curr && s.status !== 'archived')) {
+        if (
+          curr &&
+          snapshot.sessions.some((s) => s.id === curr && s.status !== 'archived')
+        ) {
           return curr;
         }
-        return preferredMain?.id ?? null;
+        return snapshot.preferredMainId;
       });
 
       await refreshUsageAndAutomation();
