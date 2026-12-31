@@ -10,6 +10,12 @@ export const DEFAULT_DAEMON_HTTP_URL = 'http://127.0.0.1:17420';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
+export interface SubscribeEventsReconnectInfo {
+  restarted: boolean;
+  transport: 'ws' | 'sse';
+  instanceId?: string | null;
+}
+
 export interface DaemonClientOptions {
   httpUrl?: string;
   wsUrl?: string;
@@ -18,6 +24,7 @@ export interface DaemonClientOptions {
   webSocketCtor?: typeof WebSocket;
   eventSourceCtor?: typeof EventSource;
   reconnectBaseMs?: number;
+  wsRetryAfterSseMs?: number;
 }
 
 export class DaemonRpcError extends Error {
@@ -35,6 +42,7 @@ export class DaemonRpcError extends Error {
 export interface TinaDaemonClientLike {
   readonly httpUrl: string;
   readonly wsUrl: string;
+  readonly connectionState?: ConnectionState;
   init(): Promise<{ httpUrl: string; wsUrl: string }>;
   call<M extends RpcMethodName>(
     method: M,
@@ -45,6 +53,7 @@ export interface TinaDaemonClientLike {
   subscribeEvents(
     onEvent: (envelope: DaemonEventEnvelope) => void,
     onStateChange?: (state: ConnectionState) => void,
+    onReconnected?: (info: SubscribeEventsReconnectInfo) => void,
   ): () => void;
 }
 
@@ -116,6 +125,8 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
   private readonly webSocketCtor?: typeof WebSocket;
   private readonly eventSourceCtor?: typeof EventSource;
   private readonly reconnectBaseMs: number;
+  private readonly wsRetryAfterSseMs: number;
+  private _connectionState: ConnectionState = 'disconnected';
   private nextId = 1;
   private initPromise: Promise<{ httpUrl: string; wsUrl: string }> | null = null;
 
@@ -141,6 +152,7 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
           ? EventSource
           : undefined;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1200;
+    this.wsRetryAfterSseMs = options.wsRetryAfterSseMs ?? 30_000;
   }
 
   get httpUrl(): string {
@@ -149,6 +161,10 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
 
   get wsUrl(): string {
     return this._wsUrl;
+  }
+
+  get connectionState(): ConnectionState {
+    return this._connectionState;
   }
 
   async init(): Promise<{ httpUrl: string; wsUrl: string }> {
@@ -222,27 +238,133 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
   subscribeEvents(
     onEvent: (envelope: DaemonEventEnvelope) => void,
     onStateChange?: (state: ConnectionState) => void,
+    onReconnected?: (info: SubscribeEventsReconnectInfo) => void,
   ): () => void {
     let closed = false;
     let lastSeq = 0;
     let reconnectAttempt = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsProbeTimer: ReturnType<typeof setTimeout> | null = null;
     let activeWs: WebSocket | null = null;
+    let probeWs: WebSocket | null = null;
     let activeSse: EventSource | null = null;
     let wsFailedCount = 0;
+    let sseFallbackCycles = 0;
+    let hasConnectedOnce = false;
+    let wasDisconnectedSinceConnect = false;
+    let pendingRestarted = false;
+    let knownInstanceId: string | null = null;
+    let knownStartedAt: string | null = null;
+    let healthAbortController: AbortController | null = null;
 
     const emitState = (state: ConnectionState): void => {
+      this._connectionState = state;
       if (!closed) {
         onStateChange?.(state);
       }
     };
 
+    const clearWsProbe = (): void => {
+      if (wsProbeTimer) {
+        clearTimeout(wsProbeTimer);
+        wsProbeTimer = null;
+      }
+      if (probeWs) {
+        const oldProbe = probeWs;
+        probeWs = null;
+        try {
+          oldProbe.onopen = null;
+          oldProbe.onmessage = null;
+          oldProbe.onerror = null;
+          oldProbe.onclose = null;
+          oldProbe.close();
+        } catch {
+          // Ignore probe close errors.
+        }
+      }
+    };
+
+    const applyDaemonIdentity = (identity: {
+      instanceId?: unknown;
+      startedAt?: unknown;
+    }): boolean => {
+      const nextInstanceId =
+        typeof identity.instanceId === 'string' && identity.instanceId.trim().length > 0
+          ? identity.instanceId.trim()
+          : null;
+      const nextStartedAt =
+        typeof identity.startedAt === 'string' && identity.startedAt.trim().length > 0
+          ? identity.startedAt.trim()
+          : null;
+
+      let restarted = false;
+      if (knownInstanceId && nextInstanceId && nextInstanceId !== knownInstanceId) {
+        restarted = true;
+      } else if (
+        !nextInstanceId &&
+        knownStartedAt &&
+        nextStartedAt &&
+        nextStartedAt !== knownStartedAt
+      ) {
+        restarted = true;
+      }
+
+      if (nextInstanceId) {
+        knownInstanceId = nextInstanceId;
+      }
+      if (nextStartedAt) {
+        knownStartedAt = nextStartedAt;
+      }
+
+      if (restarted) {
+        lastSeq = 0;
+        wsFailedCount = 0;
+        sseFallbackCycles = 0;
+        pendingRestarted = true;
+      }
+
+      return restarted;
+    };
+
+    const probeHealthIdentity = async (): Promise<boolean> => {
+      if (closed) return false;
+      healthAbortController?.abort();
+      const ctrl = new AbortController();
+      healthAbortController = ctrl;
+      const timeout = setTimeout(() => ctrl.abort(), 1500);
+      try {
+        const res = await this.fetchImpl(`${this._httpUrl}/health`, {
+          method: 'GET',
+          signal: ctrl.signal,
+        });
+        if (!res.ok) return false;
+        const payload = (await res.json()) as {
+          instanceId?: unknown;
+          startedAt?: unknown;
+        };
+        return applyDaemonIdentity(payload);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timeout);
+        if (healthAbortController === ctrl) {
+          healthAbortController = null;
+        }
+      }
+    };
+
     const scheduleReconnect = (): void => {
       if (closed) return;
+      clearWsProbe();
+      if (hasConnectedOnce) {
+        wasDisconnectedSinceConnect = true;
+      }
       emitState('reconnecting');
       const delay = Math.min(this.reconnectBaseMs * 2 ** reconnectAttempt, 10_000);
       reconnectAttempt += 1;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
         if (!closed) {
           void connect();
         }
@@ -300,13 +422,153 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       'ingress.triaged',
     ] as const;
 
+    const attachWsHandlers = (
+      ws: WebSocket,
+      connectAfterSeq: number,
+      isProbe: boolean,
+    ): void => {
+      let opened = false;
+      let restartReconnectPending = false;
+      let emittedReconnectOnOpen = false;
+
+      ws.onopen = () => {
+        if (closed) {
+          ws.close();
+          return;
+        }
+        opened = true;
+        if (isProbe) {
+          probeWs = null;
+          if (activeSse) {
+            const oldSse = activeSse;
+            activeSse = null;
+            oldSse.onopen = null;
+            oldSse.onmessage = null;
+            oldSse.onerror = null;
+            oldSse.close();
+          }
+          clearWsProbe();
+          activeWs = ws;
+        }
+        wsFailedCount = 0;
+        sseFallbackCycles = 0;
+        reconnectAttempt = 0;
+        const shouldNotifyReconnect =
+          !isProbe && (wasDisconnectedSinceConnect || pendingRestarted);
+        const restarted = pendingRestarted;
+        hasConnectedOnce = true;
+        wasDisconnectedSinceConnect = false;
+        pendingRestarted = false;
+        emitState('connected');
+        if (shouldNotifyReconnect) {
+          emittedReconnectOnOpen = true;
+          onReconnected?.({
+            restarted,
+            transport: 'ws',
+            instanceId: knownInstanceId,
+          });
+        }
+        if (!knownInstanceId && !knownStartedAt) {
+          void probeHealthIdentity();
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as {
+            kind?: string;
+            envelope?: DaemonEventEnvelope;
+            instanceId?: unknown;
+            startedAt?: unknown;
+          };
+          if (parsed.kind === 'hello') {
+            const restarted = applyDaemonIdentity(parsed);
+            if (restarted) {
+              if (connectAfterSeq > 0) {
+                // Connected with stale afterSeq against a restarted daemon; reconnect with afterSeq=0.
+                restartReconnectPending = true;
+                ws.close();
+                return;
+              }
+              if (!emittedReconnectOnOpen) {
+                emittedReconnectOnOpen = true;
+              }
+              pendingRestarted = false;
+              onReconnected?.({
+                restarted: true,
+                transport: 'ws',
+                instanceId: knownInstanceId,
+              });
+            }
+            return;
+          }
+          if (parsed.kind === 'event' && parsed.envelope) {
+            handleEnvelope(parsed.envelope);
+          }
+        } catch {
+          // Ignore non-envelope frames.
+        }
+      };
+
+      ws.onerror = () => {
+        if (!opened && !isProbe) {
+          wsFailedCount += 1;
+        }
+      };
+
+      ws.onclose = () => {
+        if (isProbe && !opened) {
+          if (probeWs === ws) {
+            probeWs = null;
+          }
+          if (!closed && activeSse) {
+            scheduleWsRecoveryProbe();
+          }
+          return;
+        }
+        if (activeWs === ws) {
+          activeWs = null;
+        }
+        if (closed) return;
+        if (restartReconnectPending) {
+          wasDisconnectedSinceConnect = true;
+          void connect();
+          return;
+        }
+        scheduleReconnect();
+      };
+    };
+
+    const scheduleWsRecoveryProbe = (): void => {
+      if (closed || !this.webSocketCtor || !activeSse) return;
+      if (wsProbeTimer) clearTimeout(wsProbeTimer);
+      wsProbeTimer = setTimeout(() => {
+        wsProbeTimer = null;
+        if (closed || !this.webSocketCtor || !activeSse || activeWs) return;
+        const probeAfterSeq = lastSeq;
+        const probeUrl = appendQueryParams(this._wsUrl, {
+          afterSeq: probeAfterSeq > 0 ? probeAfterSeq : undefined,
+          token: this._authToken,
+        });
+        try {
+          const ws = new this.webSocketCtor(probeUrl);
+          probeWs = ws;
+          attachWsHandlers(ws, probeAfterSeq, true);
+        } catch {
+          scheduleWsRecoveryProbe();
+        }
+      }, this.wsRetryAfterSseMs);
+    };
+
     const connectSse = (): void => {
       if (!this.eventSourceCtor) {
+        wsFailedCount = 0;
         scheduleReconnect();
         return;
       }
+      const connectAfterSeq = lastSeq;
       const sseUrl = appendQueryParams(`${this._httpUrl}/events`, {
-        afterSeq: lastSeq > 0 ? lastSeq : undefined,
+        afterSeq: connectAfterSeq > 0 ? connectAfterSeq : undefined,
         token: this._authToken,
       });
       const sse = new this.eventSourceCtor(sseUrl);
@@ -321,19 +583,74 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
           // Ignore malformed event line.
         }
       };
+      const onSseHello = (ev: Event): void => {
+        const msgEv = ev as MessageEvent;
+        if (typeof msgEv.data !== 'string') return;
+        try {
+          const hello = JSON.parse(msgEv.data) as {
+            instanceId?: unknown;
+            startedAt?: unknown;
+          };
+          const restarted = applyDaemonIdentity(hello);
+          if (restarted) {
+            if (connectAfterSeq > 0 || this.webSocketCtor) {
+              clearWsProbe();
+              sse.onopen = null;
+              sse.onmessage = null;
+              sse.onerror = null;
+              sse.close();
+              if (activeSse === sse) activeSse = null;
+              wasDisconnectedSinceConnect = true;
+              void connect();
+              return;
+            }
+            pendingRestarted = false;
+            onReconnected?.({
+              restarted: true,
+              transport: 'sse',
+              instanceId: knownInstanceId,
+            });
+          }
+        } catch {
+          // Ignore malformed hello frame.
+        }
+      };
       sse.onopen = () => {
+        if (closed) {
+          sse.close();
+          return;
+        }
         reconnectAttempt = 0;
+        const shouldNotifyReconnect = wasDisconnectedSinceConnect || pendingRestarted;
+        const restarted = pendingRestarted;
+        hasConnectedOnce = true;
+        wasDisconnectedSinceConnect = false;
+        pendingRestarted = false;
         emitState('connected');
+        if (shouldNotifyReconnect) {
+          onReconnected?.({
+            restarted,
+            transport: 'sse',
+            instanceId: knownInstanceId,
+          });
+        }
+        if (this.webSocketCtor) {
+          scheduleWsRecoveryProbe();
+        }
       };
       sse.onmessage = onSseFrame;
       if (typeof sse.addEventListener === 'function') {
+        sse.addEventListener('daemon.hello', onSseHello);
         for (const eventType of SSE_EVENT_TYPES) {
           sse.addEventListener(eventType, onSseFrame);
         }
       }
       sse.onerror = () => {
+        clearWsProbe();
         sse.close();
-        activeSse = null;
+        if (activeSse === sse) {
+          activeSse = null;
+        }
         scheduleReconnect();
       };
     };
@@ -342,55 +659,38 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       await this.init();
       if (closed) return;
 
-      emitState(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+      emitState(hasConnectedOnce || reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
 
-      if (!this.webSocketCtor || wsFailedCount >= 2) {
+      if (hasConnectedOnce || reconnectAttempt > 0) {
+        await probeHealthIdentity();
+        if (closed) return;
+      }
+
+      if (!this.webSocketCtor) {
         connectSse();
         return;
       }
 
+      if (wsFailedCount >= 2) {
+        if (sseFallbackCycles < 2) {
+          sseFallbackCycles += 1;
+          connectSse();
+          return;
+        }
+        // Never stay locked in SSE permanently: periodically reset and retry WebSocket.
+        wsFailedCount = 0;
+        sseFallbackCycles = 0;
+      }
+
+      const connectAfterSeq = lastSeq;
       const url = appendQueryParams(this._wsUrl, {
-        afterSeq: lastSeq > 0 ? lastSeq : undefined,
+        afterSeq: connectAfterSeq > 0 ? connectAfterSeq : undefined,
         token: this._authToken,
       });
-      let opened = false;
       try {
         const ws = new this.webSocketCtor(url);
         activeWs = ws;
-
-        ws.onopen = () => {
-          opened = true;
-          wsFailedCount = 0;
-          reconnectAttempt = 0;
-          emitState('connected');
-        };
-
-        ws.onmessage = (event) => {
-          try {
-            const parsed = JSON.parse(String(event.data)) as {
-              kind?: string;
-              envelope?: DaemonEventEnvelope;
-            };
-            if (parsed.kind === 'event' && parsed.envelope) {
-              handleEnvelope(parsed.envelope);
-            }
-          } catch {
-            // Ignore non-envelope frames.
-          }
-        };
-
-        ws.onerror = () => {
-          if (!opened) {
-            wsFailedCount += 1;
-          }
-        };
-
-        ws.onclose = () => {
-          activeWs = null;
-          if (!closed) {
-            scheduleReconnect();
-          }
-        };
+        attachWsHandlers(ws, connectAfterSeq, false);
       } catch {
         wsFailedCount += 1;
         scheduleReconnect();
@@ -401,7 +701,13 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
 
     return () => {
       closed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      healthAbortController?.abort();
+      healthAbortController = null;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      clearWsProbe();
       if (activeWs) {
         activeWs.close();
         activeWs = null;
@@ -410,6 +716,7 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
         activeSse.close();
         activeSse = null;
       }
+      this._connectionState = 'disconnected';
       onStateChange?.('disconnected');
     };
   }

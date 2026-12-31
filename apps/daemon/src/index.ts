@@ -10,10 +10,26 @@ async function main(): Promise<void> {
     `[tina-daemon] listening on unix://${config.socketPath} and ${daemon.httpTransport.baseUrl}\n`,
   );
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     process.stdout.write(`[tina-daemon] received ${signal}, shutting down...\n`);
-    await daemon.stop();
-    process.exit(0);
+    const hardExitTimer = setTimeout(() => {
+      process.stderr.write('[tina-daemon] shutdown timed out, forcing exit\n');
+      process.exit(1);
+    }, 10_000);
+    hardExitTimer.unref?.();
+    try {
+      await daemon.stop();
+      clearTimeout(hardExitTimer);
+      process.exit(0);
+    } catch (err: unknown) {
+      clearTimeout(hardExitTimer);
+      const message = err instanceof Error ? err.stack ?? err.message : String(err);
+      process.stderr.write(`[tina-daemon] shutdown error: ${message}\n`);
+      process.exit(1);
+    }
   };
 
   process.once('SIGINT', () => void shutdown('SIGINT'));

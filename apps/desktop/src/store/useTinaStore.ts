@@ -994,6 +994,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const selectedItemIdRef = useRef<string | null>(selectedItemId);
+  selectedItemIdRef.current = selectedItemId;
+  const prevConnectionStateRef = useRef<ConnectionState>('connecting');
   const streamingBySessionIdRef = useRef<Record<string, StreamingBuffer>>(streamingBySessionId);
   streamingBySessionIdRef.current = streamingBySessionId;
   const cancelledTurnIdsRef = useRef<Set<string>>(new Set());
@@ -1372,6 +1375,28 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     }
   }, [client, notify, refreshUsageAndAutomation]);
 
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
+  const loadSessionHistoryRef = useRef(loadSessionHistory);
+  loadSessionHistoryRef.current = loadSessionHistory;
+  const loadSessionQueueRef = useRef(loadSessionQueue);
+  loadSessionQueueRef.current = loadSessionQueue;
+  const loadItemEventsRef = useRef(loadItemEvents);
+  loadItemEventsRef.current = loadItemEvents;
+
+  const syncAfterReconnect = useCallback(() => {
+    void refreshAllRef.current();
+    const activeSid = activeSessionIdRef.current;
+    if (activeSid) {
+      void loadSessionHistoryRef.current(activeSid);
+      void loadSessionQueueRef.current(activeSid);
+    }
+    const openItemId = selectedItemIdRef.current;
+    if (openItemId) {
+      void loadItemEventsRef.current(openItemId);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
@@ -1392,6 +1417,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   // Real-time event stream (WS with SSE fallback & auto-reconnect)
   useEffect(() => {
+    let lastSyncedReconnectAt = 0;
+    const triggerReconnectSync = () => {
+      const now = Date.now();
+      if (now - lastSyncedReconnectAt < 200) return;
+      lastSyncedReconnectAt = now;
+      syncAfterReconnect();
+    };
+
     const unsubscribe = client.subscribeEvents(
       (envelope: DaemonEventEnvelope) => {
         const ev = envelope.event;
@@ -2189,7 +2222,20 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             break;
         }
       },
-      (state) => setConnectionState(state),
+      (state) => {
+        const prev = prevConnectionStateRef.current;
+        prevConnectionStateRef.current = state;
+        setConnectionState(state);
+        if (
+          state === 'connected' &&
+          (prev === 'reconnecting' || prev === 'disconnected')
+        ) {
+          triggerReconnectSync();
+        }
+      },
+      () => {
+        triggerReconnectSync();
+      },
     );
 
     return unsubscribe;
@@ -2201,6 +2247,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     refreshUsageAndAutomation,
     rememberCancelledTurnId,
     rememberCancelledWorkerId,
+    syncAfterReconnect,
   ]);
 
   // Preview Split Pane operations

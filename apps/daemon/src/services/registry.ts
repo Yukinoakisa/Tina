@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   DaemonEvent,
   DaemonEventEnvelope,
@@ -83,6 +84,7 @@ export interface DaemonServiceContainer {
   readonly controlPlane: ControlPlane;
   readonly cronEngine: CronEngine;
   readonly ingress: IngressGateway;
+  readonly instanceId: string;
   readonly startedAt: string;
 }
 
@@ -155,6 +157,7 @@ export function createServiceContainer(
     controlPlane,
     cronEngine,
     ingress,
+    instanceId: crypto.randomUUID(),
     startedAt: new Date().toISOString(),
   };
 }

@@ -11,6 +11,7 @@ import type { DaemonEventBus } from '../services/registry.js';
  */
 export class UnixSocketTransport {
   private server: net.Server | null = null;
+  private readonly activeSockets = new Map<net.Socket, () => void>();
 
   constructor(
     private readonly socketPath: string,
@@ -25,6 +26,12 @@ export class UnixSocketTransport {
     const server = net.createServer((socket) => {
       let buffer = '';
       let unsubscribe: (() => void) | null = null;
+      const cleanup = (): void => {
+        this.activeSockets.delete(socket);
+        unsubscribe?.();
+        unsubscribe = null;
+      };
+      this.activeSockets.set(socket, cleanup);
       socket.setEncoding('utf8');
 
       socket.on('data', (chunk: string) => {
@@ -43,10 +50,8 @@ export class UnixSocketTransport {
         }
       });
 
-      socket.on('close', () => {
-        unsubscribe?.();
-        unsubscribe = null;
-      });
+      socket.once('close', cleanup);
+      socket.once('error', cleanup);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -65,11 +70,34 @@ export class UnixSocketTransport {
   }
 
   async stop(): Promise<void> {
+    for (const [socket, cleanup] of Array.from(this.activeSockets.entries())) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore socket destroy errors.
+      }
+    }
+    this.activeSockets.clear();
+
     if (!this.server) return;
     const active = this.server;
     this.server = null;
     await new Promise<void>((resolve) => {
-      active.close(() => resolve());
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(done, 1500);
+      fallbackTimer.unref?.();
+      active.close(() => done());
     });
     await fs.rm(this.socketPath, { force: true });
   }

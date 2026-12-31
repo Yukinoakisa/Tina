@@ -27,6 +27,7 @@ export class TinaDaemon {
   readonly router: RpcRouter;
   readonly unixTransport: UnixSocketTransport;
   readonly httpTransport: HttpTransport;
+  private stopPromise: Promise<void> | null = null;
 
   constructor(
     private readonly config: DaemonConfig,
@@ -49,6 +50,8 @@ export class TinaDaemon {
       config.authToken,
       () => ({
         version: DAEMON_VERSION,
+        instanceId: this.services.instanceId,
+        startedAt: this.services.startedAt,
       }),
       (channelId, headers, rawBody) =>
         this.services.ingress.handleWebhook(channelId, headers, rawBody),
@@ -154,6 +157,7 @@ export class TinaDaemon {
         name: '@tina/daemon',
         version: DAEMON_VERSION,
         pid: process.pid,
+        instanceId: this.services.instanceId,
         startedAt: this.services.startedAt,
         socketPath: this.config.socketPath,
         httpUrl: this.httpTransport.baseUrl,
@@ -496,6 +500,7 @@ export class TinaDaemon {
           name: '@tina/daemon',
           version: DAEMON_VERSION,
           pid: process.pid,
+          instanceId: this.services.instanceId,
           startedAt: this.services.startedAt,
           httpUrl: this.httpTransport.baseUrl,
           wsUrl: this.httpTransport.wsUrl,
@@ -517,12 +522,45 @@ export class TinaDaemon {
     }
   }
 
-  async stop(): Promise<void> {
-    this.services.cronEngine.stop();
-    await this.services.ingress.stop();
-    await this.services.controlPlane.dispose();
-    await Promise.all([this.unixTransport.stop(), this.httpTransport.stop()]);
-    await fs.rm(this.config.runtimeInfoPath, { force: true }).catch(() => undefined);
-    this.services.store.close();
+  async stop(options?: { timeoutMs?: number }): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+
+    const stepTimeoutMs = Math.max(500, options?.timeoutMs ?? 4000);
+    const runBounded = async (task: Promise<unknown>): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          task.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, stepTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    this.stopPromise = (async () => {
+      // 1. Stop scheduled jobs & external ingress first so no new work arrives.
+      this.services.cronEngine.stop();
+      await runBounded(this.services.ingress.stop());
+
+      // 2. Atomically abort all active session runs, silent Tina item wakes, and child process trees.
+      await runBounded(this.services.controlPlane.dispose());
+
+      // 3. Force-close HTTP/WS/SSE and Unix socket transports without hanging on keep-alive connections.
+      await runBounded(
+        Promise.allSettled([this.unixTransport.stop(), this.httpTransport.stop()]),
+      );
+
+      // 4. Clean runtime metadata and close SQLite last.
+      await fs.rm(this.config.runtimeInfoPath, { force: true }).catch(() => undefined);
+      this.services.store.close();
+    })();
+
+    return this.stopPromise;
   }
 }

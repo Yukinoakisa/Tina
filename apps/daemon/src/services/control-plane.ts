@@ -479,21 +479,81 @@ export class ControlPlane {
     this.httpUrlProvider = provider;
   }
 
-  async dispose(): Promise<void> {
-    this.disposed = true;
-    const abortTasks: Promise<unknown>[] = [];
-    for (const wake of this.activeItemWakes.values()) {
-      wake.controller.abort();
-      if (wake.handle) {
-        abortTasks.push(wake.handle.abort('daemon_shutdown').catch(() => undefined));
-      }
+  async stopAllActiveRuns(reason = 'daemon_shutdown'): Promise<{
+    stoppedSessionIds: string[];
+    stoppedWakeItemIds: string[];
+  }> {
+    const stoppedSessionIds = new Set<string>();
+    const stoppedWakeItemIds = new Set<string>();
+
+    // Clear all pending queued turns immediately so nothing drains while stopping.
+    for (const sessionId of Array.from(this.pendingQueues.keys())) {
+      this.clearSessionQueue(sessionId, true);
     }
-    const chainTasks = Array.from(this.itemWakeChains.values()).map((p) =>
-      p.catch(() => undefined),
-    );
-    await Promise.allSettled([...abortTasks, ...chainTasks]);
+    this.pendingQueues.clear();
+
+    // Mark any starting sessions as cancelled so they exit before spawning.
+    for (const sessionId of Array.from(this.startingSessions)) {
+      this.cancelledStartingSessions.add(sessionId);
+    }
+
+    // Multiple passes ensure runs that transitioned from startingSessions -> activeRuns
+    // or queued wakes that started right at the boundary are also atomically aborted.
+    for (let pass = 0; pass < 3; pass++) {
+      const runningSessionIds = Array.from(this.activeRuns.keys());
+      const activeWakes = Array.from(this.activeItemWakes.entries());
+      const wakeChains = Array.from(this.itemWakeChains.values());
+
+      if (
+        runningSessionIds.length === 0 &&
+        activeWakes.length === 0 &&
+        wakeChains.length === 0
+      ) {
+        break;
+      }
+
+      const tasks: Promise<unknown>[] = [];
+
+      for (const sessionId of runningSessionIds) {
+        stoppedSessionIds.add(sessionId);
+        tasks.push(
+          this.stopSession(sessionId, reason, {
+            cancelKind: 'system',
+            waitForCompletion: true,
+          }).catch(() => undefined),
+        );
+      }
+
+      for (const [itemId, wake] of activeWakes) {
+        stoppedWakeItemIds.add(itemId);
+        wake.controller.abort();
+        if (wake.handle) {
+          tasks.push(wake.handle.abort(reason).catch(() => undefined));
+        }
+      }
+
+      for (const chain of wakeChains) {
+        tasks.push(chain.catch(() => undefined));
+      }
+
+      await Promise.allSettled(tasks);
+    }
+
     this.activeItemWakes.clear();
     this.itemWakeChains.clear();
+    this.pendingQueues.clear();
+    this.startingSessions.clear();
+    this.cancelledStartingSessions.clear();
+
+    return {
+      stoppedSessionIds: Array.from(stoppedSessionIds),
+      stoppedWakeItemIds: Array.from(stoppedWakeItemIds),
+    };
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.stopAllActiveRuns('daemon_shutdown');
   }
 
   // ---------------------------------------------------------------------------
@@ -1356,6 +1416,9 @@ export class ControlPlane {
     syncedSessionId?: string | null;
     rollover?: SessionRolloverResult | null;
   }> {
+    if (this.disposed) {
+      throw new TinaError('CONFLICT', 'Daemon is shutting down');
+    }
     let session = this.deps.store.getSession(input.sessionId);
     if (!session) {
       throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
@@ -1540,7 +1603,7 @@ export class ControlPlane {
             : `Session not found: ${input.sessionId}`,
         );
       }
-      if (this.cancelledStartingSessions.has(input.sessionId)) {
+      if (this.disposed || this.cancelledStartingSessions.has(input.sessionId)) {
         this.cancelledStartingSessions.delete(input.sessionId);
         return {
           session: latest,
@@ -1556,7 +1619,7 @@ export class ControlPlane {
         thinkingLevel: input.thinkingLevel,
       });
 
-      if (this.cancelledStartingSessions.has(input.sessionId)) {
+      if (this.disposed || this.cancelledStartingSessions.has(input.sessionId)) {
         this.cancelledStartingSessions.delete(input.sessionId);
         return {
           session,
@@ -1607,8 +1670,13 @@ export class ControlPlane {
     const hasPendingQueued = this.getQueueSnapshot(session.id).length > 0;
     const rollover: SessionRolloverResult | null = null;
 
-    // Auto-consume FIFO queue ONLY after a normal completion (never after manual stop or interrupt-now).
-    if (!turn.aborted && !this.interruptingSessions.has(session.id) && hasPendingQueued) {
+    // Auto-consume FIFO queue ONLY after a normal completion (never after manual stop, shutdown, or interrupt-now).
+    if (
+      !this.disposed &&
+      !turn.aborted &&
+      !this.interruptingSessions.has(session.id) &&
+      hasPendingQueued
+    ) {
       this.scheduleNextQueuedTurn(session.id);
     }
 
@@ -1688,7 +1756,7 @@ export class ControlPlane {
   }
 
   private async drainNextQueuedTurn(sessionId: string): Promise<void> {
-    if (this.isSessionBusy(sessionId)) return;
+    if (this.disposed || this.isSessionBusy(sessionId)) return;
     const session = this.deps.store.getSession(sessionId);
     if (!session || session.status === 'archived') {
       this.clearSessionQueue(sessionId);
@@ -2362,7 +2430,7 @@ export class ControlPlane {
       let handle: HarnessRunHandle | null = null;
       let startError: unknown = null;
       activeRun.startPromise = (async () => {
-        if (activeRun.cancelled || controller.signal.aborted) {
+        if (this.disposed || activeRun.cancelled || controller.signal.aborted) {
           return;
         }
         try {
@@ -2383,11 +2451,11 @@ export class ControlPlane {
           });
           activeRun.handle = started;
           handle = started;
-          if (started.pid && !activeRun.cancelled) {
+          if (started.pid && !activeRun.cancelled && !this.disposed) {
             this.deps.store.updateWorker({ workerId: worker.id, pid: started.pid });
           }
-          if (activeRun.cancelled || controller.signal.aborted) {
-            await started.abort(activeRun.cancelReason ?? 'user_stop');
+          if (this.disposed || activeRun.cancelled || controller.signal.aborted) {
+            await started.abort(activeRun.cancelReason ?? 'daemon_shutdown');
           }
         } catch (err) {
           startError = err;

@@ -15,6 +15,7 @@ import { SettingsModal } from './components/SettingsModal.js';
 
 function WorkbenchShell() {
   const {
+    connectionState,
     sidebarCollapsed,
     setSidebarCollapsed,
     setSelectedItemId,
@@ -113,8 +114,32 @@ function WorkbenchShell() {
     setBotEditorOpen(true);
   };
 
+  const showConnectionBanner =
+    connectionState === 'reconnecting' || connectionState === 'disconnected';
+
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink text-[13px]">
+      {showConnectionBanner && (
+        <div
+          data-testid="daemon-connection-banner"
+          role="status"
+          aria-live="polite"
+          className="flex shrink-0 items-center justify-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3 py-1 text-[11.5px] text-ink-secondary"
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              connectionState === 'reconnecting'
+                ? 'bg-needs-you animate-pulse'
+                : 'bg-danger'
+            }`}
+          />
+          <span>
+            {connectionState === 'reconnecting'
+              ? '与后台服务断开，正在重连…'
+              : '与后台服务连接已断开'}
+          </span>
+        </div>
+      )}
       <Group
         orientation="horizontal"
         className="h-full min-h-0 w-full min-w-0 flex-1 overflow-hidden"

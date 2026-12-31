@@ -113,9 +113,19 @@ export async function terminateChildProcessTree(
       sendSignal('SIGKILL');
     }
   }, graceMs);
+  timer.unref?.();
 
   await exited;
   clearTimeout(timer);
+
+  // Best-effort sweep of any surviving grandchildren in the detached process group.
+  if (pid && process.platform !== 'win32') {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      // Process group already empty.
+    }
+  }
 }
 
 interface PreparedCliInvocation {

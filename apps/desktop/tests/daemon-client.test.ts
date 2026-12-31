@@ -194,4 +194,196 @@ describe('TinaDaemonClient concurrent init()', () => {
     expect(openedWsUrls).toEqual(['ws://127.0.0.1:17997/ws?token=secret_local_token_abc']);
     unsub();
   });
+
+  it('P1 #11: resets lastSeq to 0 and triggers onReconnected when Daemon restarts with a new instanceId', async () => {
+    let currentInstanceId = 'inst_first_run';
+    let currentStartedAt = '2026-12-31T08:00:00.000Z';
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            service: 'tina-daemon',
+            instanceId: currentInstanceId,
+            startedAt: currentStartedAt,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: {} }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    const openedWsUrls: string[] = [];
+    const wsInstances: FakeReconnectWs[] = [];
+
+    class FakeReconnectWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public readonly url: string) {
+        openedWsUrls.push(url);
+        wsInstances.push(this);
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onmessage?.({
+            data: JSON.stringify({
+              kind: 'hello',
+              instanceId: currentInstanceId,
+              startedAt: currentStartedAt,
+            }),
+          } as MessageEvent);
+        });
+      }
+      close(): void {
+        queueMicrotask(() => this.onclose?.());
+      }
+    }
+
+    const client = new TinaDaemonClient({
+      httpUrl: 'http://127.0.0.1:17996',
+      fetchImpl,
+      webSocketCtor: FakeReconnectWs as unknown as typeof WebSocket,
+      reconnectBaseMs: 15,
+    });
+
+    const receivedSeqs: number[] = [];
+    const states: string[] = [];
+    const reconnects: Array<{ restarted: boolean; transport: string }> = [];
+
+    const unsub = client.subscribeEvents(
+      (env) => receivedSeqs.push(env.seq),
+      (st) => states.push(st),
+      (info) => reconnects.push({ restarted: info.restarted, transport: info.transport }),
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wsInstances).toHaveLength(1);
+    expect(openedWsUrls[0]).toBe('ws://127.0.0.1:17996/ws');
+    expect(client.connectionState).toBe('connected');
+
+    // Receive seq 42 from instance 1
+    wsInstances[0]!.onmessage?.({
+      data: JSON.stringify({
+        kind: 'event',
+        envelope: {
+          seq: 42,
+          timestamp: '2026-12-31T08:01:00.000Z',
+          event: { type: 'daemon.heartbeat', timestamp: '2026-12-31T08:01:00.000Z' },
+        },
+      }),
+    } as MessageEvent);
+    expect(receivedSeqs).toEqual([42]);
+
+    // Simulate Daemon restart (new instanceId) and socket drop
+    currentInstanceId = 'inst_second_run';
+    currentStartedAt = '2026-12-31T08:05:00.000Z';
+    wsInstances[0]!.onclose?.();
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(wsInstances.length).toBeGreaterThanOrEqual(2);
+    // Critical: second WS connection must NOT pass stale afterSeq=42 after daemon restart
+    expect(openedWsUrls[1]).toBe('ws://127.0.0.1:17996/ws');
+    expect(reconnects.some((r) => r.restarted === true)).toBe(true);
+    expect(states).toContain('reconnecting');
+    expect(client.connectionState).toBe('connected');
+
+    // Verify new event with seq=1 from restarted daemon is delivered
+    wsInstances[1]!.onmessage?.({
+      data: JSON.stringify({
+        kind: 'event',
+        envelope: {
+          seq: 1,
+          timestamp: '2026-12-31T08:05:01.000Z',
+          event: { type: 'daemon.heartbeat', timestamp: '2026-12-31T08:05:01.000Z' },
+        },
+      }),
+    } as MessageEvent);
+    expect(receivedSeqs).toEqual([42, 1]);
+
+    unsub();
+    expect(client.connectionState).toBe('disconnected');
+  });
+
+  it('P1 #11: falls back to SSE after 2 WS failures but recovers back to WebSocket instead of locking permanently into SSE', async () => {
+    let wsShouldFail = true;
+    let wsAttempts = 0;
+    let wsOpened = 0;
+    let sseOpened = 0;
+    let sseClosed = 0;
+
+    class FlakyWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public readonly url: string) {
+        wsAttempts += 1;
+        if (wsShouldFail) {
+          queueMicrotask(() => {
+            this.onerror?.();
+            this.onclose?.();
+          });
+        } else {
+          queueMicrotask(() => {
+            wsOpened += 1;
+            this.onopen?.();
+          });
+        }
+      }
+      close(): void {}
+    }
+
+    class FallbackEventSource {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public readonly url: string) {
+        queueMicrotask(() => {
+          sseOpened += 1;
+          this.onopen?.();
+        });
+      }
+      addEventListener(): void {}
+      close(): void {
+        sseClosed += 1;
+      }
+    }
+
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true, service: 'tina-daemon', instanceId: 'inst_a' }), {
+        status: 200,
+      }),
+    ) as unknown as typeof fetch;
+
+    const client = new TinaDaemonClient({
+      httpUrl: 'http://127.0.0.1:17995',
+      fetchImpl,
+      webSocketCtor: FlakyWebSocket as unknown as typeof WebSocket,
+      eventSourceCtor: FallbackEventSource as unknown as typeof EventSource,
+      reconnectBaseMs: 10,
+      wsRetryAfterSseMs: 30,
+    });
+
+    const unsub = client.subscribeEvents(() => {});
+
+    // Wait for 2 failed WS attempts -> temporary SSE fallback
+    await new Promise((r) => setTimeout(r, 80));
+    expect(wsAttempts).toBeGreaterThanOrEqual(2);
+    expect(sseOpened).toBeGreaterThanOrEqual(1);
+
+    // Now WS becomes healthy again; client must probe & upgrade back to WS and close SSE
+    wsShouldFail = false;
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(wsOpened).toBeGreaterThanOrEqual(1);
+    expect(sseClosed).toBeGreaterThanOrEqual(1);
+
+    unsub();
+  });
 });

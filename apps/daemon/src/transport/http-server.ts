@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import type net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createRpcError, JsonRpcErrorCode } from '@tina/core';
@@ -23,6 +24,8 @@ export interface HttpHealthPayload {
   ok: true;
   service: 'tina-daemon';
   version?: string;
+  instanceId?: string;
+  startedAt?: string;
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -92,6 +95,11 @@ export class HttpTransport {
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort: number;
+  private readonly sockets = new Set<net.Socket>();
+  private readonly sseClients = new Set<{
+    res: http.ServerResponse;
+    unsubscribe: () => void;
+  }>();
 
   constructor(
     private readonly host: string,
@@ -127,6 +135,13 @@ export class HttpTransport {
   async start(): Promise<void> {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
+    });
+
+    server.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => {
+        this.sockets.delete(socket);
+      });
     });
 
     const wss = new WebSocketServer({ noServer: true });
@@ -180,8 +195,32 @@ export class HttpTransport {
   }
 
   async stop(): Promise<void> {
+    // 1. Proactively end all active SSE streams so keep-alive responses cannot stall close().
+    for (const client of Array.from(this.sseClients)) {
+      try {
+        client.unsubscribe();
+      } catch {
+        // Ignore subscriber cleanup errors during shutdown.
+      }
+      try {
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          client.res.end();
+        }
+        client.res.destroy();
+      } catch {
+        // Ignore response teardown errors.
+      }
+    }
+    this.sseClients.clear();
+
+    // 2. Proactively terminate all active WebSocket connections.
     if (this.wss) {
       for (const client of this.wss.clients) {
+        try {
+          client.close(1001, 'Daemon shutting down');
+        } catch {
+          // Ignore graceful close failures.
+        }
         client.terminate();
       }
       this.wss.close();
@@ -191,8 +230,30 @@ export class HttpTransport {
     if (!this.server) return;
     const active = this.server;
     this.server = null;
+
+    // 3. Force-close idle and active HTTP connections so server.close() resolves immediately.
+    active.closeIdleConnections?.();
+    active.closeAllConnections?.();
+    for (const socket of Array.from(this.sockets)) {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore socket destroy errors.
+      }
+    }
+    this.sockets.clear();
+
     await new Promise<void>((resolve) => {
-      active.close(() => resolve());
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(done, 1500);
+      fallbackTimer.unref?.();
+      active.close(() => done());
     });
   }
 
@@ -202,6 +263,18 @@ export class HttpTransport {
     const afterSeqParam = url.searchParams.get('afterSeq');
     const parsedAfter = afterSeqParam ? Number.parseInt(afterSeqParam, 10) : Number.NaN;
     const afterSeq = Number.isFinite(parsedAfter) ? parsedAfter : undefined;
+
+    const meta = this.getHealthMeta?.() ?? {};
+    if (ws.readyState === ws.OPEN) {
+      ws.send(
+        JSON.stringify({
+          kind: 'hello',
+          ...(meta.instanceId ? { instanceId: meta.instanceId } : {}),
+          ...(meta.startedAt ? { startedAt: meta.startedAt } : {}),
+          ...(meta.version ? { version: meta.version } : {}),
+        }),
+      );
+    }
 
     const unsubscribe = this.eventBus.subscribe((envelope) => {
       if (ws.readyState === ws.OPEN) {
@@ -264,6 +337,8 @@ export class HttpTransport {
         ok: true,
         service: 'tina-daemon',
         ...(meta.version ? { version: meta.version } : {}),
+        ...(meta.instanceId ? { instanceId: meta.instanceId } : {}),
+        ...(meta.startedAt ? { startedAt: meta.startedAt } : {}),
       };
       res.writeHead(200, {
         ...corsHeaders,
@@ -353,6 +428,7 @@ export class HttpTransport {
         return;
       }
 
+      const meta = this.getHealthMeta?.() ?? {};
       req.socket?.setNoDelay?.(true);
       res.writeHead(200, {
         ...corsHeaders,
@@ -360,9 +436,17 @@ export class HttpTransport {
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
+        ...(meta.instanceId ? { 'x-tina-instance-id': meta.instanceId } : {}),
       });
       res.flushHeaders?.();
       res.write(': connected\n\n');
+      res.write(
+        `event: daemon.hello\ndata: ${JSON.stringify({
+          ...(meta.instanceId ? { instanceId: meta.instanceId } : {}),
+          ...(meta.startedAt ? { startedAt: meta.startedAt } : {}),
+          ...(meta.version ? { version: meta.version } : {}),
+        })}\n\n`,
+      );
 
       const lastEventIdHeader = req.headers['last-event-id'];
       const afterSeqQuery = url.searchParams.get('afterSeq');
@@ -380,9 +464,18 @@ export class HttpTransport {
         );
       }, afterSeq);
 
-      req.on('close', () => {
+      const sseClient = { res, unsubscribe };
+      this.sseClients.add(sseClient);
+
+      let cleaned = false;
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        this.sseClients.delete(sseClient);
         unsubscribe();
-      });
+      };
+      req.once('close', cleanup);
+      res.once('close', cleanup);
       return;
     }
 

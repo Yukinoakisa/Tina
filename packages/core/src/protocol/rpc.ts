@@ -112,6 +112,7 @@ export interface DaemonInfoResult {
   name: string;
   version: string;
   pid: number;
+  instanceId?: string;
   startedAt: string;
   socketPath: string;
   httpUrl: string;
