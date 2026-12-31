@@ -88,7 +88,7 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
   private readonly eventSourceCtor?: typeof EventSource;
   private readonly reconnectBaseMs: number;
   private nextId = 1;
-  private initialized = false;
+  private initPromise: Promise<{ httpUrl: string; wsUrl: string }> | null = null;
 
   constructor(options: DaemonClientOptions = {}) {
     this.explicitHttpUrl = options.httpUrl?.replace(/\/+$/, '');
@@ -114,24 +114,27 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
   }
 
   async init(): Promise<{ httpUrl: string; wsUrl: string }> {
-    if (this.initialized) {
-      return { httpUrl: this._httpUrl, wsUrl: this._wsUrl };
+    if (this.initPromise) {
+      return this.initPromise;
     }
-    this.initialized = true;
 
-    if (!this.explicitHttpUrl && typeof window !== 'undefined' && window.tina?.getDaemonEndpoint) {
-      try {
-        const ep = await window.tina.getDaemonEndpoint();
-        if (ep?.httpUrl) {
-          this._httpUrl = ep.httpUrl.replace(/\/+$/, '');
-          this._wsUrl = ep.wsUrl || toWsUrl(this._httpUrl);
+    this.initPromise = (async () => {
+      if (!this.explicitHttpUrl && typeof window !== 'undefined' && window.tina?.getDaemonEndpoint) {
+        try {
+          const ep = await window.tina.getDaemonEndpoint();
+          if (ep?.httpUrl) {
+            this._httpUrl = ep.httpUrl.replace(/\/+$/, '');
+            this._wsUrl = ep.wsUrl || toWsUrl(this._httpUrl);
+          }
+        } catch {
+          // Fallback to default local endpoint.
         }
-      } catch {
-        // Fallback to default local endpoint.
       }
-    }
 
-    return { httpUrl: this._httpUrl, wsUrl: this._wsUrl };
+      return { httpUrl: this._httpUrl, wsUrl: this._wsUrl };
+    })();
+
+    return this.initPromise;
   }
 
   async call<M extends RpcMethodName>(

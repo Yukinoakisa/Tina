@@ -2,9 +2,40 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_DAEMON_HOST = '127.0.0.1';
 export const DEFAULT_DAEMON_PORT = 17420;
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Resolves `@tina/daemon`'s compiled entry point relative to this Electron module
+ * directory (`apps/desktop/electron` or `apps/desktop/dist-electron`).
+ */
+export function resolveDefaultDaemonEntryPath(baseDir: string = MODULE_DIR): string {
+  return path.resolve(baseDir, '..', '..', 'daemon', 'dist', 'index.js');
+}
+
+/**
+ * Resolves the Node.js binary used to launch `@tina/daemon`.
+ * Inside Electron main (`process.versions.electron` present), `process.execPath`
+ * points to the Electron app binary rather than Node.js (and uses a different ABI
+ * for native addons such as `better-sqlite3`), so prefer an explicit Node binary.
+ */
+export function resolveDefaultNodeExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  versions: Pick<NodeJS.ProcessVersions, 'electron'> = process.versions,
+  execPath: string = process.execPath,
+): string {
+  if (env['TINA_NODE_EXECUTABLE']) {
+    return env['TINA_NODE_EXECUTABLE'];
+  }
+  if (versions.electron) {
+    return env['npm_node_execpath'] || 'node';
+  }
+  return execPath;
+}
 
 export interface DaemonEndpointInfo {
   httpUrl: string;
@@ -105,8 +136,10 @@ export class DaemonManager {
 
     this.daemonEntryPath =
       options.daemonEntryPath ??
-      path.resolve(process.cwd(), 'apps', 'daemon', 'dist', 'index.js');
-    this.nodeExecutable = options.nodeExecutable ?? process.execPath;
+      env['TINA_DAEMON_ENTRY'] ??
+      resolveDefaultDaemonEntryPath();
+    this.nodeExecutable =
+      options.nodeExecutable ?? resolveDefaultNodeExecutable(env);
     this.startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 150;
     this.fetchImpl =

@@ -1,6 +1,11 @@
 // @vitest-environment node
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { DaemonManager } from '../electron/daemon-manager.js';
+import {
+  DaemonManager,
+  resolveDefaultDaemonEntryPath,
+  resolveDefaultNodeExecutable,
+} from '../electron/daemon-manager.js';
 
 describe('Electron DaemonManager lifecycle', () => {
   it('reuses an already running healthy daemon without spawning a new process', async () => {
@@ -96,5 +101,42 @@ describe('Electron DaemonManager lifecycle', () => {
     expect(closeStatus).toEqual({ daemonKeptAlive: true, pid: 55123 });
     expect(killSpy).not.toHaveBeenCalled();
     killSpy.mockRestore();
+  });
+
+  it('resolves apps/daemon/dist/index.js from dist-electron regardless of process.cwd()', () => {
+    const fakeDistElectron = path.resolve('/workspace/tina/apps/desktop/dist-electron');
+    expect(resolveDefaultDaemonEntryPath(fakeDistElectron)).toBe(
+      path.resolve('/workspace/tina/apps/daemon/dist/index.js'),
+    );
+  });
+
+  it('avoids using Electron executable as nodeExecutable when running inside Electron', () => {
+    expect(
+      resolveDefaultNodeExecutable(
+        { TINA_NODE_EXECUTABLE: '/usr/local/bin/node22' },
+        { electron: '34.2.0' },
+        '/Applications/Electron.app/Contents/MacOS/Electron',
+      ),
+    ).toBe('/usr/local/bin/node22');
+
+    expect(
+      resolveDefaultNodeExecutable(
+        { npm_node_execpath: '/usr/bin/node' },
+        { electron: '34.2.0' },
+        '/Applications/Electron.app/Contents/MacOS/Electron',
+      ),
+    ).toBe('/usr/bin/node');
+
+    expect(
+      resolveDefaultNodeExecutable(
+        {},
+        { electron: '34.2.0' },
+        '/Applications/Electron.app/Contents/MacOS/Electron',
+      ),
+    ).toBe('node');
+
+    expect(
+      resolveDefaultNodeExecutable({}, {}, '/usr/local/bin/node'),
+    ).toBe('/usr/local/bin/node');
   });
 });

@@ -6,28 +6,71 @@ import {
   JsonRpcErrorCode,
   type DaemonEventEnvelope,
 } from '@tina/core';
-import { DaemonManager, type DaemonEndpointInfo } from './daemon-manager.js';
+import {
+  DaemonManager,
+  resolveDefaultDaemonEntryPath,
+  type DaemonEndpointInfo,
+} from './daemon-manager.js';
 import { DesktopNotificationManager } from './notification-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEV_SERVER_URL = process.env['TINA_DESKTOP_DEV_URL'];
+const DEV_SERVER_URL = process.env['TINA_DESKTOP_DEV_URL']?.trim() || undefined;
+const IS_SMOKE_MODE = process.env['TINA_ELECTRON_SMOKE'] === '1';
 
-const defaultDaemonEntry = path.resolve(
-  __dirname,
-  '..',
-  '..',
-  'daemon',
-  'dist',
-  'index.js',
-);
+// In headless smoke verification mode, hide from macOS Dock before app ready so
+// Electron never activates or steals foreground window focus.
+if (IS_SMOKE_MODE && process.platform === 'darwin') {
+  app.dock?.hide();
+}
+
+const defaultDaemonEntry = resolveDefaultDaemonEntryPath(__dirname);
 
 const daemonManager = new DaemonManager({
   daemonEntryPath: process.env['TINA_DAEMON_ENTRY'] ?? defaultDaemonEntry,
 });
 
 let cachedEndpoint: DaemonEndpointInfo = daemonManager.currentEndpoint;
+let smokeSpawnedDaemonPid: number | null = null;
 let mainWindow: BrowserWindow | null = null;
 let sseAbortController: AbortController | null = null;
+
+interface SmokePaneMetrics {
+  present: boolean;
+  width: number;
+  height: number;
+}
+
+interface SmokeDomSnapshot {
+  url: string;
+  tinaBridgeType: string;
+  daemonHealth: {
+    healthy: boolean;
+    httpUrl: string;
+    wsUrl: string;
+    pid: number | null;
+    version: string | null;
+  } | null;
+  rootHtmlLength: number;
+  hasErrorBoundary: boolean;
+  panes: {
+    leftSidebar: SmokePaneMetrics & { hasTinaBot: boolean; hasSettings: boolean };
+    centerChat: SmokePaneMetrics & { hasComposer: boolean };
+    rightItems: SmokePaneMetrics & { hasItemsHeading: boolean };
+  };
+}
+
+interface SmokeReport {
+  ok: boolean;
+  mode: 'dev' | 'start';
+  target: string;
+  preloadErrors: Array<{ path: string; message: string }>;
+  didFailLoad: Array<{ code: number; desc: string; url: string; isMainFrame: boolean }>;
+  resourceErrors: Array<{ url: string; error: string; resourceType: string }>;
+  consoleErrors: Array<{ level: number; message: string; line: number; sourceId: string }>;
+  renderProcessGone: Array<{ reason: string; exitCode: number }>;
+  dom: SmokeDomSnapshot | null;
+  error?: string;
+}
 
 function focusMainWindowAndNavigateItem(itemId: string): void {
   const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : createMainWindow();
@@ -113,27 +156,52 @@ function startDaemonNotificationStream(): void {
   void connect();
 }
 
+function getTargetEntry(): { mode: 'dev' | 'start'; target: string } {
+  if (DEV_SERVER_URL) {
+    return { mode: 'dev', target: DEV_SERVER_URL };
+  }
+  return {
+    mode: 'start',
+    target: path.join(__dirname, '..', 'dist', 'index.html'),
+  };
+}
+
 function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    show: !IS_SMOKE_MODE,
     backgroundColor: '#faf9f6',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 12 } : undefined,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
 
-  if (DEV_SERVER_URL) {
-    void win.loadURL(DEV_SERVER_URL);
-  } else {
-    void win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  if (!IS_SMOKE_MODE) {
+    win.webContents.on('preload-error', (_event, preloadPath, err) => {
+      process.stderr.write(
+        `[tina-desktop] preload error (${preloadPath}): ${err.message}\n`,
+      );
+    });
+    win.webContents.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
+      process.stderr.write(
+        `[tina-desktop] did-fail-load (${code} ${desc}) url=${url} mainFrame=${isMainFrame}\n`,
+      );
+    });
+
+    const entry = getTargetEntry();
+    if (entry.mode === 'dev') {
+      void win.loadURL(entry.target);
+    } else {
+      void win.loadFile(entry.target);
+    }
   }
 
   mainWindow = win;
@@ -144,6 +212,207 @@ function createMainWindow(): BrowserWindow {
   });
 
   return win;
+}
+
+const SMOKE_INSPECT_SCRIPT = `(async () => {
+  const root = document.getElementById('root');
+  const measure = (selector) => {
+    const el = document.querySelector(selector);
+    if (!el) return { el: null, present: false, width: 0, height: 0 };
+    const rect = el.getBoundingClientRect();
+    return {
+      el,
+      present: true,
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+  };
+
+  const left = measure('[data-testid="left-sidebar"]');
+  const center = measure('[data-testid="center-chat-pane"]');
+  const right = measure('[data-testid="right-items-pane"]');
+
+  let daemonHealth = null;
+  if (typeof window.tina === 'object' && window.tina && typeof window.tina.checkDaemonHealth === 'function') {
+    try {
+      daemonHealth = await window.tina.checkDaemonHealth();
+    } catch {
+      daemonHealth = null;
+    }
+  }
+
+  return {
+    url: window.location.href,
+    tinaBridgeType: typeof window.tina,
+    daemonHealth,
+    rootHtmlLength: root ? root.innerHTML.length : 0,
+    hasErrorBoundary: Boolean(document.querySelector('[data-testid="app-error-boundary"]')),
+    panes: {
+      leftSidebar: {
+        present: left.present,
+        width: left.width,
+        height: left.height,
+        hasTinaBot: Boolean(left.el && /Tina/i.test(left.el.textContent || '')),
+        hasSettings: Boolean(left.el && left.el.querySelector('[aria-label="Settings"]')),
+      },
+      centerChat: {
+        present: center.present,
+        width: center.width,
+        height: center.height,
+        hasComposer: Boolean(center.el && center.el.querySelector('textarea')),
+      },
+      rightItems: {
+        present: right.present,
+        width: right.width,
+        height: right.height,
+        hasItemsHeading: Boolean(right.el && /Items/i.test(right.el.textContent || '')),
+      },
+    },
+  };
+})()`;
+
+function isSmokeDomReady(dom: SmokeDomSnapshot | null): boolean {
+  if (!dom) return false;
+  return (
+    dom.tinaBridgeType === 'object' &&
+    dom.daemonHealth?.healthy === true &&
+    dom.rootHtmlLength > 0 &&
+    !dom.hasErrorBoundary &&
+    dom.panes.leftSidebar.present &&
+    dom.panes.leftSidebar.width > 0 &&
+    dom.panes.leftSidebar.height > 0 &&
+    dom.panes.leftSidebar.hasTinaBot &&
+    dom.panes.leftSidebar.hasSettings &&
+    dom.panes.centerChat.present &&
+    dom.panes.centerChat.width > 0 &&
+    dom.panes.centerChat.height > 0 &&
+    dom.panes.centerChat.hasComposer &&
+    dom.panes.rightItems.present &&
+    dom.panes.rightItems.width > 0 &&
+    dom.panes.rightItems.height > 0 &&
+    dom.panes.rightItems.hasItemsHeading
+  );
+}
+
+async function runSmokeCheck(win: BrowserWindow): Promise<void> {
+  const entry = getTargetEntry();
+  const report: SmokeReport = {
+    ok: false,
+    mode: entry.mode,
+    target: entry.target,
+    preloadErrors: [],
+    didFailLoad: [],
+    resourceErrors: [],
+    consoleErrors: [],
+    renderProcessGone: [],
+    dom: null,
+  };
+
+  win.webContents.on('preload-error', (_event, preloadPath, err) => {
+    report.preloadErrors.push({ path: preloadPath, message: err.message });
+  });
+  win.webContents.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
+    report.didFailLoad.push({ code, desc, url, isMainFrame });
+  });
+  win.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (level >= 3) {
+      report.consoleErrors.push({ level, message, line, sourceId });
+    }
+  });
+  win.webContents.on('render-process-gone', (_event, details) => {
+    report.renderProcessGone.push({
+      reason: details.reason,
+      exitCode: details.exitCode,
+    });
+  });
+
+  win.webContents.session.webRequest.onErrorOccurred((details) => {
+    if (details.error === 'net::ERR_ABORTED') return;
+    if (
+      details.url.startsWith('file://') ||
+      details.url.startsWith('http://127.0.0.1') ||
+      details.url.startsWith('http://localhost')
+    ) {
+      report.resourceErrors.push({
+        url: details.url,
+        error: details.error,
+        resourceType: details.resourceType,
+      });
+    }
+  });
+
+  try {
+    if (entry.mode === 'dev') {
+      await win.loadURL(entry.target);
+    } else {
+      await win.loadFile(entry.target);
+    }
+
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      if (win.isDestroyed()) break;
+      try {
+        report.dom = (await win.webContents.executeJavaScript(
+          SMOKE_INSPECT_SCRIPT,
+          true,
+        )) as SmokeDomSnapshot;
+      } catch (err) {
+        report.error = err instanceof Error ? err.message : String(err);
+      }
+
+      if (isSmokeDomReady(report.dom)) {
+        // Allow async effects/WebSocket subscriptions to settle and surface any errors.
+        await new Promise((r) => setTimeout(r, 500));
+        if (!win.isDestroyed()) {
+          report.dom = (await win.webContents.executeJavaScript(
+            SMOKE_INSPECT_SCRIPT,
+            true,
+          )) as SmokeDomSnapshot;
+        }
+        break;
+      }
+
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  } catch (err) {
+    report.error = err instanceof Error ? err.message : String(err);
+  }
+
+  report.ok =
+    report.preloadErrors.length === 0 &&
+    report.didFailLoad.length === 0 &&
+    report.resourceErrors.length === 0 &&
+    report.consoleErrors.length === 0 &&
+    report.renderProcessGone.length === 0 &&
+    !report.error &&
+    isSmokeDomReady(report.dom);
+
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+
+  sseAbortController?.abort();
+  if (!win.isDestroyed()) {
+    win.destroy();
+  }
+
+  // Clean up any daemon process spawned directly by this smoke invocation.
+  if (smokeSpawnedDaemonPid) {
+    try {
+      process.kill(smokeSpawnedDaemonPid, 'SIGTERM');
+    } catch {
+      // Ignore already exited daemon.
+    }
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline) {
+      try {
+        process.kill(smokeSpawnedDaemonPid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        break;
+      }
+    }
+  }
+
+  app.exit(report.ok ? 0 : 1);
 }
 
 function registerIpcHandlers(): void {
@@ -230,6 +499,9 @@ function registerIpcHandlers(): void {
 void app.whenReady().then(async () => {
   try {
     cachedEndpoint = await daemonManager.ensureRunning();
+    if (cachedEndpoint.spawned && cachedEndpoint.pid) {
+      smokeSpawnedDaemonPid = cachedEndpoint.pid;
+    }
   } catch (err) {
     process.stderr.write(
       `[tina-desktop] daemon auto-start notice: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -237,8 +509,13 @@ void app.whenReady().then(async () => {
   }
 
   registerIpcHandlers();
-  createMainWindow();
+  const win = createMainWindow();
   startDaemonNotificationStream();
+
+  if (IS_SMOKE_MODE) {
+    await runSmokeCheck(win);
+    return;
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

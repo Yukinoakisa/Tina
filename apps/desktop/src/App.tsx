@@ -7,6 +7,7 @@ import { TinaStoreProvider, useTinaStore } from './store/useTinaStore.js';
 import { BotEditorModal } from './components/BotEditorModal.js';
 import { CenterChatPane } from './components/CenterChatPane.js';
 import { CommandPalette } from './components/CommandPalette.js';
+import { AppErrorBoundary } from './components/ErrorBoundary.js';
 import { LeftSidebar } from './components/LeftSidebar.js';
 import { PreviewSplitPane } from './components/PreviewSplitPane.js';
 import { RightItemsPane } from './components/RightItemsPane.js';
@@ -181,8 +182,10 @@ export interface AppProps {
 
 export function App({ client }: AppProps = {}) {
   return (
-    <TinaStoreProvider client={client}>
-      <WorkbenchShell />
-    </TinaStoreProvider>
+    <AppErrorBoundary>
+      <TinaStoreProvider client={client}>
+        <WorkbenchShell />
+      </TinaStoreProvider>
+    </AppErrorBoundary>
   );
 }
