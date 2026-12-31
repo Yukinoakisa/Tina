@@ -1556,6 +1556,9 @@ export class TinaStore {
   }): Channel {
     const id = input.id ?? makeId('chn');
     const now = new Date().toISOString();
+    const enabled = input.enabled ?? true;
+    const initialStatus: ChannelStatus =
+      input.type === 'webhook' && enabled ? 'connected' : 'disconnected';
 
     this.db
       .insert(channels)
@@ -1563,10 +1566,10 @@ export class TinaStore {
         id,
         name: input.name,
         type: input.type,
-        enabled: input.enabled ?? true,
+        enabled,
         configJson: input.configJson ?? '{}',
         debounceMs: input.debounceMs ?? DEFAULT_CHANNEL_DEBOUNCE_MS,
-        status: 'disconnected',
+        status: initialStatus,
         lastError: null,
         createdAt: now,
         updatedAt: now,
@@ -1664,6 +1667,34 @@ export class TinaStore {
     action?: FilterRuleAction;
     targetBotId?: string | null;
   }): FilterRule {
+    const trimmedName = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!trimmedName) {
+      throw new TinaError('VALIDATION_ERROR', '过滤规则名称不能为空');
+    }
+    const trimmedPattern =
+      typeof input.matchPattern === 'string' ? input.matchPattern.trim() : '';
+    if (!trimmedPattern) {
+      throw new TinaError('VALIDATION_ERROR', '过滤规则匹配表达式不能为空');
+    }
+
+    const nextAction = input.action ?? 'allow';
+    const nextTargetBotId = input.targetBotId ?? null;
+    const nextSenderAllowlist = input.senderAllowlistJson ?? null;
+    const nextChatAllowlist = input.chatAllowlistJson ?? null;
+
+    const existingRules = this.listFilterRules(input.channelId);
+    const hasDuplicate = existingRules.some(
+      (r) =>
+        (r.matchPattern ?? '').trim() === trimmedPattern &&
+        r.action === nextAction &&
+        (r.targetBotId ?? null) === nextTargetBotId &&
+        (r.senderAllowlistJson ?? null) === nextSenderAllowlist &&
+        (r.chatAllowlistJson ?? null) === nextChatAllowlist,
+    );
+    if (hasDuplicate) {
+      throw new TinaError('VALIDATION_ERROR', '同一渠道下已存在完全相同的过滤规则');
+    }
+
     const id = input.id ?? makeId('flt');
     const now = new Date().toISOString();
 
@@ -1672,14 +1703,14 @@ export class TinaStore {
       .values({
         id,
         channelId: input.channelId,
-        name: input.name,
+        name: trimmedName,
         priority: input.priority ?? 100,
         enabled: input.enabled ?? true,
-        matchPattern: input.matchPattern ?? null,
-        senderAllowlistJson: input.senderAllowlistJson ?? null,
-        chatAllowlistJson: input.chatAllowlistJson ?? null,
-        action: input.action ?? 'allow',
-        targetBotId: input.targetBotId ?? null,
+        matchPattern: trimmedPattern,
+        senderAllowlistJson: nextSenderAllowlist,
+        chatAllowlistJson: nextChatAllowlist,
+        action: nextAction,
+        targetBotId: nextTargetBotId,
         createdAt: now,
         updatedAt: now,
       })
@@ -1725,26 +1756,58 @@ export class TinaStore {
       throw new TinaError('NOT_FOUND', `Filter rule not found: ${input.filterRuleId}`);
     }
 
+    const nextName =
+      input.name === undefined ? existing.name : input.name.trim();
+    if (!nextName) {
+      throw new TinaError('VALIDATION_ERROR', '过滤规则名称不能为空');
+    }
+
+    const rawNextPattern =
+      input.matchPattern === undefined ? existing.matchPattern : input.matchPattern;
+    const nextPattern =
+      typeof rawNextPattern === 'string' ? rawNextPattern.trim() : '';
+    if (!nextPattern) {
+      throw new TinaError('VALIDATION_ERROR', '过滤规则匹配表达式不能为空');
+    }
+
+    const nextAction = input.action ?? (existing.action as FilterRuleAction);
+    const nextTargetBotId =
+      input.targetBotId === undefined ? existing.targetBotId : input.targetBotId;
+    const nextSenderAllowlist =
+      input.senderAllowlistJson === undefined
+        ? existing.senderAllowlistJson
+        : input.senderAllowlistJson;
+    const nextChatAllowlist =
+      input.chatAllowlistJson === undefined
+        ? existing.chatAllowlistJson
+        : input.chatAllowlistJson;
+
+    const siblingRules = this.listFilterRules(existing.channelId);
+    const hasDuplicate = siblingRules.some(
+      (r) =>
+        r.id !== existing.id &&
+        (r.matchPattern ?? '').trim() === nextPattern &&
+        r.action === nextAction &&
+        (r.targetBotId ?? null) === (nextTargetBotId ?? null) &&
+        (r.senderAllowlistJson ?? null) === (nextSenderAllowlist ?? null) &&
+        (r.chatAllowlistJson ?? null) === (nextChatAllowlist ?? null),
+    );
+    if (hasDuplicate) {
+      throw new TinaError('VALIDATION_ERROR', '同一渠道下已存在完全相同的过滤规则');
+    }
+
     const now = new Date().toISOString();
     this.db
       .update(filterRules)
       .set({
-        name: input.name ?? existing.name,
+        name: nextName,
         priority: input.priority ?? existing.priority,
         enabled: input.enabled ?? existing.enabled,
-        matchPattern:
-          input.matchPattern === undefined ? existing.matchPattern : input.matchPattern,
-        senderAllowlistJson:
-          input.senderAllowlistJson === undefined
-            ? existing.senderAllowlistJson
-            : input.senderAllowlistJson,
-        chatAllowlistJson:
-          input.chatAllowlistJson === undefined
-            ? existing.chatAllowlistJson
-            : input.chatAllowlistJson,
-        action: input.action ?? existing.action,
-        targetBotId:
-          input.targetBotId === undefined ? existing.targetBotId : input.targetBotId,
+        matchPattern: nextPattern,
+        senderAllowlistJson: nextSenderAllowlist,
+        chatAllowlistJson: nextChatAllowlist,
+        action: nextAction,
+        targetBotId: nextTargetBotId,
         updatedAt: now,
       })
       .where(eq(filterRules.id, input.filterRuleId))

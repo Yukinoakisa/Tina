@@ -420,8 +420,8 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
           <button
             type="button"
             data-testid="markdown-table-copy-md"
-            aria-label="Copy table as Markdown"
-            title="Copy Markdown"
+            aria-label="复制为 Markdown 表格"
+            title="复制 Markdown"
             onClick={() => void handleCopy('md')}
             className="inline-flex h-5 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
@@ -430,13 +430,13 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
             ) : (
               <Copy size={12} strokeWidth={1.6} />
             )}
-            <span>{copiedFormat === 'md' ? 'Copied' : 'MD'}</span>
+            <span>{copiedFormat === 'md' ? '已复制' : 'MD'}</span>
           </button>
           <button
             type="button"
             data-testid="markdown-table-copy-csv"
-            aria-label="Copy table as CSV"
-            title="Copy CSV"
+            aria-label="复制为 CSV"
+            title="复制 CSV"
             onClick={() => void handleCopy('csv')}
             className="inline-flex h-5 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
@@ -445,7 +445,7 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
             ) : (
               <TableIcon size={12} strokeWidth={1.6} />
             )}
-            <span>{copiedFormat === 'csv' ? 'Copied' : 'CSV'}</span>
+            <span>{copiedFormat === 'csv' ? '已复制' : 'CSV'}</span>
           </button>
         </div>
       </div>

@@ -313,14 +313,14 @@ describe('Layout overflow guards and real-time bot/item refresh', () => {
     emit({ type: 'session.created', session: dispatchedSess });
     const jayceGroup = within(sidebar).getByTestId('sidebar-bot-jayce');
     expect(await within(jayceGroup).findByText('Jayce · Delegated Feature')).toBeInTheDocument();
-    expect(within(jayceGroup).getByTitle('Generating')).toBeInTheDocument();
+    expect(within(jayceGroup).getByTitle('生成中')).toBeInTheDocument();
 
     emit({
       type: 'session.updated',
       session: { ...dispatchedSess, title: 'Jayce · Feature Done', status: 'idle' },
     });
     expect(await within(jayceGroup).findByText('Jayce · Feature Done')).toBeInTheDocument();
-    expect(within(jayceGroup).queryByTitle('Generating')).not.toBeInTheDocument();
+    expect(within(jayceGroup).queryByTitle('生成中')).not.toBeInTheDocument();
 
     emit({
       type: 'session.deleted',
@@ -365,7 +365,7 @@ describe('Layout overflow guards and real-time bot/item refresh', () => {
       item: { ...createdItem, title: 'Realtime Synced Task v2', status: 'needs_you', version: 2 },
     });
     expect(await within(rightPane).findByText('Realtime Synced Task v2')).toBeInTheDocument();
-    expect(within(rightPane).getAllByText('Needs you')).toHaveLength(2);
+    expect(within(rightPane).getAllByText('需要你')).toHaveLength(2);
 
     // External items.deleted event -> item disappears cleanly
     emit({ type: 'item.deleted', itemId: createdItem.id });

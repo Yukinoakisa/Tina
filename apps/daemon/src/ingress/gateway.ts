@@ -64,7 +64,29 @@ export class IngressGateway {
     });
   }
 
+  private syncWebhookChannels(): void {
+    const allChannels = this.deps.store.listChannels();
+    for (const ch of allChannels) {
+      if (ch.type !== 'webhook') continue;
+      const desiredStatus = ch.enabled ? 'connected' : 'disconnected';
+      if (ch.status !== desiredStatus || (ch.enabled && ch.lastError !== null)) {
+        this.deps.store.updateChannel({
+          channelId: ch.id,
+          status: desiredStatus,
+          lastError: null,
+        });
+        this.deps.eventBus.publish({
+          type: 'channel.status',
+          channelId: ch.id,
+          status: desiredStatus,
+          lastError: null,
+        });
+      }
+    }
+  }
+
   async start(): Promise<void> {
+    this.syncWebhookChannels();
     await this.feishuWs.start();
   }
 
@@ -74,6 +96,7 @@ export class IngressGateway {
   }
 
   async syncChannels(): Promise<void> {
+    this.syncWebhookChannels();
     await this.feishuWs.syncChannels();
   }
 

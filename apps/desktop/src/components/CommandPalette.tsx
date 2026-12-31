@@ -106,7 +106,7 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                   e.stopPropagation();
                 }
               }}
-              placeholder="Switch Bot, jump to session or Item, change theme..."
+              placeholder="切换机器人、跳转会话或待办、调整外观…"
               className="w-full min-w-0 bg-transparent text-[13.5px] text-ink placeholder:text-ink-muted focus:outline-none"
             />
             <span className="tina-kbd shrink-0">Esc</span>
@@ -115,11 +115,11 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
 
           <Command.List className="max-h-[340px] overflow-y-auto p-2 space-y-2">
             <Command.Empty className="py-8 text-center text-[12.5px] text-ink-muted">
-              No matching commands.
+              未找到匹配的命令
             </Command.Empty>
 
             <Command.Group
-              heading="Bots"
+              heading="机器人"
               className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
             >
               <Command.Item
@@ -132,9 +132,9 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                 className="flex cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] text-ink-secondary aria-selected:bg-[var(--bg-active)] aria-selected:text-ink"
               >
                 <Plus size={15} strokeWidth={1.5} className="shrink-0" />
-                <span className="min-w-0 truncate">New Bot</span>
+                <span className="min-w-0 truncate">新建机器人</span>
                 <span className="ml-auto shrink-0 text-[11px] text-ink-muted">
-                  Create specialist
+                  创建专家角色
                 </span>
               </Command.Item>
 
@@ -150,14 +150,16 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                 >
                   <BotIcon size={15} strokeWidth={1.5} className="shrink-0" />
                   <span className="min-w-0 truncate">{bot.name}</span>
-                  <span className="ml-auto shrink-0 text-[11px] text-ink-muted">{bot.role}</span>
+                  <span className="ml-auto shrink-0 text-[11px] text-ink-muted">
+                    {bot.role === 'coordinator' ? '总管' : '专家'}
+                  </span>
                 </Command.Item>
               ))}
             </Command.Group>
 
             {orderedSessions.length > 0 && (
               <Command.Group
-                heading="Sessions"
+                heading="会话"
                 className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
                 {orderedSessions.map((session) => (
@@ -174,7 +176,7 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                     <span className="min-w-0 flex-1 truncate">{session.title ?? session.id}</span>
                     {session.status === 'archived' && (
                       <span className="ml-auto shrink-0 rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[10px] text-ink-muted">
-                        Archived
+                        已归档
                       </span>
                     )}
                   </Command.Item>
@@ -184,7 +186,7 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
 
             {filteredItems.length > 0 && (
               <Command.Group
-                heading="Items"
+                heading="待办"
                 className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
                 {filteredItems.map((item) => (
@@ -200,7 +202,17 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                     <CheckSquare size={15} strokeWidth={1.5} className="shrink-0" />
                     <span className="min-w-0 flex-1 truncate">{item.title}</span>
                     <span className="ml-auto shrink-0 text-[11px] text-ink-muted">
-                      {item.status}
+                      {item.status === 'needs_you'
+                        ? '需要你'
+                        : item.status === 'in_progress'
+                          ? '进行中'
+                          : item.status === 'waiting'
+                            ? '等待中'
+                            : item.status === 'failed'
+                              ? '异常失败'
+                              : item.status === 'cancelled'
+                                ? '已取消'
+                                : '已完成'}
                     </span>
                   </Command.Item>
                 ))}
@@ -208,11 +220,11 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
             )}
 
             <Command.Group
-              heading="Preferences"
+              heading="偏好设置"
               className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
             >
               <Command.Item
-                value="toggle theme light dark warm paper graphite"
+                value="toggle theme light dark warm paper graphite 切换主题 浅色 深色"
                 onSelect={() => {
                   setTheme(theme === 'dark' ? 'light' : 'dark');
                   close();
@@ -225,12 +237,12 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                   <Moon size={15} strokeWidth={1.5} className="shrink-0" />
                 )}
                 <span className="min-w-0 truncate">
-                  Switch to {theme === 'dark' ? 'Warm Paper (Light)' : 'Graphite (Dark)'}
+                  切换至{theme === 'dark' ? '暖纸浅色 (Warm Paper)' : '石墨深色 (Graphite)'}
                 </span>
               </Command.Item>
 
               <Command.Item
-                value="switch accent slate blue terracotta"
+                value="switch accent slate blue terracotta 切换强调色 岩板蓝 陶土橙"
                 onSelect={() => {
                   setAccent(accent === 'slate' ? 'terracotta' : 'slate');
                   close();
@@ -239,12 +251,12 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
               >
                 <Palette size={15} strokeWidth={1.5} className="shrink-0" />
                 <span className="min-w-0 truncate">
-                  Switch accent to {accent === 'slate' ? 'Terracotta' : 'Slate Blue'}
+                  切换强调色为{accent === 'slate' ? '陶土橙 (Terracotta)' : '岩板蓝 (Slate Blue)'}
                 </span>
               </Command.Item>
 
               <Command.Item
-                value="open settings preferences"
+                value="open settings preferences 打开设置"
                 onSelect={() => {
                   close();
                   openSettings('appearance');
@@ -252,7 +264,7 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
                 className="flex cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] text-ink-secondary aria-selected:bg-[var(--bg-active)] aria-selected:text-ink"
               >
                 <Settings size={15} strokeWidth={1.5} className="shrink-0" />
-                <span className="min-w-0 truncate">Open Settings</span>
+                <span className="min-w-0 truncate">打开设置</span>
               </Command.Item>
             </Command.Group>
           </Command.List>

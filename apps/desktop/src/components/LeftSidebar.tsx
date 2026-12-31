@@ -166,7 +166,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
           <button
             type="button"
             onClick={() => void createSession(TINA_SYSTEM_BOT_ID)}
-            title="New session"
+            title="新建对话"
             aria-label="New session"
             className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
@@ -175,7 +175,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
           <button
             type="button"
             onClick={() => setSidebarCollapsed(true)}
-            title="Collapse sidebar (⌘\)"
+            title="收起侧栏 (⌘\)"
             aria-label="Collapse sidebar"
             className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
@@ -194,7 +194,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
         >
           <span className="flex items-center gap-1.5">
             <Search size={14} strokeWidth={1.5} />
-            <span>Search...</span>
+            <span>搜索…</span>
           </span>
           <span className="tina-kbd">⌘K</span>
         </button>
@@ -234,14 +234,14 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                     {hasRunningSession && (
                       <span
                         className="absolute -bottom-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-running"
-                        title="Running"
+                        title="运行中"
                       />
                     )}
                   </span>
                   <span className="truncate">{bot.name}</span>
                   {isLead && (
                     <span className="text-[11px] font-normal text-ink-muted">
-                      Lead
+                      总管
                     </span>
                   )}
                 </button>
@@ -252,7 +252,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       <button
                         type="button"
                         onClick={() => void createSession(bot.id)}
-                        title={`New session with ${bot.name}`}
+                        title={`与 ${bot.name} 新建对话`}
                         aria-label={`New session with ${bot.name}`}
                         className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
                       >
@@ -261,7 +261,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       <button
                         type="button"
                         onClick={() => onOpenBotEditor(bot)}
-                        title={`Edit ${bot.name}`}
+                        title={`编辑 ${bot.name}`}
                         aria-label={`Edit ${bot.name}`}
                         className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
                       >
@@ -270,7 +270,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       <button
                         type="button"
                         onClick={() => setPendingDeleteBot(bot)}
-                        title={`Delete ${bot.name}`}
+                        title={`删除 ${bot.name}`}
                         aria-label={`Delete ${bot.name}`}
                         className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-danger transition-opacity"
                       >
@@ -301,7 +301,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       onClick={() => void createSession(bot.id)}
                       className="flex h-[28px] w-full items-center rounded-sm pl-7 pr-2 text-left text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary transition-colors"
                     >
-                      Start a session...
+                      发起新对话…
                     </button>
                   ) : (
                     botSessions.map((session) => {
@@ -373,19 +373,19 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                               <div className="flex shrink-0 items-center gap-0.5">
                                 {isArchived && !isStreaming && (
                                   <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1 py-0.5 text-[10px] text-ink-muted group-hover:hidden">
-                                    Archived
+                                    已归档
                                   </span>
                                 )}
                                 {isStreaming && (
                                   <span
                                     className="h-1.5 w-1.5 rounded-full bg-running"
-                                    title="Generating"
+                                    title="生成中"
                                   />
                                 )}
                                 {hasNeedsYou && !isStreaming && (
                                   <span
                                     className="h-1.5 w-1.5 rounded-full bg-needs-you group-hover:hidden"
-                                    title="Needs you"
+                                    title="需要你确认"
                                   />
                                 )}
                                 <button
@@ -404,7 +404,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                                 <button
                                   type="button"
                                   onClick={() => void deleteSession(session.id)}
-                                  title="Delete session"
+                                  title="删除会话"
                                   aria-label={`Delete session ${currentLabel}`}
                                   className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
                                 >
@@ -434,7 +434,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
           className="flex h-8 w-full items-center gap-2 rounded-sm px-2.5 text-[13px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
         >
           <Plus size={15} strokeWidth={1.5} />
-          <span>New Bot</span>
+          <span>新建机器人</span>
         </button>
       </div>
 
@@ -449,7 +449,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
         >
           <span className="flex items-center gap-2">
             <Settings size={16} strokeWidth={1.5} />
-            <span>Settings</span>
+            <span>设置</span>
           </span>
           <span className="tina-kbd">⌘,</span>
         </button>

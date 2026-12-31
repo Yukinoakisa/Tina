@@ -123,32 +123,32 @@ function statusBadge(status: ItemStatus): { label: string; className: string } {
   switch (status) {
     case 'needs_you':
       return {
-        label: 'Needs you',
+        label: '需要你',
         className: 'bg-[var(--status-needs-you-soft)] text-needs-you',
       };
     case 'in_progress':
       return {
-        label: 'In progress',
+        label: '进行中',
         className: 'bg-[var(--status-running-soft)] text-running',
       };
     case 'waiting':
       return {
-        label: 'Waiting',
+        label: '等待中',
         className: 'bg-[var(--status-waiting-soft)] text-waiting',
       };
     case 'done':
       return {
-        label: 'Done',
+        label: '已完成',
         className: 'bg-[var(--status-done-soft)] text-done',
       };
     case 'failed':
       return {
-        label: 'Failed',
+        label: '异常失败',
         className: 'bg-[var(--status-error-soft)] text-danger',
       };
     case 'cancelled':
       return {
-        label: 'Cancelled',
+        label: '已取消',
         className: 'bg-[var(--status-waiting-soft)] text-ink-muted',
       };
   }
@@ -633,7 +633,7 @@ export function RightItemsPane() {
             className="inline-flex min-w-0 items-center gap-1.5 rounded-sm px-1.5 py-1 text-[12.5px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
             <ArrowLeft size={15} strokeWidth={1.5} className="shrink-0" />
-            <span className="shrink-0">Items</span>
+            <span className="shrink-0">待办</span>
           </button>
           <span
             className={`shrink-0 rounded-xs px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}
@@ -885,10 +885,10 @@ export function RightItemsPane() {
                 className="rounded-md bg-surface p-3 shadow-[var(--shadow-card)] border-l-2 border-needs-you space-y-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-needs-you">
-                    <span>Needs you</span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-needs-you">
+                    <span>需要你</span>
                     {isPending && isMulti && (
-                      <span className="rounded-xs bg-[var(--status-needs-you-soft)] px-1.5 py-0.5 text-[10px] font-medium normal-case">
+                      <span className="rounded-xs bg-[var(--status-needs-you-soft)] px-1.5 py-0.5 text-[10px] font-medium">
                         可多选
                       </span>
                     )}
@@ -900,7 +900,7 @@ export function RightItemsPane() {
                       }`}
                     >
                       <CheckCircle2 size={12} strokeWidth={1.75} />
-                      {approval.status === 'cancelled' ? 'Cancelled' : 'Resolved'}
+                      {approval.status === 'cancelled' ? '已取消' : '已处理'}
                     </span>
                   )}
                 </div>
@@ -996,7 +996,7 @@ export function RightItemsPane() {
                   )
                 ) : (
                   <div className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink-secondary">
-                    Chosen:{' '}
+                    已选择：
                     <span className="font-medium text-ink">
                       {resolvedLabelText}
                     </span>
@@ -1156,7 +1156,7 @@ export function RightItemsPane() {
           data-testid="right-items-heading"
           className="shrink-0 text-[13.5px] font-semibold tracking-tight text-ink"
         >
-          Items
+          待办
         </span>
 
         <div className="flex items-center gap-1.5">
@@ -1167,7 +1167,7 @@ export function RightItemsPane() {
               onChange={(e) => setProjectFilterId(e.target.value || null)}
               className="h-7 max-w-[130px] rounded-sm bg-[var(--bg-surface-soft)] px-2 text-[12px] text-ink-secondary focus:outline-none"
             >
-              <option value="">All projects</option>
+              <option value="">全部项目</option>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -1178,7 +1178,7 @@ export function RightItemsPane() {
           <button
             type="button"
             onClick={() => setCreatingItem((v) => !v)}
-            title="New Item"
+            title="新建待办"
             aria-label="New Item"
             className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
           >
@@ -1203,7 +1203,7 @@ export function RightItemsPane() {
                 }
                 if (e.key === 'Escape') setCreatingItem(false);
               }}
-              placeholder="New item title..."
+              placeholder="输入待办标题…"
               className="flex-1 bg-transparent text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
               autoFocus
             />
@@ -1213,7 +1213,7 @@ export function RightItemsPane() {
               disabled={!newItemTitle.trim()}
               className="rounded-xs bg-[var(--action-primary-bg)] px-2 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-40"
             >
-              Add
+              添加
             </button>
           </div>
         </div>
@@ -1223,8 +1223,8 @@ export function RightItemsPane() {
         {/* 1. Needs you (always pinned at top) */}
         {grouped.needsYou.length > 0 && (
           <section className="space-y-2">
-            <div className="flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-needs-you">
-              <span>Needs you</span>
+            <div className="flex items-center justify-between px-1 text-[11px] font-semibold tracking-wide text-needs-you">
+              <span>需要你</span>
               <span className="tabular-nums">{grouped.needsYou.length}</span>
             </div>
             <div className="space-y-2">{grouped.needsYou.map(renderItemCard)}</div>
@@ -1234,43 +1234,43 @@ export function RightItemsPane() {
         {/* 2. Failed (always visible prominently, never buried inside collapsed Done) */}
         {grouped.failed.length > 0 && (
           <section data-testid="items-group-failed" className="space-y-2">
-            <div className="flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-danger">
-              <span>Failed</span>
+            <div className="flex items-center justify-between px-1 text-[11px] font-semibold tracking-wide text-danger">
+              <span>异常失败</span>
               <span className="tabular-nums">{grouped.failed.length}</span>
             </div>
             <div className="space-y-2">{grouped.failed.map(renderItemCard)}</div>
           </section>
         )}
 
-        {/* 2. In progress */}
+        {/* 3. In progress */}
         {grouped.inProgress.length > 0 && (
           <section className="space-y-2">
-            <div className="flex items-center justify-between px-1 text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              <span>In progress</span>
+            <div className="flex items-center justify-between px-1 text-[11px] font-medium tracking-wide text-ink-muted">
+              <span>进行中</span>
               <span className="tabular-nums">{grouped.inProgress.length}</span>
             </div>
             <div className="space-y-2">{grouped.inProgress.map(renderItemCard)}</div>
           </section>
         )}
 
-        {/* 3. Waiting */}
+        {/* 4. Waiting */}
         {grouped.waiting.length > 0 && (
           <section className="space-y-2">
-            <div className="flex items-center justify-between px-1 text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              <span>Waiting</span>
+            <div className="flex items-center justify-between px-1 text-[11px] font-medium tracking-wide text-ink-muted">
+              <span>等待中</span>
               <span className="tabular-nums">{grouped.waiting.length}</span>
             </div>
             <div className="space-y-2">{grouped.waiting.map(renderItemCard)}</div>
           </section>
         )}
 
-        {/* 4. Done (collapsed by default with count) */}
+        {/* 5. Done (collapsed by default with count) */}
         {grouped.done.length > 0 && (
           <section className="space-y-2">
             <button
               type="button"
               onClick={() => setDoneExpanded((v) => !v)}
-              className="flex w-full items-center justify-between rounded-sm px-1 py-0.5 text-[11px] font-medium uppercase tracking-wide text-ink-muted hover:text-ink-secondary"
+              className="flex w-full items-center justify-between rounded-sm px-1 py-0.5 text-[11px] font-medium tracking-wide text-ink-muted hover:text-ink-secondary"
             >
               <span className="inline-flex items-center gap-1">
                 {doneExpanded ? (
@@ -1278,7 +1278,7 @@ export function RightItemsPane() {
                 ) : (
                   <ChevronRight size={13} strokeWidth={1.5} />
                 )}
-                <span>Done</span>
+                <span>已完成</span>
               </span>
               <span className="tabular-nums">{grouped.done.length}</span>
             </button>
@@ -1290,7 +1290,7 @@ export function RightItemsPane() {
 
         {filteredItems.length === 0 && (
           <div className="py-12 text-center text-[12.5px] text-ink-muted">
-            No items yet. Click + to track a task.
+            暂无待办，点击右上角 + 可快速创建。
           </div>
         )}
       </div>

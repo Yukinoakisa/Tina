@@ -1095,7 +1095,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(within(center).queryByText('Keep 7 snapshots')).not.toBeInTheDocument();
 
     // Right pane is pure Items list — NO fixed Diff tab, NO inline decision buttons in list view
-    expect(within(right).getByText('Items')).toBeInTheDocument();
+    expect(within(right).getByTestId('right-items-heading')).toHaveTextContent('待办');
     expect(within(right).queryByRole('tab', { name: /^Diff$/i })).not.toBeInTheDocument();
     expect(await within(right).findByText('SQLite WAL retention policy')).toBeInTheDocument();
     expect(within(right).queryByRole('button', { name: 'Keep 7 snapshots' })).not.toBeInTheDocument();
@@ -1131,7 +1131,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
 
     await waitFor(() => {
-      expect(within(card).getByText('Resolved')).toBeInTheDocument();
+      expect(within(card).getByText('已处理')).toBeInTheDocument();
     });
   });
 
@@ -1334,7 +1334,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     const left = screen.getByTestId('left-sidebar');
     expect(within(left).getByText('Tina · Main')).toBeInTheDocument();
-    expect(within(left).getByText('Archived')).toBeInTheDocument();
+    expect(within(left).getByText('已归档')).toBeInTheDocument();
   });
 
   it('constrains Settings to 5 calm tabs (no Memory tab, no Cron create form), supports Tina Lead config + minimal Cron list + Message Proxy', async () => {
@@ -1406,9 +1406,9 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const jobCard = await within(cronPanel).findByTestId('cron-job-cron_auto_1');
     expect(jobCard).toHaveTextContent('Morning Digest');
     expect(jobCard).toHaveTextContent('0 9 * * 1-5 · Asia/Shanghai');
-    expect(jobCard).toHaveTextContent('succeeded');
+    expect(jobCard).toHaveTextContent('成功');
 
-    await user.click(within(jobCard).getByLabelText('Toggle Morning Digest'));
+    await user.click(within(jobCard).getByLabelText('启用或暂停 Morning Digest'));
     await waitFor(() => {
       expect(
         calls.some(
@@ -1421,7 +1421,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       ).toBe(true);
     });
 
-    await user.click(within(jobCard).getByLabelText('Delete Morning Digest'));
+    await user.click(within(jobCard).getByLabelText('删除 Morning Digest'));
     await waitFor(() => {
       expect(
         calls.some(
@@ -1437,7 +1437,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await user.click(within(nav).getByTestId('settings-tab-channels'));
     const proxyPanel = await within(modal).findByTestId('settings-channels-panel');
     await user.type(within(proxyPanel).getByLabelText('Channel name'), 'Ops Webhook');
-    await user.click(within(proxyPanel).getByRole('button', { name: /Add Channel/i }));
+    await user.click(within(proxyPanel).getByRole('button', { name: /添加渠道/i }));
 
     const chCard = await within(proxyPanel).findByTestId('channel-card-chn_1');
     expect(chCard).toHaveTextContent('Ops Webhook');
@@ -1448,15 +1448,15 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       within(simSection).getByLabelText('Simulated message text'),
       'Please investigate login timeout in EU cluster',
     );
-    await user.click(within(simSection).getByRole('button', { name: /Send Test/i }));
+    await user.click(within(simSection).getByRole('button', { name: /发送测试/i }));
 
     const simResult = await within(simSection).findByTestId('ingress-simulator-result');
     expect(simResult).toHaveTextContent('NEW_ITEM');
-    expect(simResult).toHaveTextContent('Plain-text Reply Draft');
+    expect(simResult).toHaveTextContent('建议回复草稿');
 
-    await user.click(within(simResult).getByRole('button', { name: 'Copy reply draft' }));
+    await user.click(within(simResult).getByRole('button', { name: '复制回复草稿' }));
     await waitFor(() => {
-      expect(simResult).toHaveTextContent('Copied');
+      expect(simResult).toHaveTextContent('已复制');
     });
 
     const left = screen.getByTestId('left-sidebar');
@@ -1491,7 +1491,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
 
     const liveBanner = await within(center).findByTestId('session-error-note');
-    expect(liveBanner).toHaveTextContent('Execution error');
+    expect(liveBanner).toHaveTextContent('执行出错');
     expect(liveBanner).toHaveTextContent('Harness crashed during stream');
     expect(within(center).getByRole('button', { name: 'Send message' })).toBeInTheDocument();
     expect(within(center).queryByRole('button', { name: 'Stop generation' })).not.toBeInTheDocument();
@@ -1710,11 +1710,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     const left = await screen.findByTestId('left-sidebar');
     const newBotBtn = within(left).getByTestId('sidebar-new-bot-btn');
-    expect(newBotBtn).toHaveTextContent('New Bot');
+    expect(newBotBtn).toHaveTextContent('新建机器人');
 
-    // 1. Clicking LeftSidebar "New Bot" opens streamlined Chinese BotEditorModal and creates a specialist Bot
+    // 1. Clicking LeftSidebar "新建机器人" opens streamlined Chinese BotEditorModal and creates a specialist Bot
     await user.click(newBotBtn);
-    expect(await screen.findByText('新建机器人')).toBeInTheDocument();
+    expect(await screen.findByTestId('bot-editor-modal')).toBeInTheDocument();
     expect(screen.queryByText(/Slug/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Max hops/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Token budget/i)).not.toBeInTheDocument();
@@ -1734,16 +1734,16 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       expect(within(left).getByTestId('sidebar-bot-reviewer')).toBeInTheDocument();
     });
 
-    // 2. Opening ⌘K Command Palette includes "New Bot" item and opens BotEditorModal
+    // 2. Opening ⌘K Command Palette includes "新建机器人" item and opens BotEditorModal
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const palette = await screen.findByTestId('command-palette');
     const paletteNewBot = within(palette).getByTestId('command-palette-new-bot');
-    expect(paletteNewBot).toHaveTextContent('New Bot');
+    expect(paletteNewBot).toHaveTextContent('新建机器人');
 
     await user.click(paletteNewBot);
     await waitFor(() => {
       expect(screen.queryByTestId('command-palette')).not.toBeInTheDocument();
-      expect(screen.getByText('新建机器人')).toBeInTheDocument();
+      expect(screen.getByTestId('bot-editor-modal')).toBeInTheDocument();
     });
   });
 
@@ -1843,7 +1843,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await user.click(within(left).getByRole('button', { name: 'Tina · Archived History' }));
 
     const archivedBanner = await within(center).findByTestId('archived-session-banner');
-    expect(archivedBanner).toHaveTextContent('Archived session');
+    expect(archivedBanner).toHaveTextContent('已归档会话');
     expect(within(center).getByTestId('archived-session-readonly-footer')).toBeInTheDocument();
     expect(within(center).queryByLabelText('Message composer')).not.toBeInTheDocument();
 

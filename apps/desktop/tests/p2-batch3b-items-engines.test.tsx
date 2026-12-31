@@ -484,9 +484,9 @@ describe('P2 Batch 3B UI: failed items, per-item drafts, multi-select Needs you,
 
     // [P2 #27] Empty new item input disables Add button
     await user.click(within(rightPane).getByRole('button', { name: 'New Item' }));
-    const addBtn = within(rightPane).getByRole('button', { name: 'Add' });
+    const addBtn = within(rightPane).getByRole('button', { name: '添加' });
     expect(addBtn).toBeDisabled();
-    const titleInput = within(rightPane).getByPlaceholderText('New item title...');
+    const titleInput = within(rightPane).getByPlaceholderText('输入待办标题…');
     await user.type(titleInput, '   ');
     expect(addBtn).toBeDisabled();
 

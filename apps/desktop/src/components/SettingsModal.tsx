@@ -53,6 +53,101 @@ const NAV_ITEMS: Array<{
   { id: 'cron', label: '定时任务', icon: Clock },
 ];
 
+function getHarnessInstallHint(harnessId: string): string {
+  switch (harnessId) {
+    case 'agy':
+      return '未检测到 agy 命令：请先完成安装并确认可执行文件目录已加入系统 PATH，完成后点击「重新扫描」。';
+    case 'dsh':
+      return '未检测到 dsh 命令：请安装 DeepSeek Harness 或将 dsh 所在目录加入系统 PATH，完成后点击「重新扫描」。';
+    case 'claude':
+      return '未检测到 claude 命令：请安装 Claude Code CLI 并确认其已加入系统 PATH，完成后点击「重新扫描」。';
+    case 'codex':
+      return '未检测到 codex 命令：请安装 Codex CLI 并确认其已加入系统 PATH，完成后点击「重新扫描」。';
+    default:
+      return '未检测到该引擎命令：请确认对应 CLI 已安装并加入系统 PATH，完成后点击「重新扫描」。';
+  }
+}
+
+function getChannelStatusPresentation(ch: Channel): { label: string; className: string } {
+  if (!ch.enabled) {
+    return {
+      label: '已停用',
+      className: 'bg-[var(--status-waiting-soft)] text-ink-muted',
+    };
+  }
+  if (ch.type === 'webhook') {
+    if (ch.status === 'error') {
+      return {
+        label: '异常',
+        className: 'bg-[var(--status-error-soft)] text-danger',
+      };
+    }
+    return {
+      label: '运行中 / 就绪',
+      className: 'bg-[var(--status-done-soft)] text-done',
+    };
+  }
+  switch (ch.status) {
+    case 'connected':
+      return {
+        label: '已连接',
+        className: 'bg-[var(--status-done-soft)] text-done',
+      };
+    case 'connecting':
+      return {
+        label: '连接中…',
+        className: 'bg-[var(--status-running-soft)] text-running',
+      };
+    case 'error':
+      return {
+        label: '连接异常',
+        className: 'bg-[var(--status-error-soft)] text-danger',
+      };
+    default:
+      return {
+        label: '未连接',
+        className: 'bg-[var(--status-waiting-soft)] text-ink-muted',
+      };
+  }
+}
+
+function getChannelTypeLabel(type: ChannelType): string {
+  switch (type) {
+    case 'webhook':
+      return '本地 Webhook';
+    case 'feishu_ws':
+      return '飞书长连接';
+    default:
+      return type;
+  }
+}
+
+function getFilterActionLabel(action: FilterRuleAction): string {
+  switch (action) {
+    case 'drop':
+      return '拦截丢弃';
+    case 'allow':
+      return '直接放行';
+    case 'route_bot':
+      return '路由至机器人';
+    case 'create_item':
+      return '自动建待办';
+  }
+}
+
+function getCronStatusLabel(status: string): string {
+  switch (status) {
+    case 'succeeded':
+      return '成功';
+    case 'failed':
+      return '失败';
+    case 'running':
+      return '运行中';
+    default:
+      return '待运行';
+  }
+}
+
 function parseChannelCfg(configJson: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(configJson || '{}');
@@ -148,6 +243,7 @@ export function SettingsModal() {
   const [rulePattern, setRulePattern] = useState('');
   const [ruleAction, setRuleAction] = useState<FilterRuleAction>('drop');
   const [ruleTargetBotId, setRuleTargetBotId] = useState<string>(TINA_SYSTEM_BOT_ID);
+  const [ruleError, setRuleError] = useState<string | null>(null);
 
   // Simulator state
   const [simChannelId, setSimChannelId] = useState('');
@@ -420,6 +516,7 @@ export function SettingsModal() {
     setRulePattern('');
     setRuleAction('drop');
     setRuleTargetBotId(bots.find((b) => !b.isSystem)?.id ?? TINA_SYSTEM_BOT_ID);
+    setRuleError(null);
   };
 
   const handleEditFilterRule = (rule: (typeof filterRules)[number]) => {
@@ -431,35 +528,68 @@ export function SettingsModal() {
     setRuleTargetBotId(
       rule.targetBotId ?? bots.find((b) => !b.isSystem)?.id ?? TINA_SYSTEM_BOT_ID,
     );
+    setRuleError(null);
   };
 
   const handleAddFilterRule = async () => {
-    if (!ruleChannelId || !ruleName.trim()) return;
+    const trimmedName = ruleName.trim();
+    const trimmedPattern = rulePattern.trim();
+    if (!ruleChannelId) {
+      setRuleError('请先选择所属渠道');
+      return;
+    }
+    if (!trimmedName) {
+      setRuleError('请填写规则名称');
+      return;
+    }
+    if (!trimmedPattern) {
+      setRuleError('请填写匹配关键字或正则表达式');
+      return;
+    }
+
     const resolvedTargetBotId =
       ruleAction === 'route_bot'
         ? ruleTargetBotId || bots[0]?.id || TINA_SYSTEM_BOT_ID
         : null;
 
-    if (editingRuleId) {
-      await updateFilterRule({
-        filterRuleId: editingRuleId,
-        name: ruleName.trim(),
-        matchPattern: rulePattern.trim() || null,
+    const isDuplicate = filterRules.some(
+      (r) =>
+        r.id !== editingRuleId &&
+        r.channelId === ruleChannelId &&
+        (r.matchPattern ?? '').trim() === trimmedPattern &&
+        r.action === ruleAction &&
+        (r.targetBotId ?? null) === resolvedTargetBotId,
+    );
+    if (isDuplicate) {
+      setRuleError('同一渠道下已存在完全相同的过滤规则');
+      return;
+    }
+
+    setRuleError(null);
+    try {
+      if (editingRuleId) {
+        await updateFilterRule({
+          filterRuleId: editingRuleId,
+          name: trimmedName,
+          matchPattern: trimmedPattern,
+          action: ruleAction,
+          targetBotId: resolvedTargetBotId,
+        });
+        resetFilterRuleForm();
+        return;
+      }
+
+      await createFilterRule({
+        channelId: ruleChannelId,
+        name: trimmedName,
+        matchPattern: trimmedPattern,
         action: ruleAction,
         targetBotId: resolvedTargetBotId,
       });
       resetFilterRuleForm();
-      return;
+    } catch (err) {
+      setRuleError(err instanceof Error ? err.message : '保存过滤规则失败');
     }
-
-    await createFilterRule({
-      channelId: ruleChannelId,
-      name: ruleName.trim(),
-      matchPattern: rulePattern.trim() || undefined,
-      action: ruleAction,
-      targetBotId: resolvedTargetBotId,
-    });
-    resetFilterRuleForm();
   };
 
   const handleSimulateIngress = async () => {
@@ -493,9 +623,9 @@ export function SettingsModal() {
       if (markDraft) {
         setCopiedDraft(true);
       }
-      notify(`Copied ${label}`, 'success');
+      notify(`已复制${label}`, 'success');
     } catch {
-      notify(`Unable to copy ${label}`, 'warning');
+      notify(`无法复制${label}`, 'warning');
     }
   };
 
@@ -515,7 +645,7 @@ export function SettingsModal() {
           >
             <div className="px-2 pb-3 pt-1">
               <Dialog.Title className="text-[14px] font-semibold tracking-tight text-ink">
-                Settings
+                设置
               </Dialog.Title>
             </div>
             <div className="space-y-0.5">
@@ -549,7 +679,7 @@ export function SettingsModal() {
                 {NAV_ITEMS.find((n) => n.id === settingsTab)?.label}
               </h2>
               <Dialog.Close
-                aria-label="Close settings"
+                aria-label="关闭设置"
                 className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
               >
                 <X size={16} strokeWidth={1.5} />
@@ -562,7 +692,7 @@ export function SettingsModal() {
               {settingsTab === 'appearance' && (
                 <div data-testid="settings-appearance-panel" className="space-y-5">
                   <div className="space-y-2.5">
-                    <div className="text-[13px] font-medium text-ink">Theme</div>
+                    <div className="text-[13px] font-medium text-ink">主题外观</div>
                     <div className="grid grid-cols-2 gap-3">
                       <button
                         type="button"
@@ -575,10 +705,10 @@ export function SettingsModal() {
                         <Sun size={16} strokeWidth={1.5} />
                         <div>
                           <div className="text-[13px] font-medium text-ink">
-                            Warm Paper
+                            暖纸浅色 (Warm Paper)
                           </div>
                           <div className="text-[11.5px] text-ink-muted">
-                            Light default palette
+                            柔和护眼的默认浅色主题
                           </div>
                         </div>
                       </button>
@@ -594,10 +724,10 @@ export function SettingsModal() {
                         <Moon size={16} strokeWidth={1.5} />
                         <div>
                           <div className="text-[13px] font-medium text-ink">
-                            Graphite
+                            石墨深色 (Graphite)
                           </div>
                           <div className="text-[11.5px] text-ink-muted">
-                            Low-glare dark workspace
+                            低眩光的深色工作空间
                           </div>
                         </div>
                       </button>
@@ -605,7 +735,7 @@ export function SettingsModal() {
                   </div>
 
                   <div className="space-y-2.5">
-                    <div className="text-[13px] font-medium text-ink">Accent Palette</div>
+                    <div className="text-[13px] font-medium text-ink">强调色</div>
                     <div className="grid grid-cols-2 gap-3">
                       <button
                         type="button"
@@ -618,7 +748,7 @@ export function SettingsModal() {
                         <span className="h-4 w-4 rounded-full bg-[#2563EB]" />
                         <div>
                           <div className="text-[13px] font-medium text-ink">
-                            Slate Blue
+                            岩板蓝 (Slate Blue)
                           </div>
                           <div className="font-mono text-[11px] text-ink-muted">
                             #2563EB / #60A5FA
@@ -637,7 +767,7 @@ export function SettingsModal() {
                         <span className="h-4 w-4 rounded-full bg-[#C96442]" />
                         <div>
                           <div className="text-[13px] font-medium text-ink">
-                            Terracotta
+                            陶土橙 (Terracotta)
                           </div>
                           <div className="font-mono text-[11px] text-ink-muted">
                             #C96442 / #E07D5B
@@ -688,7 +818,7 @@ export function SettingsModal() {
                           className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink focus:outline-none"
                         >
                           {(selectedTinaHarness?.models ?? []).length === 0 ? (
-                            <option value="">Default</option>
+                            <option value="">默认模型</option>
                           ) : (
                             (selectedTinaHarness?.models ?? []).map((m) => (
                               <option key={m.id} value={m.baseModelId ?? m.id}>
@@ -731,7 +861,7 @@ export function SettingsModal() {
 
                     <label className="block space-y-1.5">
                       <span className="text-[12px] font-medium text-ink-secondary">
-                        人设指令 (System Prompt)
+                        人设与工作指令
                       </span>
                       <textarea
                         aria-label="Tina system prompt"
@@ -751,7 +881,7 @@ export function SettingsModal() {
                         onClick={() => void handleSaveTinaConfig()}
                         className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-45"
                       >
-                        {savingTina ? '保存中...' : '保存配置'}
+                        {savingTina ? '保存中…' : '保存配置'}
                       </button>
                     </div>
                   </div>
@@ -866,7 +996,7 @@ export function SettingsModal() {
               {/* 3. 模型与引擎 */}
               {settingsTab === 'harnesses' && (
                 <div data-testid="settings-harnesses-panel" className="space-y-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-3">
                     <p className="text-[12.5px] text-ink-secondary">
                       只读探测本机已安装的 CLI 引擎与可用模型。
                     </p>
@@ -874,14 +1004,14 @@ export function SettingsModal() {
                       type="button"
                       onClick={() => void handleRescan()}
                       disabled={scanning}
-                      className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] disabled:opacity-50"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] disabled:opacity-50"
                     >
                       <RefreshCw
                         size={14}
                         strokeWidth={1.5}
                         className={scanning ? 'animate-spin' : ''}
                       />
-                      <span>{scanning ? 'Scanning...' : 'Refresh scan'}</span>
+                      <span>{scanning ? '扫描中…' : '重新扫描'}</span>
                     </button>
                   </div>
 
@@ -909,7 +1039,7 @@ export function SettingsModal() {
                                 : 'bg-[var(--status-waiting-soft)] text-ink-muted'
                             }`}
                           >
-                            {h.available ? 'Available' : 'Not installed'}
+                            {h.available ? '已就绪' : '未安装'}
                           </span>
                         </div>
 
@@ -917,6 +1047,15 @@ export function SettingsModal() {
                           <div className="truncate font-mono text-[11.5px] text-ink-muted">
                             {h.binaryPath}
                           </div>
+                        )}
+
+                        {!h.available && (
+                          <p
+                            data-testid={`harness-install-hint-${h.id}`}
+                            className="text-[11.5px] leading-relaxed text-ink-muted"
+                          >
+                            {getHarnessInstallHint(String(h.id))}
+                          </p>
                         )}
 
                         {h.models.length > 0 && (
@@ -949,7 +1088,7 @@ export function SettingsModal() {
               {settingsTab === 'channels' && (
                 <div data-testid="settings-channels-panel" className="space-y-5">
                   <p className="text-[12.5px] text-ink-secondary">
-                    Inbound messages pass through a zero-token pre-filter + 5-second debounce coalescer and silent background triage—never cluttering the left sidebar.
+                    入站消息先经过零 Token 确定性预过滤与 5 秒防抖合并，再由后台静默分诊，绝不打扰左侧日常对话列表。
                   </p>
 
                   {/* Live Ingress Statistics Strip */}
@@ -959,10 +1098,10 @@ export function SettingsModal() {
                   >
                     {(
                       [
-                        ['Passed', ingressStats.passed],
-                        ['Blocked', ingressStats.blocked],
-                        ['Deduped / Merged', `${ingressStats.deduped} / ${ingressStats.merged}`],
-                        ['New / Updated / Ignored', `${ingressStats.createdItem} / ${ingressStats.updatedItem} / ${ingressStats.ignored}`],
+                        ['已放行', ingressStats.passed],
+                        ['已拦截', ingressStats.blocked],
+                        ['去重 / 合并', `${ingressStats.deduped} / ${ingressStats.merged}`],
+                        ['新建 / 更新 / 忽略', `${ingressStats.createdItem} / ${ingressStats.updatedItem} / ${ingressStats.ignored}`],
                       ] as const
                     ).map(([label, val]) => (
                       <div
@@ -980,7 +1119,7 @@ export function SettingsModal() {
                   {/* Channel Create / Edit Form */}
                   <section className="space-y-2.5">
                     <div className="text-[13px] font-medium text-ink">
-                      {editingChannelId ? 'Edit Inbound Channel' : 'Add Inbound Channel'}
+                      {editingChannelId ? '编辑接入渠道' : '新增接入渠道'}
                     </div>
                     <div className="grid grid-cols-1 gap-2 rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
                       <div className="grid grid-cols-2 gap-2">
@@ -989,7 +1128,7 @@ export function SettingsModal() {
                           aria-label="Channel name"
                           value={channelName}
                           onChange={(e) => setChannelName(e.target.value)}
-                          placeholder="Channel name (e.g. Ops Alerts)"
+                          placeholder="渠道名称（例如：运维告警）"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                         <select
@@ -999,8 +1138,8 @@ export function SettingsModal() {
                           onChange={(e) => setChannelType(e.target.value as ChannelType)}
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink focus:outline-none"
                         >
-                          <option value="webhook">Generic Local HTTP Webhook</option>
-                          <option value="feishu_ws">Official Feishu OpenAPI WebSocket</option>
+                          <option value="webhook">本地 HTTP Webhook</option>
+                          <option value="feishu_ws">飞书开放平台（国内版）长连接</option>
                         </select>
                       </div>
 
@@ -1013,7 +1152,7 @@ export function SettingsModal() {
                           placeholder={
                             editingChannelId && editingHasSecret
                               ? '已配置密钥（留空保留原密钥）'
-                              : 'Optional Bearer / X-Tina-Token secret (blank = local open)'
+                              : '可选 Bearer / X-Tina-Token 密钥（留空表示本地免鉴权）'
                           }
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
@@ -1024,7 +1163,7 @@ export function SettingsModal() {
                             aria-label="Feishu App ID"
                             value={feishuAppId}
                             onChange={(e) => setFeishuAppId(e.target.value)}
-                            placeholder="Official Feishu appId (cli_...)"
+                            placeholder="飞书 App ID (cli_...)"
                             className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
                           />
                           <input
@@ -1035,7 +1174,7 @@ export function SettingsModal() {
                             placeholder={
                               editingChannelId && editingHasAppSecret
                                 ? '已配置 App Secret（留空保留原密钥）'
-                                : 'Official Feishu appSecret'
+                                : '飞书 App Secret'
                             }
                             className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
                           />
@@ -1047,21 +1186,21 @@ export function SettingsModal() {
                           type="text"
                           value={blockedConversations}
                           onChange={(e) => setBlockedConversations(e.target.value)}
-                          placeholder="Blocked chats (csv)"
+                          placeholder="屏蔽群聊（逗号分隔）"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                         <input
                           type="text"
                           value={allowedConversations}
                           onChange={(e) => setAllowedConversations(e.target.value)}
-                          placeholder="Allowed chats (csv)"
+                          placeholder="允许群聊白名单（逗号分隔）"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                         <input
                           type="text"
                           value={blockedKeywords}
                           onChange={(e) => setBlockedKeywords(e.target.value)}
-                          placeholder="Blocked keywords (csv)"
+                          placeholder="屏蔽关键字（逗号分隔）"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                       </div>
@@ -1074,7 +1213,7 @@ export function SettingsModal() {
                               checked={debounceEnabled}
                               onChange={(e) => setDebounceEnabled(e.target.checked)}
                             />
-                            <span>Debounce</span>
+                            <span>防抖合并</span>
                             <input
                               type="number"
                               min={0}
@@ -1083,7 +1222,7 @@ export function SettingsModal() {
                               onChange={(e) => setDebounceMs(e.target.value)}
                               className="w-16 rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11.5px] text-ink"
                             />
-                            <span className="text-[11px] text-ink-muted">ms</span>
+                            <span className="text-[11px] text-ink-muted">毫秒</span>
                           </label>
                           <label className="inline-flex items-center gap-1.5">
                             <input
@@ -1091,7 +1230,7 @@ export function SettingsModal() {
                               checked={allowMentionsBot}
                               onChange={(e) => setAllowMentionsBot(e.target.checked)}
                             />
-                            <span>@me force-allow</span>
+                            <span>@我 强制放行</span>
                           </label>
                         </div>
 
@@ -1102,7 +1241,7 @@ export function SettingsModal() {
                               onClick={resetChannelForm}
                               className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[12px] text-ink-secondary"
                             >
-                              Cancel
+                              取消
                             </button>
                           )}
                           <button
@@ -1111,7 +1250,7 @@ export function SettingsModal() {
                             className="inline-flex items-center gap-1 rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)]"
                           >
                             <Plus size={14} strokeWidth={1.5} />
-                            <span>{editingChannelId ? 'Save' : 'Add Channel'}</span>
+                            <span>{editingChannelId ? '保存修改' : '添加渠道'}</span>
                           </button>
                         </div>
                       </div>
@@ -1121,6 +1260,7 @@ export function SettingsModal() {
                     <div className="space-y-1.5">
                       {channels.map((ch) => {
                         const webhookUrl = `${daemonHttpUrl}/ingress/webhook/${ch.id}`;
+                        const statusInfo = getChannelStatusPresentation(ch);
                         return (
                           <div
                             key={ch.id}
@@ -1129,15 +1269,18 @@ export function SettingsModal() {
                           >
                             <div className="flex items-center justify-between gap-3">
                               <div className="min-w-0">
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
                                   <span className="truncate text-[13px] font-medium text-ink">
                                     {ch.name}
                                   </span>
-                                  <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
-                                    {ch.type}
+                                  <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                                    {getChannelTypeLabel(ch.type)}
                                   </span>
-                                  <span className="text-[11px] text-ink-muted">
-                                    {ch.status}
+                                  <span
+                                    data-testid={`channel-status-${ch.id}`}
+                                    className={`rounded-xs px-1.5 py-0.5 text-[10.5px] font-medium ${statusInfo.className}`}
+                                  >
+                                    {statusInfo.label}
                                   </span>
                                 </div>
                                 {ch.type === 'webhook' && (
@@ -1145,8 +1288,8 @@ export function SettingsModal() {
                                     <span className="truncate">POST {webhookUrl}</span>
                                     <button
                                       type="button"
-                                      onClick={() => void handleCopyText(webhookUrl, 'Webhook URL')}
-                                      title="Copy Webhook URL"
+                                      onClick={() => void handleCopyText(webhookUrl, 'Webhook 地址')}
+                                      title="复制 Webhook 地址"
                                       className="shrink-0 text-ink-secondary hover:text-ink"
                                     >
                                       <Copy size={11} strokeWidth={1.5} />
@@ -1162,7 +1305,7 @@ export function SettingsModal() {
                                 <button
                                   type="button"
                                   onClick={() => startEditChannel(ch)}
-                                  aria-label={`Edit ${ch.name}`}
+                                  aria-label={`编辑 ${ch.name}`}
                                   className="text-ink-muted hover:text-ink"
                                 >
                                   <Pencil size={13} strokeWidth={1.5} />
@@ -1170,7 +1313,7 @@ export function SettingsModal() {
                                 <Switch.Root
                                   checked={ch.enabled}
                                   onCheckedChange={() => void toggleChannel(ch)}
-                                  aria-label={`Toggle ${ch.name}`}
+                                  aria-label={`开关 ${ch.name}`}
                                   className={`relative h-5 w-9 rounded-full transition-colors ${
                                     ch.enabled ? 'bg-accent' : 'bg-[var(--bg-active)]'
                                   }`}
@@ -1180,7 +1323,7 @@ export function SettingsModal() {
                                 <button
                                   type="button"
                                   onClick={() => void deleteChannel(ch.id)}
-                                  aria-label={`Delete ${ch.name}`}
+                                  aria-label={`删除 ${ch.name}`}
                                   className="text-ink-muted hover:text-danger"
                                 >
                                   <Trash2 size={14} strokeWidth={1.5} />
@@ -1197,94 +1340,121 @@ export function SettingsModal() {
                   {channels.length > 0 && (
                     <section className="space-y-2">
                       <div className="text-[12.5px] font-medium text-ink-secondary">
-                        Deterministic Pre-Filter Rules
+                        确定性过滤规则
                       </div>
-                      <div className="flex flex-wrap gap-2 rounded-md bg-surface p-3 shadow-[var(--shadow-card)]">
-                        <select
-                          aria-label="Filter rule channel"
-                          value={ruleChannelId}
-                          onChange={(e) => setRuleChannelId(e.target.value)}
-                          className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
-                        >
-                          {channels.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="text"
-                          value={ruleName}
-                          onChange={(e) => setRuleName(e.target.value)}
-                          placeholder="Rule name"
-                          className="min-w-[110px] flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink focus:outline-none"
-                        />
-                        <input
-                          type="text"
-                          value={rulePattern}
-                          onChange={(e) => setRulePattern(e.target.value)}
-                          placeholder="Regex / keyword"
-                          className="min-w-[110px] flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 font-mono text-[12px] text-ink focus:outline-none"
-                        />
-                        <select
-                          aria-label="Filter rule action"
-                          value={ruleAction}
-                          onChange={(e) => {
-                            const nextAction = e.target.value as FilterRuleAction;
-                            setRuleAction(nextAction);
-                            if (
-                              nextAction === 'route_bot' &&
-                              (!ruleTargetBotId || !bots.some((b) => b.id === ruleTargetBotId))
-                            ) {
-                              setRuleTargetBotId(
-                                bots.find((b) => !b.isSystem)?.id ??
-                                  bots[0]?.id ??
-                                  TINA_SYSTEM_BOT_ID,
-                              );
-                            }
-                          }}
-                          className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
-                        >
-                          <option value="drop">Drop (block)</option>
-                          <option value="allow">Allow</option>
-                          <option value="route_bot">Route to Bot</option>
-                          <option value="create_item">Create Item</option>
-                        </select>
-                        {ruleAction === 'route_bot' && (
+                      <div className="space-y-2 rounded-md bg-surface p-3 shadow-[var(--shadow-card)]">
+                        <div className="flex flex-wrap gap-2">
                           <select
-                            aria-label="Target bot"
-                            data-testid="filter-rule-target-bot-select"
-                            value={ruleTargetBotId}
-                            onChange={(e) => setRuleTargetBotId(e.target.value)}
+                            aria-label="Filter rule channel"
+                            value={ruleChannelId}
+                            onChange={(e) => {
+                              setRuleChannelId(e.target.value);
+                              if (ruleError) setRuleError(null);
+                            }}
                             className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
                           >
-                            {bots.map((bot) => (
-                              <option key={bot.id} value={bot.id}>
-                                {bot.name}
-                                {bot.isSystem ? ' (Lead)' : ''}
+                            {channels.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
                               </option>
                             ))}
                           </select>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void handleAddFilterRule()}
-                          className="rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--action-primary-fg)]"
-                        >
-                          {editingRuleId ? 'Save rule' : 'Add rule'}
-                        </button>
-                        {editingRuleId && (
+                          <input
+                            type="text"
+                            value={ruleName}
+                            onChange={(e) => {
+                              setRuleName(e.target.value);
+                              if (ruleError) setRuleError(null);
+                            }}
+                            placeholder="规则名称"
+                            className="min-w-[110px] flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={rulePattern}
+                            onChange={(e) => {
+                              setRulePattern(e.target.value);
+                              if (ruleError) setRuleError(null);
+                            }}
+                            placeholder="匹配关键字 / 正则表达式"
+                            className="min-w-[130px] flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
+                          />
+                          <select
+                            aria-label="Filter rule action"
+                            value={ruleAction}
+                            onChange={(e) => {
+                              const nextAction = e.target.value as FilterRuleAction;
+                              setRuleAction(nextAction);
+                              if (ruleError) setRuleError(null);
+                              if (
+                                nextAction === 'route_bot' &&
+                                (!ruleTargetBotId || !bots.some((b) => b.id === ruleTargetBotId))
+                              ) {
+                                setRuleTargetBotId(
+                                  bots.find((b) => !b.isSystem)?.id ??
+                                    bots[0]?.id ??
+                                    TINA_SYSTEM_BOT_ID,
+                                );
+                              }
+                            }}
+                            className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
+                          >
+                            <option value="drop">拦截丢弃</option>
+                            <option value="allow">直接放行</option>
+                            <option value="route_bot">路由至机器人</option>
+                            <option value="create_item">自动建待办</option>
+                          </select>
+                          {ruleAction === 'route_bot' && (
+                            <select
+                              aria-label="Target bot"
+                              data-testid="filter-rule-target-bot-select"
+                              value={ruleTargetBotId}
+                              onChange={(e) => {
+                                setRuleTargetBotId(e.target.value);
+                                if (ruleError) setRuleError(null);
+                              }}
+                              className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
+                            >
+                              {bots.map((bot) => (
+                                <option key={bot.id} value={bot.id}>
+                                  {bot.name}
+                                  {bot.isSystem ? '（总管）' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           <button
                             type="button"
-                            onClick={resetFilterRuleForm}
-                            className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
+                            data-testid="submit-filter-rule-btn"
+                            onClick={() => void handleAddFilterRule()}
+                            className="rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--action-primary-fg)]"
                           >
-                            Cancel
+                            {editingRuleId ? '保存规则' : '添加规则'}
                           </button>
+                          {editingRuleId && (
+                            <button
+                              type="button"
+                              onClick={resetFilterRuleForm}
+                              className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
+                            >
+                              取消
+                            </button>
+                          )}
+                        </div>
+                        {ruleError && (
+                          <div
+                            role="alert"
+                            data-testid="filter-rule-error"
+                            className="text-[11.5px] text-danger"
+                          >
+                            {ruleError}
+                          </div>
                         )}
                       </div>
 
                       {filterRules.map((rule) => {
+                        const channelLabel =
+                          channels.find((c) => c.id === rule.channelId)?.name ?? '全部渠道';
                         const targetBotName =
                           rule.action === 'route_bot' && rule.targetBotId
                             ? bots.find((b) => b.id === rule.targetBotId)?.name ?? rule.targetBotId
@@ -1292,29 +1462,38 @@ export function SettingsModal() {
                         return (
                           <div
                             key={rule.id}
+                            data-testid={`filter-rule-row-${rule.id}`}
                             className="flex items-center justify-between gap-2 rounded-sm bg-surface px-3 py-2 text-[12px] shadow-[var(--shadow-card)]"
                           >
-                            <span className="truncate text-ink">
-                              {rule.name}{' '}
-                              <span className="font-mono text-ink-muted">
-                                ({rule.action}
-                                {targetBotName ? ` -> ${targetBotName}` : ''}
-                                {rule.matchPattern ? `: ${rule.matchPattern}` : ''})
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span
+                                data-testid={`filter-rule-channel-${rule.id}`}
+                                className="shrink-0 rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-ink-secondary"
+                              >
+                                {channelLabel}
                               </span>
-                            </span>
+                              <span className="min-w-0 truncate text-ink">
+                                {rule.name}{' '}
+                                <span className="font-mono text-ink-muted">
+                                  （{getFilterActionLabel(rule.action)}
+                                  {targetBotName ? ` → ${targetBotName}` : ''}
+                                  {rule.matchPattern ? `：${rule.matchPattern}` : ''}）
+                                </span>
+                              </span>
+                            </div>
                             <div className="flex shrink-0 items-center gap-2">
                               <button
                                 type="button"
                                 onClick={() => handleEditFilterRule(rule)}
-                                aria-label={`Edit rule ${rule.name}`}
+                                aria-label={`编辑规则 ${rule.name}`}
                                 className="text-[11.5px] text-ink-muted hover:text-ink"
                               >
-                                Edit
+                                编辑
                               </button>
                               <button
                                 type="button"
                                 onClick={() => void deleteFilterRule(rule.id)}
-                                aria-label={`Delete rule ${rule.name}`}
+                                aria-label={`删除规则 ${rule.name}`}
                                 className="text-ink-muted hover:text-danger"
                               >
                                 <Trash2 size={13} strokeWidth={1.5} />
@@ -1333,7 +1512,7 @@ export function SettingsModal() {
                       className="space-y-2.5 rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]"
                     >
                       <div className="text-[13px] font-medium text-ink">
-                        Simulate Inbound Message
+                        模拟入站消息测试
                       </div>
                       <div className="grid grid-cols-3 gap-2">
                         <select
@@ -1353,7 +1532,7 @@ export function SettingsModal() {
                           aria-label="Simulate sender"
                           value={simSender}
                           onChange={(e) => setSimSender(e.target.value)}
-                          placeholder="Sender"
+                          placeholder="发送人"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5 text-[12px] text-ink focus:outline-none"
                         />
                         <input
@@ -1361,7 +1540,7 @@ export function SettingsModal() {
                           aria-label="Simulate conversation"
                           value={simConversation}
                           onChange={(e) => setSimConversation(e.target.value)}
-                          placeholder="Conversation ID"
+                          placeholder="会话 ID"
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5 text-[12px] text-ink focus:outline-none"
                         />
                       </div>
@@ -1371,7 +1550,7 @@ export function SettingsModal() {
                           aria-label="Simulated message text"
                           value={simText}
                           onChange={(e) => setSimText(e.target.value)}
-                          placeholder="Type a test inbound message (e.g. Please investigate login timeout)..."
+                          placeholder="输入测试入站消息（例如：请排查登录超时问题）…"
                           className="flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                         <label className="inline-flex shrink-0 items-center gap-1 text-[12px] text-ink-secondary">
@@ -1380,7 +1559,7 @@ export function SettingsModal() {
                             checked={simMentionsBot}
                             onChange={(e) => setSimMentionsBot(e.target.checked)}
                           />
-                          <span>@me</span>
+                          <span>@我</span>
                         </label>
                         <button
                           type="button"
@@ -1389,7 +1568,7 @@ export function SettingsModal() {
                           className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] disabled:opacity-40"
                         >
                           <Send size={13} strokeWidth={1.5} />
-                          <span>{simLoading ? 'Testing...' : 'Send Test'}</span>
+                          <span>{simLoading ? '测试中…' : '发送测试'}</span>
                         </button>
                       </div>
 
@@ -1401,7 +1580,7 @@ export function SettingsModal() {
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <span className="font-mono font-semibold text-ink">
-                                Prefilter: {simResult.prefilter.action}
+                                预过滤：{simResult.prefilter.action}
                               </span>
                               {simResult.triage && (
                                 <span className="rounded-xs bg-surface px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent shadow-[var(--shadow-card)]">
@@ -1419,7 +1598,7 @@ export function SettingsModal() {
                                 className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
                               >
                                 <ExternalLink size={12} strokeWidth={1.5} />
-                                <span>Open Item ({simResult.triage.itemId})</span>
+                                <span>打开待办（{simResult.triage.itemId}）</span>
                               </button>
                             )}
                           </div>
@@ -1429,8 +1608,8 @@ export function SettingsModal() {
                           {simResult.triage?.replyDraft && (
                             <div className="flex items-start justify-between gap-2 rounded-xs bg-surface p-2 shadow-[var(--shadow-card)]">
                               <div className="min-w-0">
-                                <div className="text-[10.5px] font-medium uppercase tracking-wide text-ink-muted">
-                                  Plain-text Reply Draft
+                                <div className="text-[10.5px] font-medium text-ink-muted">
+                                  建议回复草稿
                                 </div>
                                 <div className="mt-0.5 text-[12px] text-ink">
                                   {simResult.triage.replyDraft}
@@ -1441,11 +1620,11 @@ export function SettingsModal() {
                                 onClick={() =>
                                   void handleCopyText(
                                     simResult.triage!.replyDraft!,
-                                    'reply draft',
+                                    '回复草稿',
                                     true,
                                   )
                                 }
-                                aria-label="Copy reply draft"
+                                aria-label="复制回复草稿"
                                 className="inline-flex shrink-0 items-center gap-1 rounded-xs bg-[var(--bg-surface-soft)] px-2 py-1 text-[11.5px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
                               >
                                 {copiedDraft ? (
@@ -1453,7 +1632,7 @@ export function SettingsModal() {
                                 ) : (
                                   <Copy size={12} strokeWidth={1.5} />
                                 )}
-                                <span>{copiedDraft ? 'Copied' : 'Copy draft'}</span>
+                                <span>{copiedDraft ? '已复制' : '复制草稿'}</span>
                               </button>
                             </div>
                           )}
@@ -1464,7 +1643,7 @@ export function SettingsModal() {
                 </div>
               )}
 
-              {/* 5. 定时任务 (Minimal list only: toggle + delete, no manual create form) */}
+              {/* 5. 定时任务 (Minimal list only: toggle + delete, no manual create form, no Test now button) */}
               {settingsTab === 'cron' && (
                 <div data-testid="settings-cron-panel" className="space-y-3">
                   {cronJobs.length === 0 ? (
@@ -1492,17 +1671,17 @@ export function SettingsModal() {
                           <div
                             key={job.id}
                             data-testid={`cron-job-${job.id}`}
-                            className="flex items-center justify-between gap-3 rounded-md bg-surface px-4 py-3 shadow-[var(--shadow-card)]"
+                            className="flex items-start justify-between gap-3 rounded-md bg-surface px-4 py-3 shadow-[var(--shadow-card)]"
                           >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center gap-2">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span className="truncate text-[13px] font-medium text-ink">
                                   {job.name}
                                 </span>
                                 <span
                                   className={`rounded-xs px-1.5 py-0.5 text-[10.5px] font-medium ${statusCls}`}
                                 >
-                                  {job.lastStatus}
+                                  {getCronStatusLabel(job.lastStatus)}
                                 </span>
                               </div>
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-ink-muted">
@@ -1515,14 +1694,30 @@ export function SettingsModal() {
                                     ? new Date(job.lastRunAt).toLocaleString()
                                     : '尚未运行'}
                                 </span>
+                                <span data-testid={`cron-job-next-run-${job.id}`}>
+                                  下次运行：
+                                  {!job.enabled
+                                    ? '已暂停'
+                                    : job.nextRunAt
+                                      ? new Date(job.nextRunAt).toLocaleString()
+                                      : '待计算'}
+                                </span>
                               </div>
+                              {job.lastError && (
+                                <div
+                                  data-testid={`cron-job-error-${job.id}`}
+                                  className="rounded-xs bg-[var(--status-error-soft)] px-2 py-1 text-[11.5px] leading-snug text-danger break-words [overflow-wrap:anywhere]"
+                                >
+                                  失败原因：{job.lastError}
+                                </div>
+                              )}
                             </div>
 
-                            <div className="flex shrink-0 items-center gap-2.5">
+                            <div className="flex shrink-0 items-center gap-2.5 pt-0.5">
                               <Switch.Root
                                 checked={job.enabled}
                                 onCheckedChange={() => void toggleCronJob(job)}
-                                aria-label={`Toggle ${job.name}`}
+                                aria-label={`启用或暂停 ${job.name}`}
                                 className={`relative h-5 w-9 rounded-full transition-colors ${
                                   job.enabled ? 'bg-accent' : 'bg-[var(--bg-active)]'
                                 }`}
@@ -1532,7 +1727,7 @@ export function SettingsModal() {
                               <button
                                 type="button"
                                 onClick={() => void deleteCronJob(job.id)}
-                                aria-label={`Delete ${job.name}`}
+                                aria-label={`删除 ${job.name}`}
                                 className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:text-danger transition-colors"
                               >
                                 <Trash2 size={14} strokeWidth={1.5} />

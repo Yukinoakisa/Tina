@@ -336,7 +336,7 @@ describe('macOS Chinese IME Enter guard across CenterChatPane & RightItemsPane',
     // First verify New Item input IME guard
     const newItemBtn = await screen.findByLabelText('New Item');
     fireEvent.click(newItemBtn);
-    const titleInput = await screen.findByPlaceholderText('New item title...');
+    const titleInput = await screen.findByPlaceholderText('输入待办标题…');
     fireEvent.change(titleInput, { target: { value: 'bot task' } });
 
     const countCreates = () => calls.filter((c) => c.method === 'items.create').length;

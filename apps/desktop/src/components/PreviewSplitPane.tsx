@@ -140,7 +140,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
               data-testid="preview-diff-stats"
               className="shrink-0 whitespace-nowrap tabular-nums font-mono text-[11.5px] text-ink-muted"
             >
-              {diffData.filesChanged} {diffData.filesChanged === 1 ? 'file' : 'files'} ·{' '}
+              {diffData.filesChanged} 个文件 ·{' '}
               <span className="whitespace-nowrap text-[var(--diff-add-fg)]">
                 +{diffData.totalAdditions}
               </span>{' '}
@@ -181,7 +181,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
             }`}
           >
             <Rows2 size={12} strokeWidth={1.5} />
-            <span>Unified</span>
+            <span>单栏</span>
           </button>
           <button
             type="button"
@@ -194,7 +194,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
             }`}
           >
             <Columns2 size={12} strokeWidth={1.5} />
-            <span>Split</span>
+            <span>双栏</span>
           </button>
         </div>
       </div>
@@ -203,14 +203,14 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
 
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">
         {loading && (
-          <div className="p-6 text-[12.5px] text-ink-muted">Loading diff...</div>
+          <div className="p-6 text-[12.5px] text-ink-muted">正在加载 Diff…</div>
         )}
         {!loading && error && (
           <div className="p-6 text-[12.5px] text-danger">{error}</div>
         )}
         {!loading && !error && !activePatch.trim() && (
           <div className="p-6 text-[12.5px] text-ink-muted">
-            Working tree is clean — no diff hunks to display.
+            工作区干净，暂无可展示的变更。
           </div>
         )}
         {!loading && !error && activePatch.trim() && (
@@ -285,13 +285,13 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
   }, [filePath, resolvedBaseDir, fileSessionId, readPreviewFile]);
 
   if (loading) {
-    return <div className="p-6 text-[12.5px] text-ink-muted">Loading {filePath}...</div>;
+    return <div className="p-6 text-[12.5px] text-ink-muted">正在加载 {filePath}…</div>;
   }
 
   if (error || !file) {
     return (
       <div className="p-6 space-y-1 text-[12.5px]">
-        <p className="font-medium text-danger">Unable to preview file</p>
+        <p className="font-medium text-danger">无法预览文件</p>
         <p className="font-mono text-ink-muted">{error ?? filePath}</p>
       </div>
     );
@@ -402,7 +402,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
           />
         ) : (
           <div className="p-6 text-[12.5px] text-ink-muted">
-            Binary file ({file.mimeType}, {file.sizeBytes} bytes)
+            二进制文件（{file.mimeType}，{file.sizeBytes} 字节）
           </div>
         )}
       </div>
@@ -442,11 +442,11 @@ function UrlPreviewBody({ tab }: { tab: PreviewTab }) {
         <button
           type="button"
           onClick={handleOpenExternal}
-          title="Open in external browser"
+          title="在外部浏览器打开"
           className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
         >
           <ExternalLink size={13} strokeWidth={1.5} />
-          <span>Open</span>
+          <span>外部打开</span>
         </button>
       </div>
       <div className="tina-inset-divider" />
@@ -580,7 +580,7 @@ export function PreviewSplitPane() {
         <button
           type="button"
           onClick={closeAllPreviews}
-          title="Close preview pane (Esc)"
+          title="关闭预览分栏 (Esc)"
           aria-label="Close preview"
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
         >

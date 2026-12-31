@@ -111,8 +111,8 @@ function ToolDetailBody({
     >
       {inputDetail && (
         <div className="min-w-0 max-w-full space-y-0.5">
-          <div className="text-[10px] font-sans font-medium uppercase tracking-wide text-ink-muted">
-            Input
+          <div className="text-[10px] font-sans font-medium tracking-wide text-ink-muted">
+            输入
           </div>
           <pre className="max-h-40 max-w-full overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
             {inputDetail}
@@ -121,8 +121,8 @@ function ToolDetailBody({
       )}
       {outputDetail && (
         <div className="min-w-0 max-w-full space-y-0.5">
-          <div className="text-[10px] font-sans font-medium uppercase tracking-wide text-ink-muted">
-            Output
+          <div className="text-[10px] font-sans font-medium tracking-wide text-ink-muted">
+            输出
           </div>
           <pre className="max-h-48 max-w-full overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
             {outputDetail}

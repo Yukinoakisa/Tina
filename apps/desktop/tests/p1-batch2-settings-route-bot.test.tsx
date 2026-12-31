@@ -277,8 +277,8 @@ describe('P1 #18 frontend SettingsModal route_bot target bot picker', () => {
     await user.click(await screen.findByRole('button', { name: /消息代理/ }));
 
     // Fill rule name & pattern and select Route to Bot
-    const nameInput = await screen.findByPlaceholderText('Rule name');
-    const patternInput = screen.getByPlaceholderText('Regex / keyword');
+    const nameInput = await screen.findByPlaceholderText('规则名称');
+    const patternInput = screen.getByPlaceholderText('匹配关键字 / 正则表达式');
     const actionSelect = screen.getByLabelText('Filter rule action');
 
     await user.type(nameInput, 'Route P0 Alerts');
@@ -292,7 +292,7 @@ describe('P1 #18 frontend SettingsModal route_bot target bot picker', () => {
     expect(botSelect.textContent).toContain('QA Specialist');
 
     await user.selectOptions(botSelect, 'bot_sre');
-    await user.click(screen.getByRole('button', { name: 'Add rule' }));
+    await user.click(screen.getByRole('button', { name: '添加规则' }));
 
     await waitFor(() => {
       expect(mock.createdRulePayloads).toHaveLength(1);
@@ -306,12 +306,12 @@ describe('P1 #18 frontend SettingsModal route_bot target bot picker', () => {
     });
 
     // Rule list displays the target Bot name and supports editing to another specialist Bot
-    expect(await screen.findByText(/-> SRE Specialist/)).toBeTruthy();
+    expect(await screen.findByText(/→ SRE Specialist/)).toBeTruthy();
 
-    await user.click(screen.getByRole('button', { name: 'Edit rule Route P0 Alerts' }));
+    await user.click(screen.getByRole('button', { name: '编辑规则 Route P0 Alerts' }));
     const editBotSelect = await screen.findByTestId('filter-rule-target-bot-select');
     await user.selectOptions(editBotSelect, 'bot_qa');
-    await user.click(screen.getByRole('button', { name: 'Save rule' }));
+    await user.click(screen.getByRole('button', { name: '保存规则' }));
 
     await waitFor(() => {
       expect(mock.updatedRulePayloads).toHaveLength(1);
@@ -321,6 +321,6 @@ describe('P1 #18 frontend SettingsModal route_bot target bot picker', () => {
       action: 'route_bot',
       targetBotId: 'bot_qa',
     });
-    expect(await screen.findByText(/-> QA Specialist/)).toBeTruthy();
+    expect(await screen.findByText(/→ QA Specialist/)).toBeTruthy();
   });
 });

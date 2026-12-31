@@ -498,7 +498,7 @@ describe('RightItemsPane pure item_events stream, sub-Bot session jump capsule, 
 
     // 5. Navigate back, expand Done group, open `done` Item -> composer stays fully enabled and submits via items.comment
     await user.click(within(right).getByRole('button', { name: 'Back to Items' }));
-    await user.click(within(right).getByRole('button', { name: /Done/i }));
+    await user.click(within(right).getByRole('button', { name: /已完成/i }));
     await user.click(await within(right).findByText('已完成的数据迁移归档'));
 
     const doneComposer = await within(right).findByLabelText('对这个待办留言或下达调整指令');

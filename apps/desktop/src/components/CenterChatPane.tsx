@@ -661,10 +661,10 @@ export function CenterChatPane() {
         >
           <Upload size={22} strokeWidth={1.6} className="text-accent" />
           <p className="text-[13.5px] font-medium text-ink">
-            Drop files or images to attach
+            松开即可附加文件或图片
           </p>
           <p className="text-[12px] text-ink-muted">
-            Release to add directly to your message
+            将直接添加到当前消息中
           </p>
         </div>
       )}
@@ -692,11 +692,11 @@ export function CenterChatPane() {
           </span>
           <span className="text-[12px] text-ink-muted/50">/</span>
           <h1 className="truncate text-[13.5px] font-medium tracking-tight text-ink">
-            {activeSession?.title ?? 'Workspace'}
+            {activeSession?.title ?? '工作区'}
           </h1>
           {isArchived && (
             <span className="shrink-0 rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[11px] font-normal text-ink-muted">
-              Archived
+              已归档
             </span>
           )}
         </div>
@@ -713,7 +713,7 @@ export function CenterChatPane() {
             <div className="flex min-w-0 items-center gap-2">
               <Archive size={14} strokeWidth={1.5} className="shrink-0 text-ink-muted" />
               <span className="truncate">
-                Archived session · Read-only history
+                已归档会话 · 只读历史记录
               </span>
             </div>
             <button
@@ -723,7 +723,7 @@ export function CenterChatPane() {
               className="inline-flex shrink-0 items-center gap-1.5 rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
             >
               <Plus size={13} strokeWidth={1.75} />
-              <span>New session from here</span>
+              <span>从这里新建对话</span>
             </button>
           </div>
         </div>
@@ -748,10 +748,10 @@ export function CenterChatPane() {
           {turns.length === 0 && !streaming && (
             <div className="py-16 text-center space-y-2">
               <p className="text-[15px] font-medium text-ink">
-                {activeBot?.name ?? 'Tina'} is ready
+                {activeBot?.name ?? 'Tina'} 已就绪
               </p>
               <p className="text-[13px] text-ink-muted">
-                Start a conversation, drop files or images, or open an Item on the right.
+                直接开始对话、拖入文件或图片，或在右侧查看待办。
               </p>
             </div>
           )}
@@ -788,7 +788,7 @@ export function CenterChatPane() {
                   <AlertCircle size={15} strokeWidth={1.75} className="mt-0.5 shrink-0" />
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="text-[11.5px] font-semibold tracking-tight">
-                      {isError ? 'Execution error' : 'System notice'}
+                      {isError ? '执行出错' : '系统提示'}
                     </div>
                     <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed">
                       {turn.content}
@@ -846,7 +846,7 @@ export function CenterChatPane() {
                       </span>
                     ) : turn.aborted ? (
                       <span className="rounded-xs bg-[var(--status-error-soft)] px-1.5 py-0.5 text-[11px] text-danger">
-                        Stopped
+                        已停止
                       </span>
                     ) : null}
                   </div>
@@ -857,21 +857,21 @@ export function CenterChatPane() {
                       <button
                         type="button"
                         onClick={() => void forkSession(activeSession.id, turn.turnId)}
-                        title="Fork from this turn"
+                        title="从此轮分叉新会话"
                         className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
                       >
                         <GitBranch size={13} strokeWidth={1.5} />
-                        <span>Fork</span>
+                        <span>分叉</span>
                       </button>
                       {!isArchived && (
                         <button
                           type="button"
                           onClick={() => void rewindSession(activeSession.id, turn.turnId)}
-                          title="Rewind to this turn"
+                          title="回退到此轮"
                           className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
                         >
                           <RotateCcw size={13} strokeWidth={1.5} />
-                          <span>Rewind</span>
+                          <span>回退</span>
                         </button>
                       )}
                       <button
@@ -883,11 +883,11 @@ export function CenterChatPane() {
                             text: turn.content.slice(0, 240),
                           })
                         }
-                        title="Remember as redline"
+                        title="记为长期偏好/规范"
                         className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
                       >
                         <BookmarkPlus size={13} strokeWidth={1.5} />
-                        <span>Remember</span>
+                        <span>记住</span>
                       </button>
                     </div>
                   )}
@@ -1015,8 +1015,7 @@ export function CenterChatPane() {
               className="flex items-center justify-between gap-3 rounded-[14px] bg-[var(--bg-surface-soft)] px-4 py-3 text-[12.5px] text-ink-muted"
             >
               <span>
-                This archived session is read-only. Start a fresh session to keep chatting with{' '}
-                {activeBot?.name ?? 'Tina'}.
+                当前归档会话为只读历史，新建会话即可继续与 {activeBot?.name ?? 'Tina'} 对话。
               </span>
               <button
                 type="button"
@@ -1024,7 +1023,7 @@ export function CenterChatPane() {
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-sm bg-surface px-2.5 py-1 text-[12px] font-medium text-ink shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors"
               >
                 <Plus size={13} strokeWidth={1.75} />
-                <span>New session</span>
+                <span>新建会话</span>
               </button>
             </div>
           ) : (
@@ -1048,8 +1047,8 @@ export function CenterChatPane() {
                 <Link2 size={12} strokeWidth={1.5} className="text-accent shrink-0" />
                 <span className="truncate">
                   {syncWithSelectedItem
-                    ? `Syncing messages to Item: ${selectedItem.title}`
-                    : `Item open on right: ${selectedItem.title}`}
+                    ? `正将对话同步至待办：${selectedItem.title}`
+                    : `右侧已打开待办：${selectedItem.title}`}
                 </span>
               </span>
               <button
@@ -1057,7 +1056,7 @@ export function CenterChatPane() {
                 onClick={() => setSyncWithSelectedItem((v) => !v)}
                 className="shrink-0 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
               >
-                {syncWithSelectedItem ? 'Pause sync' : 'Link to Item'}
+                {syncWithSelectedItem ? '暂停同步' : '关联此待办'}
               </button>
             </div>
           )}
@@ -1138,8 +1137,8 @@ export function CenterChatPane() {
               rows={2}
               placeholder={
                 isStreaming
-                  ? `生成中可继续输入，按 Enter 加入排队...`
-                  : `Message ${activeBot?.name ?? 'Tina'}...`
+                  ? `生成中可继续输入，按 Enter 加入排队…`
+                  : `向 ${activeBot?.name ?? 'Tina'} 发消息…`
               }
               aria-label="Message composer"
               className="w-full resize-none bg-transparent px-1.5 py-1 text-[14px] leading-[1.6] text-ink placeholder:text-ink-muted focus:outline-none"
@@ -1185,7 +1184,7 @@ export function CenterChatPane() {
                             type="text"
                             value={modelSearch}
                             onChange={(e) => setModelSearch(e.target.value)}
-                            placeholder="Search models..."
+                            placeholder="搜索模型…"
                             aria-label="Search models"
                             className="w-full bg-transparent text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                           />
@@ -1198,7 +1197,7 @@ export function CenterChatPane() {
                           >
                             {searchFilteredHarnesses.length === 0 ? (
                               <div className="py-6 text-center text-[12px] text-ink-muted">
-                                No matching models
+                                未找到匹配的模型
                               </div>
                             ) : (
                               searchFilteredHarnesses.map((h) => (
@@ -1206,7 +1205,7 @@ export function CenterChatPane() {
                                   <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-ink-muted">
                                     <span>{getHarnessDisplayName(h)}</span>
                                     <span className={h.available ? 'text-done' : 'text-ink-muted'}>
-                                      {h.available ? h.version ?? 'ready' : 'not installed'}
+                                      {h.available ? h.version ?? '已就绪' : '未安装'}
                                     </span>
                                   </div>
                                   {h.models.map((m) =>
@@ -1268,8 +1267,8 @@ export function CenterChatPane() {
                                     }
                                   >
                                     {activeProviderHarness.available
-                                      ? activeProviderHarness.version ?? 'ready'
-                                      : 'not installed'}
+                                      ? activeProviderHarness.version ?? '已就绪'
+                                      : '未安装'}
                                   </span>
                                 </div>
                                 {activeProviderHarness.models.map((m) =>

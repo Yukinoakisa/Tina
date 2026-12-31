@@ -381,7 +381,7 @@ describe('P2 Batch 3A UI polish', () => {
     expect(longTitleRow.querySelector('svg')?.getAttribute('class')).toContain('shrink-0');
 
     // Search for session #15 which is beyond the first 12 sessions
-    const searchInput = within(palette).getByPlaceholderText(/Switch Bot/);
+    const searchInput = within(palette).getByPlaceholderText(/切换机器人/);
     await user.type(searchInput, 'Needle-15');
     expect(
       await within(palette).findByText('Archived-Deep-Target-Needle-15'),
