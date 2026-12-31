@@ -1947,51 +1947,52 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(await within(center).findByText('Inspect current folder')).toBeInTheDocument();
     const liveTurn = await within(center).findByTestId('live-streaming-turn');
     expect(within(liveTurn).getByTestId('live-status-bar')).toBeInTheDocument();
-    expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('Thinking…');
+    expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('正在思考…');
     expect(within(liveTurn).getByTestId('live-status-timer')).toHaveTextContent(/\d+\.\ds/);
 
-    // 2. Live reasoning stream arrives -> collapsed by default on the single status strip (no double placeholder), expands on click
+    // 2. Live reasoning stream arrives -> collapsed by default as step_1 (no double placeholder), expands on click
     emit({
       type: 'session.reasoning',
       sessionId: 'sess_main',
       turnId: 'turn_live_1',
+      stepId: 'step_1',
       text: 'Need to inspect directory contents first.',
     });
-    const liveReasoningToggle = await within(liveTurn).findByTestId('live-reasoning-toggle');
+    const liveReasoningToggle = await within(liveTurn).findByTestId('step-toggle-step_1');
     expect(within(liveTurn).queryByTestId('live-status-bar')).not.toBeInTheDocument();
-    expect(within(liveTurn).queryByTestId('live-reasoning-content')).not.toBeInTheDocument();
+    expect(within(liveTurn).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
     await user.click(liveReasoningToggle);
-    expect(within(liveTurn).getByTestId('live-reasoning-content')).toHaveTextContent(
+    expect(within(liveTurn).getByTestId('step-detail-step_1')).toHaveTextContent(
       'Need to inspect directory contents first.',
     );
 
-    // 3. Live tool call starts -> collapsed by default into 1-line tool summary strip; expands on click
+    // 3. Live tool call starts -> collapsed by default as step_2; single-tool row directly expands Input/Output on 1 click
     emit({
       type: 'session.tool_call',
       sessionId: 'sess_main',
       turnId: 'turn_live_1',
+      stepId: 'step_2',
       toolCallId: 'tc_live_1',
       toolName: 'run_command',
       inputSummary: 'ls -la',
       rawInput: { CommandLine: 'ls -la' },
     });
     await waitFor(() => {
-      expect(within(liveTurn).getByTestId('live-tools-summary')).toHaveTextContent(
-        /Running run_command.*1 step/,
-      );
-      expect(within(liveTurn).queryByTestId('tool-call-card-tc_live_1')).not.toBeInTheDocument();
+      const step2Toggle = within(liveTurn).getByTestId('step-toggle-step_2');
+      expect(step2Toggle).toHaveTextContent(/工具调用.*run_command.*ls -la/);
+      expect(within(liveTurn).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
     });
-    await user.click(within(liveTurn).getByTestId('live-tools-toggle'));
-    const runningCard = await within(liveTurn).findByTestId('tool-call-card-tc_live_1');
-    expect(runningCard).toHaveAttribute('data-tool-status', 'running');
-    expect(runningCard).toHaveTextContent('run_command');
-    expect(runningCard).toHaveTextContent('ls -la');
+    await user.click(within(liveTurn).getByTestId('step-toggle-step_2'));
+    const liveToolDetail = await within(liveTurn).findByTestId('tool-call-detail-tc_live_1');
+    expect(liveToolDetail).toHaveAttribute('data-tool-status', 'running');
+    expect(liveToolDetail).toHaveTextContent('ls -la');
 
-    // 4. Live tool result completes -> stays open (sticky expansion), card updates to completed with duration & expands detail on click
+    // 4. Live tool result completes -> stays open (sticky expansion), detail updates to completed with output
     emit({
       type: 'session.tool_result',
       sessionId: 'sess_main',
       turnId: 'turn_live_1',
+      stepId: 'step_2',
       toolCallId: 'tc_live_1',
       toolName: 'run_command',
       ok: true,
@@ -2000,18 +2001,13 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       durationMs: 320,
     });
     await waitFor(() => {
-      const card = within(liveTurn).getByTestId('tool-call-card-tc_live_1');
-      expect(card).toHaveAttribute('data-tool-status', 'completed');
-      expect(card).toHaveTextContent('0.3s');
+      const detail = within(liveTurn).getByTestId('tool-call-detail-tc_live_1');
+      expect(detail).toHaveAttribute('data-tool-status', 'completed');
+      expect(detail).toHaveTextContent('README.md');
+      expect(within(liveTurn).getByTestId('step-toggle-step_2')).toHaveTextContent('0.3s');
     });
-    await user.click(
-      within(within(liveTurn).getByTestId('tool-call-card-tc_live_1')).getByRole('button'),
-    );
-    expect(within(liveTurn).getByTestId('tool-call-detail-tc_live_1')).toHaveTextContent(
-      'README.md',
-    );
 
-    // 5. Live text delta arrives -> manually opened reasoning & tool details remain sticky-open
+    // 5. Live text delta arrives -> manually opened step 1 & step 2 remain sticky-open
     emit({
       type: 'session.delta',
       sessionId: 'sess_main',
@@ -2020,11 +2016,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
     await waitFor(() => {
       expect(within(liveTurn).getByText('Directory contains README.md and package.json.')).toBeInTheDocument();
-      expect(within(liveTurn).getByTestId('live-reasoning-content')).toBeInTheDocument();
+      expect(within(liveTurn).getByTestId('step-detail-step_1')).toBeInTheDocument();
       expect(within(liveTurn).getByTestId('tool-call-detail-tc_live_1')).toBeInTheDocument();
     });
 
-    // 6. Complete turn -> sticky user-expanded reasoning & tools remain open on persisted turn; token-only capsule displays tokens
+    // 6. Complete turn -> sticky user-expanded step 1 & step 2 remain open on persisted turn; token-only row displays tokens
     resolveMainSend?.(undefined);
     emit({
       type: 'session.turn_completed',
@@ -2034,24 +2030,23 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
 
     const persistedTurn = await within(center).findByTestId('assistant-turn-turn_live_1');
-    const reasoningCapsule = within(persistedTurn).getByTestId('reasoning-capsule-turn_live_1');
-    expect(reasoningCapsule).toHaveTextContent('Thought process · 4.8s');
+    const step1Toggle = within(persistedTurn).getByTestId('step-toggle-step_1');
+    expect(step1Toggle).toHaveTextContent('思考 · 4.8s');
     // Sticky state preserved across live -> persisted transition!
-    expect(within(persistedTurn).getByTestId('reasoning-detail-turn_live_1')).toHaveTextContent(
+    expect(within(persistedTurn).getByTestId('step-detail-step_1')).toHaveTextContent(
       'Need to inspect directory contents first.',
     );
 
-    const toolsCapsule = within(persistedTurn).getByTestId('tools-capsule-turn_live_1');
-    expect(toolsCapsule).toHaveTextContent('Ran 1 tool');
-    expect(within(persistedTurn).getByTestId('tool-call-card-tc_live_1')).toHaveTextContent('ls -la');
+    const step2Toggle = within(persistedTurn).getByTestId('step-toggle-step_2');
+    expect(step2Toggle).toHaveTextContent(/工具调用.*run_command.*ls -la/);
     expect(within(persistedTurn).getByTestId('tool-call-detail-tc_live_1')).toHaveTextContent('README.md');
 
     const tokenOnlyTurn = within(center).getByTestId('assistant-turn-turn_tokens_only');
-    expect(within(tokenOnlyTurn).getByTestId('reasoning-capsule-turn_tokens_only')).toHaveTextContent(
-      'Thought process · 2.1s · 445 tokens',
+    expect(within(tokenOnlyTurn).getByTestId('step-row-step_1')).toHaveTextContent(
+      '思考 · 2.1s · 445 tokens',
     );
 
-    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and collapsed-by-default live reasoning & tool summaries
+    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and collapsed-by-default step rows
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('SQLite WAL retention policy'));
     const itemComposer = await within(right).findByLabelText('Reply in this Item');
@@ -2066,24 +2061,26 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       type: 'session.reasoning',
       sessionId: 'sess_item_wal',
       turnId: 'item_live_turn',
+      stepId: 'step_1',
       text: 'Checking item details.',
     });
     emit({
       type: 'session.tool_call',
       sessionId: 'sess_item_wal',
       turnId: 'item_live_turn',
+      stepId: 'step_2',
       toolCallId: 'tc_item_1',
       toolName: 'read_file',
       inputSummary: 'wal.ts',
     });
     await waitFor(() => {
       // Both remain collapsed by default in Item thread too (never expanded automatically)
-      expect(within(itemLive).getByTestId('live-reasoning-toggle')).toBeInTheDocument();
-      expect(within(itemLive).queryByTestId('live-reasoning-content')).not.toBeInTheDocument();
-      expect(within(itemLive).getByTestId('live-tools-summary')).toHaveTextContent(
-        /Running read_file.*1 step/,
+      expect(within(itemLive).getByTestId('step-toggle-step_1')).toBeInTheDocument();
+      expect(within(itemLive).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
+      expect(within(itemLive).getByTestId('step-toggle-step_2')).toHaveTextContent(
+        /工具调用.*read_file.*wal\.ts/,
       );
-      expect(within(itemLive).queryByTestId('tool-call-card-tc_item_1')).not.toBeInTheDocument();
+      expect(within(itemLive).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
     });
 
     resolveItemDispatch?.(undefined);
@@ -2095,12 +2092,10 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
     await waitFor(() => {
       expect(within(right).getByText('Item tool run complete.')).toBeInTheDocument();
-      expect(within(right).getByTestId('reasoning-capsule-item-item_live_turn')).toHaveTextContent(
-        'Thought process · 1.2s',
-      );
+      expect(within(right).getByTestId('step-toggle-step_1')).toHaveTextContent('思考 · 1.2s');
       // Since user never clicked open, stays collapsed after completion too!
-      expect(within(right).queryByTestId('reasoning-detail-item-item_live_turn')).not.toBeInTheDocument();
-      expect(within(right).queryByTestId('tools-list-item-item_live_turn')).not.toBeInTheDocument();
+      expect(within(right).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
+      expect(within(right).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
     });
   });
 });

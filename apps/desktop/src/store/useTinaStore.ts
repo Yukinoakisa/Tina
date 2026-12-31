@@ -44,8 +44,12 @@ import {
   type SessionRolloverResult,
   type ThemeMode,
   type ThinkingLevel,
+  type ToolCallRecord,
   type TranscriptTurnSummary,
   type TriageResult,
+  type TurnStep,
+  type TurnThinkingStep,
+  type TurnToolsStep,
   type UsageLedgerEntry,
 } from '@tina/core';
 import {
@@ -73,12 +77,6 @@ export interface StreamingToolCall {
 
 export type StreamingPhase = 'starting' | 'thinking' | 'tool' | 'responding';
 
-export interface TurnActivityUiState {
-  reasoningOpen?: boolean;
-  toolsOpen?: boolean;
-  openToolIds?: Record<string, boolean>;
-}
-
 export interface StreamingBuffer {
   turnId: string;
   startedAt: number;
@@ -90,7 +88,370 @@ export interface StreamingBuffer {
   reasoningEndedAt?: number;
   thinkingTokens?: number;
   toolCalls: StreamingToolCall[];
+  steps: TurnStep[];
   active: boolean;
+}
+
+function parseIsoMs(iso: string | undefined, fallbackMs: number): number {
+  if (!iso) return fallbackMs;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
+function closeActiveStepInSteps(
+  steps: readonly TurnStep[],
+  nowMs: number,
+  options?: { onlyIfToolsIdle?: boolean; mode?: 'completed' | 'interrupted' },
+): TurnStep[] {
+  if (steps.length === 0) return [];
+  const last = steps[steps.length - 1]!;
+  if (last.status !== 'running') {
+    return steps.map((s) =>
+      s.kind === 'thinking'
+        ? { ...s }
+        : { ...s, toolCalls: s.toolCalls.map((tc) => ({ ...tc })) },
+    );
+  }
+  if (
+    options?.onlyIfToolsIdle &&
+    last.kind === 'tools' &&
+    last.toolCalls.some((tc) => tc.status === 'running')
+  ) {
+    return steps.map((s) =>
+      s.kind === 'thinking'
+        ? { ...s }
+        : { ...s, toolCalls: s.toolCalls.map((tc) => ({ ...tc })) },
+    );
+  }
+
+  const endedAt = new Date(nowMs).toISOString();
+  const mode = options?.mode ?? 'completed';
+  const startMs = parseIsoMs(last.startedAt, nowMs);
+  const wallMs = Math.max(0, nowMs - startMs);
+
+  let closedLast: TurnStep;
+  if (last.kind === 'thinking') {
+    closedLast = {
+      ...last,
+      endedAt,
+      durationMs: Math.max(1, wallMs),
+      status: mode === 'interrupted' ? 'interrupted' : 'completed',
+    };
+  } else {
+    const settledCalls: ToolCallRecord[] = last.toolCalls.map((tc) =>
+      tc.status === 'running'
+        ? {
+            ...tc,
+            endedAt,
+            status:
+              mode === 'interrupted'
+                ? 'interrupted'
+                : tc.ok === false
+                  ? 'error'
+                  : 'completed',
+          }
+        : { ...tc },
+    );
+    const hasFailure = settledCalls.some(
+      (tc) => tc.status === 'error' || tc.ok === false,
+    );
+    const hasInterrupted =
+      mode === 'interrupted' ||
+      settledCalls.some((tc) => tc.status === 'interrupted');
+    const maxToolMs = settledCalls.reduce(
+      (max, tc) => Math.max(max, tc.durationMs ?? 0),
+      0,
+    );
+    closedLast = {
+      ...last,
+      toolCalls: settledCalls,
+      endedAt,
+      durationMs: wallMs > 0 ? wallMs : maxToolMs,
+      status: hasInterrupted
+        ? 'interrupted'
+        : hasFailure
+          ? 'failed'
+          : 'completed',
+    };
+  }
+
+  return [...steps.slice(0, -1), closedLast];
+}
+
+function applyReasoningToSteps(
+  prevSteps: readonly TurnStep[],
+  input: { stepId?: string; text: string },
+  nowMs: number,
+): TurnStep[] {
+  if (!input.text) return [...prevSteps];
+
+  if (input.stepId) {
+    const existingIdx = prevSteps.findIndex(
+      (s) => s.id === input.stepId && s.kind === 'thinking',
+    );
+    if (existingIdx >= 0) {
+      return prevSteps.map((step, i) =>
+        i === existingIdx && step.kind === 'thinking'
+          ? {
+              ...step,
+              content: step.content + input.text,
+              status: 'running',
+              endedAt: undefined,
+            }
+          : step,
+      );
+    }
+    const cleaned = input.text.replace(/^\n+/, '');
+    if (!cleaned) return [...prevSteps];
+    const settled = closeActiveStepInSteps(prevSteps, nowMs);
+    const nextStep: TurnThinkingStep = {
+      id: input.stepId,
+      kind: 'thinking',
+      content: cleaned,
+      startedAt: new Date(nowMs).toISOString(),
+      status: 'running',
+    };
+    return [...settled, nextStep];
+  }
+
+  const last = prevSteps[prevSteps.length - 1];
+  if (last && last.kind === 'thinking' && last.status === 'running') {
+    return [
+      ...prevSteps.slice(0, -1),
+      {
+        ...last,
+        content: last.content + input.text,
+      },
+    ];
+  }
+
+  const cleaned = input.text.replace(/^\n+/, '');
+  if (!cleaned) return [...prevSteps];
+  const settled = closeActiveStepInSteps(prevSteps, nowMs);
+  const nextStep: TurnThinkingStep = {
+    id: `step_${settled.length + 1}`,
+    kind: 'thinking',
+    content: cleaned,
+    startedAt: new Date(nowMs).toISOString(),
+    status: 'running',
+  };
+  return [...settled, nextStep];
+}
+
+function applyToolCallToSteps(
+  prevSteps: readonly TurnStep[],
+  input: {
+    stepId?: string;
+    toolCallId: string;
+    toolName: string;
+    inputSummary?: string;
+    rawInput?: unknown;
+  },
+  nowMs: number,
+): TurnStep[] {
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Update in-place if this toolCallId already exists in any tools step.
+  const existingStepIdx = prevSteps.findIndex(
+    (s) =>
+      s.kind === 'tools' &&
+      s.toolCalls.some((tc) => tc.toolCallId === input.toolCallId),
+  );
+  if (existingStepIdx >= 0) {
+    return prevSteps.map((step, i) => {
+      if (i !== existingStepIdx || step.kind !== 'tools') return step;
+      return {
+        ...step,
+        status: 'running',
+        endedAt: undefined,
+        toolCalls: step.toolCalls.map((tc) =>
+          tc.toolCallId === input.toolCallId
+            ? {
+                ...tc,
+                toolName: input.toolName || tc.toolName,
+                ...(input.inputSummary !== undefined
+                  ? { inputSummary: input.inputSummary }
+                  : {}),
+                ...(input.rawInput !== undefined ? { rawInput: input.rawInput } : {}),
+              }
+            : tc,
+        ),
+      };
+    });
+  }
+
+  const newRecord: ToolCallRecord = {
+    toolCallId: input.toolCallId,
+    toolName: input.toolName,
+    status: 'running',
+    ...(input.inputSummary !== undefined ? { inputSummary: input.inputSummary } : {}),
+    ...(input.rawInput !== undefined ? { rawInput: input.rawInput } : {}),
+    startedAt: nowIso,
+  };
+
+  if (input.stepId) {
+    const matchIdx = prevSteps.findIndex(
+      (s) => s.id === input.stepId && s.kind === 'tools',
+    );
+    if (matchIdx >= 0) {
+      return prevSteps.map((step, i) =>
+        i === matchIdx && step.kind === 'tools'
+          ? {
+              ...step,
+              status: 'running',
+              endedAt: undefined,
+              toolCalls: [...step.toolCalls, newRecord],
+            }
+          : step,
+      );
+    }
+    const settled = closeActiveStepInSteps(prevSteps, nowMs);
+    const nextStep: TurnToolsStep = {
+      id: input.stepId,
+      kind: 'tools',
+      toolCalls: [newRecord],
+      startedAt: nowIso,
+      status: 'running',
+    };
+    return [...settled, nextStep];
+  }
+
+  const last = prevSteps[prevSteps.length - 1];
+  if (last && last.kind === 'tools') {
+    return [
+      ...prevSteps.slice(0, -1),
+      {
+        ...last,
+        status: 'running',
+        endedAt: undefined,
+        toolCalls: [...last.toolCalls, newRecord],
+      },
+    ];
+  }
+
+  const settled = closeActiveStepInSteps(prevSteps, nowMs);
+  const nextStep: TurnToolsStep = {
+    id: `step_${settled.length + 1}`,
+    kind: 'tools',
+    toolCalls: [newRecord],
+    startedAt: nowIso,
+    status: 'running',
+  };
+  return [...settled, nextStep];
+}
+
+function applyToolResultToSteps(
+  prevSteps: readonly TurnStep[],
+  input: {
+    stepId?: string;
+    toolCallId: string;
+    toolName?: string;
+    ok: boolean;
+    outputSummary?: string;
+    rawOutput?: unknown;
+    durationMs?: number;
+  },
+  nowMs: number,
+): TurnStep[] {
+  const nowIso = new Date(nowMs).toISOString();
+
+  const matchIdx = prevSteps.findIndex(
+    (s) =>
+      s.kind === 'tools' &&
+      (s.toolCalls.some((tc) => tc.toolCallId === input.toolCallId) ||
+        (input.stepId !== undefined && s.id === input.stepId)),
+  );
+
+  if (matchIdx >= 0) {
+    return prevSteps.map((step, i) => {
+      if (i !== matchIdx || step.kind !== 'tools') return step;
+      const hasCall = step.toolCalls.some(
+        (tc) => tc.toolCallId === input.toolCallId,
+      );
+      const nextCalls: ToolCallRecord[] = hasCall
+        ? step.toolCalls.map((tc) => {
+            if (tc.toolCallId !== input.toolCallId) return tc;
+            const callStartMs = parseIsoMs(tc.startedAt, nowMs);
+            return {
+              ...tc,
+              toolName: input.toolName || tc.toolName,
+              status: input.ok ? 'completed' : 'error',
+              ok: input.ok,
+              ...(input.outputSummary !== undefined
+                ? { outputSummary: input.outputSummary }
+                : {}),
+              ...(input.rawOutput !== undefined ? { rawOutput: input.rawOutput } : {}),
+              durationMs: input.durationMs ?? Math.max(0, nowMs - callStartMs),
+              endedAt: nowIso,
+            };
+          })
+        : [
+            ...step.toolCalls,
+            {
+              toolCallId: input.toolCallId,
+              toolName: input.toolName ?? 'tool',
+              status: input.ok ? 'completed' : 'error',
+              ok: input.ok,
+              ...(input.outputSummary !== undefined
+                ? { outputSummary: input.outputSummary }
+                : {}),
+              ...(input.rawOutput !== undefined ? { rawOutput: input.rawOutput } : {}),
+              durationMs: input.durationMs ?? 0,
+              startedAt: nowIso,
+              endedAt: nowIso,
+            },
+          ];
+
+      const stillRunning = nextCalls.some((tc) => tc.status === 'running');
+      const hasFailure = nextCalls.some(
+        (tc) => tc.status === 'error' || tc.ok === false,
+      );
+      const stepStartMs = parseIsoMs(step.startedAt, nowMs);
+      const wallMs = Math.max(0, nowMs - stepStartMs);
+      const maxToolMs = nextCalls.reduce(
+        (max, tc) => Math.max(max, tc.durationMs ?? 0),
+        0,
+      );
+
+      return {
+        ...step,
+        toolCalls: nextCalls,
+        ...(stillRunning
+          ? { status: 'running' as const, endedAt: undefined }
+          : {
+              status: hasFailure ? ('failed' as const) : ('completed' as const),
+              endedAt: nowIso,
+              durationMs: wallMs > 0 ? wallMs : maxToolMs,
+            }),
+      };
+    });
+  }
+
+  const settled = closeActiveStepInSteps(prevSteps, nowMs);
+  const nextStep: TurnToolsStep = {
+    id: input.stepId ?? `step_${settled.length + 1}`,
+    kind: 'tools',
+    toolCalls: [
+      {
+        toolCallId: input.toolCallId,
+        toolName: input.toolName ?? 'tool',
+        status: input.ok ? 'completed' : 'error',
+        ok: input.ok,
+        ...(input.outputSummary !== undefined
+          ? { outputSummary: input.outputSummary }
+          : {}),
+        ...(input.rawOutput !== undefined ? { rawOutput: input.rawOutput } : {}),
+        durationMs: input.durationMs ?? 0,
+        startedAt: nowIso,
+        endedAt: nowIso,
+      },
+    ],
+    startedAt: nowIso,
+    endedAt: nowIso,
+    durationMs: input.durationMs ?? 0,
+    status: input.ok ? 'completed' : 'failed',
+  };
+  return [...settled, nextStep];
 }
 
 export interface PendingItemOptimisticTurn {
@@ -178,10 +539,10 @@ export interface TinaStoreValue {
   pendingItemByItemId: Record<string, PendingItemOptimisticTurn>;
   liveSessionIdByItemId: Record<string, string>;
   itemErrorsByItemId: Record<string, string>;
-  turnActivityUiByKey: Record<string, TurnActivityUiState>;
-  toggleTurnReasoningOpen: (activityKey: string) => void;
-  toggleTurnToolsOpen: (activityKey: string) => void;
-  toggleTurnToolDetailOpen: (activityKey: string, toolCallId: string) => void;
+  stepExpandedByKey: Record<string, boolean>;
+  toolDetailExpandedByKey: Record<string, boolean>;
+  toggleTurnStepOpen: (stepKey: string) => void;
+  toggleTurnStepToolDetailOpen: (toolDetailKey: string) => void;
   loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
   loadSessionQueue: (sessionId: string) => Promise<QueuedMessage[]>;
   removeQueuedMessage: (sessionId: string, queueId: string) => Promise<void>;
@@ -535,51 +896,23 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   >({});
   const [liveSessionIdByItemId, setLiveSessionIdByItemId] = useState<Record<string, string>>({});
   const [itemErrorsByItemId, setItemErrorsByItemId] = useState<Record<string, string>>({});
-  const [turnActivityUiByKey, setTurnActivityUiByKey] = useState<
-    Record<string, TurnActivityUiState>
+  const [stepExpandedByKey, setStepExpandedByKey] = useState<Record<string, boolean>>({});
+  const [toolDetailExpandedByKey, setToolDetailExpandedByKey] = useState<
+    Record<string, boolean>
   >({});
 
-  const toggleTurnReasoningOpen = useCallback((activityKey: string) => {
-    setTurnActivityUiByKey((prev) => {
-      const curr = prev[activityKey] ?? {};
-      return {
-        ...prev,
-        [activityKey]: {
-          ...curr,
-          reasoningOpen: !curr.reasoningOpen,
-        },
-      };
-    });
+  const toggleTurnStepOpen = useCallback((stepKey: string) => {
+    setStepExpandedByKey((prev) => ({
+      ...prev,
+      [stepKey]: !prev[stepKey],
+    }));
   }, []);
 
-  const toggleTurnToolsOpen = useCallback((activityKey: string) => {
-    setTurnActivityUiByKey((prev) => {
-      const curr = prev[activityKey] ?? {};
-      return {
-        ...prev,
-        [activityKey]: {
-          ...curr,
-          toolsOpen: !curr.toolsOpen,
-        },
-      };
-    });
-  }, []);
-
-  const toggleTurnToolDetailOpen = useCallback((activityKey: string, toolCallId: string) => {
-    setTurnActivityUiByKey((prev) => {
-      const curr = prev[activityKey] ?? {};
-      const prevOpenTools = curr.openToolIds ?? {};
-      return {
-        ...prev,
-        [activityKey]: {
-          ...curr,
-          openToolIds: {
-            ...prevOpenTools,
-            [toolCallId]: !prevOpenTools[toolCallId],
-          },
-        },
-      };
-    });
+  const toggleTurnStepToolDetailOpen = useCallback((toolDetailKey: string) => {
+    setToolDetailExpandedByKey((prev) => ({
+      ...prev,
+      [toolDetailKey]: !prev[toolDetailKey],
+    }));
   }, []);
 
   const migratePendingTurnUiKey = useCallback(
@@ -587,26 +920,24 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       if (!prevTurnId || prevTurnId === nextTurnId || !prevTurnId.startsWith('pending_')) {
         return;
       }
-      const fromKey = `${sessionId}:${prevTurnId}`;
-      const toKey = `${sessionId}:${nextTurnId}`;
-      setTurnActivityUiByKey((prev) => {
-        const existing = prev[fromKey];
-        if (!existing) return prev;
-        const copy = { ...prev };
-        delete copy[fromKey];
-        const target = copy[toKey];
-        copy[toKey] = target
-          ? {
-              reasoningOpen: target.reasoningOpen ?? existing.reasoningOpen,
-              toolsOpen: target.toolsOpen ?? existing.toolsOpen,
-              openToolIds: {
-                ...(existing.openToolIds ?? {}),
-                ...(target.openToolIds ?? {}),
-              },
-            }
-          : existing;
-        return copy;
-      });
+      const fromPrefix = `${sessionId}:${prevTurnId}:`;
+      const toPrefix = `${sessionId}:${nextTurnId}:`;
+      const migrateRecord = (prev: Record<string, boolean>): Record<string, boolean> => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(fromPrefix)) {
+            changed = true;
+            const migratedKey = `${toPrefix}${k.slice(fromPrefix.length)}`;
+            next[migratedKey] = prev[migratedKey] ?? v;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      };
+      setStepExpandedByKey(migrateRecord);
+      setToolDetailExpandedByKey(migrateRecord);
     },
     [],
   );
@@ -1000,6 +1331,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 curr &&
                 (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
               const nowMs = Date.now();
+              const prevSteps = isContinuation ? curr.steps : [];
+              const nextSteps = closeActiveStepInSteps(prevSteps, nowMs, {
+                onlyIfToolsIdle: true,
+              });
               return {
                 ...prev,
                 [ev.sessionId]: {
@@ -1017,6 +1352,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                         : undefined,
                   thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
                   toolCalls: isContinuation ? curr.toolCalls : [],
+                  steps: nextSteps,
                   active: true,
                 },
               };
@@ -1040,6 +1376,12 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 curr &&
                 (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
               const nowMs = Date.now();
+              const prevSteps = isContinuation ? curr.steps : [];
+              const nextSteps = applyReasoningToSteps(
+                prevSteps,
+                { stepId: ev.stepId, text: ev.text },
+                nowMs,
+              );
               return {
                 ...prev,
                 [ev.sessionId]: {
@@ -1056,6 +1398,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                   reasoningEndedAt: undefined,
                   thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
                   toolCalls: isContinuation ? curr.toolCalls : [],
+                  steps: nextSteps,
                   active: true,
                 },
               };
@@ -1097,6 +1440,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 existingIdx >= 0
                   ? prevTools.map((tc, i) => (i === existingIdx ? { ...tc, ...nextTool } : tc))
                   : [...prevTools, nextTool];
+              const prevSteps = isContinuation ? curr.steps : [];
+              const nextSteps = applyToolCallToSteps(
+                prevSteps,
+                {
+                  stepId: ev.stepId,
+                  toolCallId: ev.toolCallId,
+                  toolName: ev.toolName,
+                  ...(inputSummary !== undefined ? { inputSummary } : {}),
+                  ...(ev.rawInput !== undefined ? { rawInput: ev.rawInput } : {}),
+                },
+                nowMs,
+              );
 
               return {
                 ...prev,
@@ -1116,6 +1471,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                         : undefined,
                   thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
                   toolCalls: nextTools,
+                  steps: nextSteps,
                   active: true,
                 },
               };
@@ -1184,6 +1540,22 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 : isContinuation && curr.text
                   ? 'responding'
                   : 'thinking';
+              const prevSteps = isContinuation ? curr.steps : [];
+              const nextSteps = applyToolResultToSteps(
+                prevSteps,
+                {
+                  stepId: ev.stepId,
+                  toolCallId: ev.toolCallId,
+                  toolName: ev.toolName,
+                  ok: ev.ok,
+                  ...(ev.outputSummary !== undefined
+                    ? { outputSummary: ev.outputSummary }
+                    : {}),
+                  ...(ev.rawOutput !== undefined ? { rawOutput: ev.rawOutput } : {}),
+                  ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+                },
+                nowMs,
+              );
 
               return {
                 ...prev,
@@ -1198,6 +1570,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                   reasoningEndedAt: isContinuation ? curr.reasoningEndedAt : undefined,
                   thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
                   toolCalls: nextTools,
+                  steps: nextSteps,
                   active: true,
                 },
               };
@@ -1243,6 +1616,28 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
           case 'session.turn_completed': {
             const completedTurnId = ev.turnId;
+            if (Array.isArray(ev.steps) && ev.steps.length > 0) {
+              const authoritativeSteps = ev.steps;
+              setStreamingBySessionId((prev) => {
+                const curr = prev[ev.sessionId];
+                if (!curr) return prev;
+                if (
+                  completedTurnId &&
+                  curr.turnId !== completedTurnId &&
+                  !curr.turnId.startsWith('pending_')
+                ) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  [ev.sessionId]: {
+                    ...curr,
+                    turnId: completedTurnId || curr.turnId,
+                    steps: authoritativeSteps,
+                  },
+                };
+              });
+            }
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === ev.sessionId ? { ...s, status: 'idle' } : s,
@@ -1442,6 +1837,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                     text: '',
                     reasoning: '',
                     toolCalls: [],
+                    steps: [],
                     active: true,
                   },
                 };
@@ -1751,6 +2147,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           text: '',
           reasoning: '',
           toolCalls: [],
+          steps: [],
           active: true,
         },
       }));
@@ -1956,6 +2353,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             text: '',
             reasoning: '',
             toolCalls: [],
+            steps: [],
             active: true,
           },
         }));
@@ -2650,10 +3048,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     pendingItemByItemId,
     liveSessionIdByItemId,
     itemErrorsByItemId,
-    turnActivityUiByKey,
-    toggleTurnReasoningOpen,
-    toggleTurnToolsOpen,
-    toggleTurnToolDetailOpen,
+    stepExpandedByKey,
+    toolDetailExpandedByKey,
+    toggleTurnStepOpen,
+    toggleTurnStepToolDetailOpen,
     loadSessionHistory,
     loadSessionQueue,
     removeQueuedMessage,

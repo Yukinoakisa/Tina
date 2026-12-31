@@ -441,6 +441,43 @@ export interface TurnDiffSummary {
   files: TurnDiffFileSummary[];
 }
 
+export interface ToolCallRecord {
+  toolCallId: string;
+  toolName: string;
+  status?: 'running' | 'completed' | 'error' | 'interrupted';
+  inputSummary?: string;
+  rawInput?: unknown;
+  ok?: boolean;
+  outputSummary?: string;
+  rawOutput?: unknown;
+  durationMs?: number;
+  startedAt?: IsoTimestamp;
+  endedAt?: IsoTimestamp;
+}
+
+export interface TurnThinkingStep {
+  id: string;
+  kind: 'thinking';
+  content: string;
+  thinkingTokens?: number;
+  startedAt: IsoTimestamp;
+  endedAt?: IsoTimestamp;
+  durationMs?: number;
+  status: 'running' | 'completed' | 'interrupted';
+}
+
+export interface TurnToolsStep {
+  id: string;
+  kind: 'tools';
+  toolCalls: ToolCallRecord[];
+  startedAt: IsoTimestamp;
+  endedAt?: IsoTimestamp;
+  durationMs?: number;
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+}
+
+export type TurnStep = TurnThinkingStep | TurnToolsStep;
+
 export interface MemoryInjectionSummary {
   global: boolean;
   botSoul: boolean;

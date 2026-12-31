@@ -4,7 +4,11 @@ import type {
   MemoryInjectionSummary,
   SessionRolloverReason,
   ThinkingLevel,
+  ToolCallRecord,
   TurnDiffSummary,
+  TurnStep,
+  TurnThinkingStep,
+  TurnToolsStep,
 } from '../domain/types.js';
 
 export interface TranscriptBaseEntry {
@@ -36,6 +40,7 @@ export interface TurnAssistantEntry extends TranscriptBaseEntry {
   reasoning?: string | null;
   thinkingTokens?: number | null;
   thinkingDurationMs?: number | null;
+  steps?: TurnStep[];
   harnessId: HarnessId;
   modelId: string;
   thinkingLevel: ThinkingLevel;
@@ -49,6 +54,7 @@ export interface TurnAssistantEntry extends TranscriptBaseEntry {
 export interface ToolCallEntry extends TranscriptBaseEntry {
   type: 'tool_call';
   turnId: string;
+  stepId?: string;
   toolCallId: string;
   toolName: string;
   inputSummary?: string;
@@ -58,6 +64,7 @@ export interface ToolCallEntry extends TranscriptBaseEntry {
 export interface ToolResultEntry extends TranscriptBaseEntry {
   type: 'tool_result';
   turnId: string;
+  stepId?: string;
   toolCallId: string;
   toolName?: string;
   ok: boolean;
@@ -157,17 +164,7 @@ export interface ForkOperation {
   title?: string;
 }
 
-export interface TranscriptToolCallSummary {
-  toolCallId: string;
-  toolName: string;
-  status?: 'running' | 'completed' | 'error';
-  inputSummary?: string;
-  rawInput?: unknown;
-  ok?: boolean;
-  outputSummary?: string;
-  rawOutput?: unknown;
-  durationMs?: number;
-}
+export type TranscriptToolCallSummary = ToolCallRecord;
 
 export interface TranscriptTurnSummary {
   turnId: string;
@@ -178,6 +175,7 @@ export interface TranscriptTurnSummary {
   reasoning?: string | null;
   thinkingTokens?: number | null;
   thinkingDurationMs?: number | null;
+  steps?: TurnStep[];
   harnessId?: HarnessId;
   modelId?: string;
   thinkingLevel?: ThinkingLevel;
@@ -189,6 +187,146 @@ export interface TranscriptTurnSummary {
   sourceSessionId?: string | null;
   attachments?: Array<{ path: string; mimeType?: string }>;
   toolCalls?: TranscriptToolCallSummary[];
+}
+
+/**
+ * Synthesizes an ordered `[thinking?, tools?]` step array for legacy JSONL turns
+ * persisted before chronological `steps` were recorded.
+ */
+export function synthesizeLegacyTurnSteps(input: {
+  reasoning?: string | null;
+  thinkingTokens?: number | null;
+  thinkingDurationMs?: number | null;
+  toolCalls?: readonly ToolCallRecord[];
+  timestamp?: IsoTimestamp;
+  aborted?: boolean;
+  interrupted?: boolean;
+}): TurnStep[] {
+  const steps: TurnStep[] = [];
+  const ts = input.timestamp ?? new Date(0).toISOString();
+  const hasReasoningText = Boolean(input.reasoning && input.reasoning.trim().length > 0);
+  const hasThinkingTokens =
+    typeof input.thinkingTokens === 'number' && input.thinkingTokens > 0;
+
+  if (hasReasoningText || hasThinkingTokens) {
+    const step: TurnThinkingStep = {
+      id: `step_${steps.length + 1}`,
+      kind: 'thinking',
+      content: input.reasoning ?? '',
+      ...(hasThinkingTokens ? { thinkingTokens: input.thinkingTokens! } : {}),
+      startedAt: ts,
+      endedAt: ts,
+      ...(typeof input.thinkingDurationMs === 'number' && input.thinkingDurationMs > 0
+        ? { durationMs: input.thinkingDurationMs }
+        : {}),
+      status: input.interrupted ? 'interrupted' : 'completed',
+    };
+    steps.push(step);
+  }
+
+  if (input.toolCalls && input.toolCalls.length > 0) {
+    const normalizedCalls: ToolCallRecord[] = input.toolCalls.map((tc) => ({
+      ...tc,
+      status:
+        tc.status && tc.status !== 'running'
+          ? tc.status
+          : input.interrupted
+            ? 'interrupted'
+            : tc.ok === false
+              ? 'error'
+              : 'completed',
+    }));
+    const hasFailure = normalizedCalls.some(
+      (tc) => tc.status === 'error' || tc.ok === false,
+    );
+    const totalMs = normalizedCalls.reduce((acc, tc) => acc + (tc.durationMs ?? 0), 0);
+    const step: TurnToolsStep = {
+      id: `step_${steps.length + 1}`,
+      kind: 'tools',
+      toolCalls: normalizedCalls,
+      startedAt: ts,
+      endedAt: ts,
+      ...(totalMs > 0 ? { durationMs: totalMs } : {}),
+      status: input.interrupted
+        ? 'interrupted'
+        : hasFailure
+          ? 'failed'
+          : 'completed',
+    };
+    steps.push(step);
+  }
+
+  return steps;
+}
+
+function normalizePersistedSteps(
+  rawSteps: readonly TurnStep[],
+  toolCallsById: Map<string, ToolCallRecord>,
+  wasInterrupted: boolean,
+  wasAborted: boolean,
+): TurnStep[] {
+  return rawSteps.map((step): TurnStep => {
+    if (step.kind === 'thinking') {
+      const normalizedStatus =
+        step.status === 'running'
+          ? wasInterrupted || wasAborted
+            ? 'interrupted'
+            : 'completed'
+          : step.status;
+      return {
+        ...step,
+        status: normalizedStatus,
+      };
+    }
+
+    const normalizedCalls: ToolCallRecord[] = step.toolCalls.map((tc) => {
+      const fallback = toolCallsById.get(tc.toolCallId);
+      const merged: ToolCallRecord = {
+        ...(fallback ?? {}),
+        ...tc,
+        ...(tc.rawInput !== undefined
+          ? { rawInput: tc.rawInput }
+          : fallback?.rawInput !== undefined
+            ? { rawInput: fallback.rawInput }
+            : {}),
+        ...(tc.rawOutput !== undefined
+          ? { rawOutput: tc.rawOutput }
+          : fallback?.rawOutput !== undefined
+            ? { rawOutput: fallback.rawOutput }
+            : {}),
+      };
+      const callStatus =
+        merged.status && merged.status !== 'running'
+          ? merged.status
+          : wasInterrupted || wasAborted
+            ? 'interrupted'
+            : merged.ok === false
+              ? 'error'
+              : 'completed';
+      return {
+        ...merged,
+        status: callStatus,
+      };
+    });
+
+    const hasFailure = normalizedCalls.some(
+      (tc) => tc.status === 'error' || tc.ok === false,
+    );
+    const stepStatus =
+      step.status === 'running'
+        ? wasInterrupted || wasAborted
+          ? 'interrupted'
+          : hasFailure
+            ? 'failed'
+            : 'completed'
+        : step.status;
+
+    return {
+      ...step,
+      toolCalls: normalizedCalls,
+      status: stepStatus,
+    };
+  });
 }
 
 export function serializeTranscriptEntry(entry: TranscriptEntry): string {
@@ -283,10 +421,32 @@ export function reconstructActiveTurns(
         status:
           call.status && call.status !== 'running'
             ? call.status
-            : call.ok === false
-              ? ('error' as const)
-              : ('completed' as const),
+            : entry.interrupted
+              ? ('interrupted' as const)
+              : call.ok === false
+                ? ('error' as const)
+                : ('completed' as const),
       }));
+      const toolCallsById = new Map<string, ToolCallRecord>(
+        (calls ?? []).map((call) => [call.toolCallId, call]),
+      );
+      const steps: TurnStep[] =
+        Array.isArray(entry.steps) && entry.steps.length > 0
+          ? normalizePersistedSteps(
+              entry.steps,
+              toolCallsById,
+              Boolean(entry.interrupted),
+              Boolean(entry.aborted),
+            )
+          : synthesizeLegacyTurnSteps({
+              reasoning: entry.reasoning,
+              thinkingTokens: entry.thinkingTokens,
+              thinkingDurationMs: entry.thinkingDurationMs,
+              toolCalls: calls,
+              timestamp: entry.timestamp,
+              aborted: entry.aborted,
+              interrupted: entry.interrupted,
+            });
       active.push({
         turnId: entry.turnId,
         role: 'assistant',
@@ -299,6 +459,7 @@ export function reconstructActiveTurns(
         ...(entry.thinkingDurationMs !== undefined
           ? { thinkingDurationMs: entry.thinkingDurationMs }
           : {}),
+        ...(steps.length > 0 ? { steps } : {}),
         harnessId: entry.harnessId,
         modelId: entry.modelId,
         thinkingLevel: entry.thinkingLevel,

@@ -159,6 +159,7 @@ export function RightItemsPane() {
             text: '',
             reasoning: '',
             toolCalls: [],
+            steps: [],
             active: true,
           }
         : undefined;
@@ -187,6 +188,7 @@ export function RightItemsPane() {
     activeItemStreaming?.text,
     activeItemStreaming?.reasoning,
     activeItemStreaming?.toolCalls.length,
+    activeItemStreaming?.steps.length,
   ]);
 
   const activeItemApprovals = useMemo(() => {
@@ -342,10 +344,14 @@ export function RightItemsPane() {
                       sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
                       turnId={turn.turnId}
                       turnKey={`item-${turn.turnId}`}
+                      steps={turn.steps}
                       reasoning={turn.reasoning}
                       thinkingTokens={turn.thinkingTokens}
                       thinkingDurationMs={turn.thinkingDurationMs}
                       toolCalls={turn.toolCalls}
+                      timestamp={turn.timestamp}
+                      aborted={turn.aborted}
+                      interrupted={turn.interrupted}
                       compact
                     />
                   </div>

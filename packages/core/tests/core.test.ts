@@ -264,4 +264,170 @@ describe('@tina/core schema & primitives', () => {
     expect(handoff).toContain('Hello');
     expect(handoff).not.toContain('invalid model selection');
   });
+
+  it('preserves chronological multi-step turns on JSONL reload and synthesizes fallback steps for legacy transcripts', () => {
+    const entries: TranscriptEntry[] = [
+      // Legacy turn without persisted `steps` (reasoning + 2 tools, 1 failed)
+      {
+        id: 'e1',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:00.000Z',
+        type: 'turn_user',
+        turnId: 't_legacy',
+        content: 'Check files',
+      },
+      {
+        id: 'e2',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:01.000Z',
+        type: 'tool_call',
+        turnId: 't_legacy',
+        toolCallId: 'tc_old_1',
+        toolName: 'run_command',
+        inputSummary: 'ls -la',
+        rawInput: { cmd: 'ls -la' },
+      },
+      {
+        id: 'e3',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:02.000Z',
+        type: 'tool_result',
+        turnId: 't_legacy',
+        toolCallId: 'tc_old_1',
+        toolName: 'run_command',
+        ok: false,
+        outputSummary: 'exit 1',
+        durationMs: 120,
+      },
+      {
+        id: 'e4',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:03.000Z',
+        type: 'turn_assistant',
+        turnId: 't_legacy',
+        content: 'Legacy done',
+        reasoning: 'Legacy thought',
+        thinkingDurationMs: 650,
+        harnessId: 'agy',
+        modelId: 'alpha-pro',
+        thinkingLevel: 'medium',
+      },
+      // Modern turn with 4 interleaved steps persisted directly
+      {
+        id: 'e5',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:01:00.000Z',
+        type: 'turn_user',
+        turnId: 't_steps',
+        content: 'Inspect repo thoroughly',
+      },
+      {
+        id: 'e6',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:01:05.000Z',
+        type: 'turn_assistant',
+        turnId: 't_steps',
+        content: 'All checked.',
+        reasoning: 'Round 1 thought\nRound 2 thought',
+        thinkingDurationMs: 1800,
+        steps: [
+          {
+            id: 'step_1',
+            kind: 'thinking',
+            content: 'Round 1 thought',
+            startedAt: '2026-12-31T00:01:00.000Z',
+            endedAt: '2026-12-31T00:01:00.700Z',
+            durationMs: 700,
+            status: 'completed',
+          },
+          {
+            id: 'step_2',
+            kind: 'tools',
+            toolCalls: [
+              {
+                toolCallId: 'tc_1',
+                toolName: 'run_command',
+                status: 'completed',
+                ok: true,
+                inputSummary: 'ls -la',
+                rawInput: { cmd: 'ls -la' },
+                outputSummary: 'README.md',
+                rawOutput: 'README.md',
+                durationMs: 100,
+              },
+            ],
+            startedAt: '2026-12-31T00:01:00.700Z',
+            endedAt: '2026-12-31T00:01:00.800Z',
+            durationMs: 100,
+            status: 'completed',
+          },
+          {
+            id: 'step_3',
+            kind: 'thinking',
+            content: 'Round 2 thought',
+            startedAt: '2026-12-31T00:01:00.800Z',
+            endedAt: '2026-12-31T00:01:01.900Z',
+            durationMs: 1100,
+            status: 'completed',
+          },
+          {
+            id: 'step_4',
+            kind: 'tools',
+            toolCalls: [
+              {
+                toolCallId: 'tc_2',
+                toolName: 'read_file',
+                status: 'completed',
+                ok: true,
+                inputSummary: 'README.md',
+                outputSummary: '# Tina',
+                durationMs: 90,
+              },
+            ],
+            startedAt: '2026-12-31T00:01:01.900Z',
+            endedAt: '2026-12-31T00:01:02.000Z',
+            durationMs: 100,
+            status: 'completed',
+          },
+        ],
+        harnessId: 'agy',
+        modelId: 'alpha-pro',
+        thinkingLevel: 'high',
+      },
+    ];
+
+    const active = reconstructActiveTurns(
+      parseTranscriptJsonl(entries.map(serializeTranscriptEntry).join('')),
+    );
+
+    const legacyTurn = active.find((t) => t.turnId === 't_legacy' && t.role === 'assistant');
+    expect(legacyTurn?.steps).toHaveLength(2);
+    expect(legacyTurn?.steps?.[0]).toMatchObject({
+      id: 'step_1',
+      kind: 'thinking',
+      content: 'Legacy thought',
+      durationMs: 650,
+      status: 'completed',
+    });
+    expect(legacyTurn?.steps?.[1]).toMatchObject({
+      id: 'step_2',
+      kind: 'tools',
+      status: 'failed',
+      durationMs: 120,
+    });
+
+    const modernTurn = active.find((t) => t.turnId === 't_steps' && t.role === 'assistant');
+    expect(modernTurn?.steps?.map((s) => `${s.id}:${s.kind}`)).toEqual([
+      'step_1:thinking',
+      'step_2:tools',
+      'step_3:thinking',
+      'step_4:tools',
+    ]);
+    expect(modernTurn?.steps?.[0]?.kind === 'thinking' && modernTurn.steps[0].content).toBe(
+      'Round 1 thought',
+    );
+    expect(modernTurn?.steps?.[2]?.kind === 'thinking' && modernTurn.steps[2].content).toBe(
+      'Round 2 thought',
+    );
+  });
 });

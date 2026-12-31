@@ -15,6 +15,7 @@ import type {
   ThinkingLevel,
   TriageResult,
   TurnDiffSummary,
+  TurnStep,
   WorkerStatus,
   WorktreeCleanupResult,
   WorktreeInfo,
@@ -35,12 +36,14 @@ export type DaemonEvent =
       type: 'session.reasoning';
       sessionId: string;
       turnId: string;
+      stepId?: string;
       text: string;
     }
   | {
       type: 'session.tool_call';
       sessionId: string;
       turnId: string;
+      stepId?: string;
       toolCallId: string;
       toolName: string;
       inputSummary?: string;
@@ -51,6 +54,7 @@ export type DaemonEvent =
       type: 'session.tool_result';
       sessionId: string;
       turnId: string;
+      stepId?: string;
       toolCallId: string;
       toolName?: string;
       ok: boolean;
@@ -66,6 +70,7 @@ export type DaemonEvent =
       outputTokens?: number;
       thinkingTokens?: number;
       thinkingDurationMs?: number;
+      steps?: TurnStep[];
       commitSha?: string | null;
       diffSummary?: TurnDiffSummary | null;
       memoryInjected?: MemoryInjectionSummary | null;
@@ -77,6 +82,7 @@ export type DaemonEvent =
       workerId?: string;
       reason: string;
       interrupted?: boolean;
+      steps?: TurnStep[];
     }
   | {
       type: 'session.queue_updated';

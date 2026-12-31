@@ -31,7 +31,11 @@ import {
   type SessionRolloverResult,
   type SessionTurnResult,
   type ThinkingLevel,
+  type ToolCallRecord,
   type TurnDiffSummary,
+  type TurnStep,
+  type TurnThinkingStep,
+  type TurnToolsStep,
   type Worker,
   type WorktreeCleanupResult,
   type WorktreeInfo,
@@ -68,10 +72,329 @@ interface ActiveRun {
   cancelled: boolean;
   cancelReason?: string;
   cancelKind?: CancelKind;
+  finalSteps?: TurnStep[];
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
   completionPromise: Promise<void>;
   resolveCompletion: () => void;
+}
+
+class TurnStepRecorder {
+  private readonly steps: TurnStep[] = [];
+  private readonly stepStartedAtMs = new Map<string, number>();
+  private readonly toolCallToStep = new Map<string, TurnToolsStep>();
+  private activeStep: TurnStep | null = null;
+  private stepSeq = 0;
+
+  private closeActiveStep(
+    nowMs: number,
+    mode: 'completed' | 'interrupted' = 'completed',
+  ): void {
+    const step = this.activeStep;
+    if (!step) return;
+    const endedAt = new Date(nowMs).toISOString();
+    const startMs = this.stepStartedAtMs.get(step.id) ?? nowMs;
+    const wallMs = Math.max(0, nowMs - startMs);
+
+    if (step.kind === 'thinking') {
+      step.endedAt = endedAt;
+      step.durationMs = Math.max(1, wallMs);
+      step.status = mode === 'interrupted' ? 'interrupted' : 'completed';
+    } else {
+      for (const tc of step.toolCalls) {
+        if (tc.status === 'running') {
+          tc.endedAt = endedAt;
+          tc.status =
+            mode === 'interrupted'
+              ? 'interrupted'
+              : tc.ok === false
+                ? 'error'
+                : 'completed';
+        }
+      }
+      const hasFailure = step.toolCalls.some(
+        (tc) => tc.status === 'error' || tc.ok === false,
+      );
+      const hasInterrupted =
+        mode === 'interrupted' ||
+        step.toolCalls.some((tc) => tc.status === 'interrupted');
+      const maxToolMs = step.toolCalls.reduce(
+        (max, tc) => Math.max(max, tc.durationMs ?? 0),
+        0,
+      );
+      step.endedAt = endedAt;
+      step.durationMs = wallMs > 0 ? wallMs : maxToolMs;
+      step.status = hasInterrupted
+        ? 'interrupted'
+        : hasFailure
+          ? 'failed'
+          : 'completed';
+    }
+
+    this.activeStep = null;
+  }
+
+  onReasoningDelta(
+    rawText: string,
+    nowMs: number,
+  ): { stepId: string; text: string } | null {
+    if (!rawText) return null;
+
+    if (this.activeStep?.kind === 'tools') {
+      this.closeActiveStep(nowMs, 'completed');
+    }
+
+    if (!this.activeStep || this.activeStep.kind !== 'thinking') {
+      const cleaned = rawText.replace(/^\n+/, '');
+      if (cleaned.length === 0) {
+        return null;
+      }
+      this.stepSeq += 1;
+      const id = `step_${this.stepSeq}`;
+      const step: TurnThinkingStep = {
+        id,
+        kind: 'thinking',
+        content: cleaned,
+        startedAt: new Date(nowMs).toISOString(),
+        status: 'running',
+      };
+      this.steps.push(step);
+      this.stepStartedAtMs.set(id, nowMs);
+      this.activeStep = step;
+      return { stepId: id, text: cleaned };
+    }
+
+    this.activeStep.content += rawText;
+    return { stepId: this.activeStep.id, text: rawText };
+  }
+
+  onToolStart(
+    input: {
+      toolCallId: string;
+      toolName: string;
+      inputSummary?: string;
+      rawInput?: unknown;
+    },
+    nowMs: number,
+  ): string {
+    if (this.activeStep?.kind === 'thinking') {
+      this.closeActiveStep(nowMs, 'completed');
+    }
+
+    const existingStep = this.toolCallToStep.get(input.toolCallId);
+    if (existingStep) {
+      const existingCall = existingStep.toolCalls.find(
+        (tc) => tc.toolCallId === input.toolCallId,
+      );
+      if (existingCall) {
+        existingCall.toolName = input.toolName || existingCall.toolName;
+        if (input.inputSummary !== undefined) {
+          existingCall.inputSummary = input.inputSummary;
+        }
+        if (input.rawInput !== undefined) {
+          existingCall.rawInput = input.rawInput;
+        }
+      }
+      return existingStep.id;
+    }
+
+    if (!this.activeStep || this.activeStep.kind !== 'tools') {
+      this.stepSeq += 1;
+      const id = `step_${this.stepSeq}`;
+      const step: TurnToolsStep = {
+        id,
+        kind: 'tools',
+        toolCalls: [],
+        startedAt: new Date(nowMs).toISOString(),
+        status: 'running',
+      };
+      this.steps.push(step);
+      this.stepStartedAtMs.set(id, nowMs);
+      this.activeStep = step;
+    }
+
+    const record: ToolCallRecord = {
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+      status: 'running',
+      ...(input.inputSummary !== undefined ? { inputSummary: input.inputSummary } : {}),
+      ...(input.rawInput !== undefined ? { rawInput: input.rawInput } : {}),
+      startedAt: new Date(nowMs).toISOString(),
+    };
+    this.activeStep.toolCalls.push(record);
+    this.toolCallToStep.set(input.toolCallId, this.activeStep);
+    return this.activeStep.id;
+  }
+
+  onToolEnd(
+    input: {
+      toolCallId: string;
+      toolName: string;
+      ok: boolean;
+      outputSummary?: string;
+      rawOutput?: unknown;
+      durationMs?: number;
+    },
+    nowMs: number,
+  ): string {
+    const endedAt = new Date(nowMs).toISOString();
+    const existingStep = this.toolCallToStep.get(input.toolCallId);
+    if (existingStep) {
+      const existingCall = existingStep.toolCalls.find(
+        (tc) => tc.toolCallId === input.toolCallId,
+      );
+      if (existingCall) {
+        existingCall.toolName = input.toolName || existingCall.toolName;
+        existingCall.ok = input.ok;
+        existingCall.status = input.ok ? 'completed' : 'error';
+        if (input.outputSummary !== undefined) {
+          existingCall.outputSummary = input.outputSummary;
+        }
+        if (input.rawOutput !== undefined) {
+          existingCall.rawOutput = input.rawOutput;
+        }
+        if (input.durationMs !== undefined) {
+          existingCall.durationMs = input.durationMs;
+        }
+        existingCall.endedAt = endedAt;
+      }
+      // If this tools step was already closed earlier, recompute its failure status/duration.
+      if (existingStep.status !== 'running') {
+        const hasFailure = existingStep.toolCalls.some(
+          (tc) => tc.status === 'error' || tc.ok === false,
+        );
+        if (hasFailure && existingStep.status === 'completed') {
+          existingStep.status = 'failed';
+        }
+      }
+      return existingStep.id;
+    }
+
+    if (this.activeStep?.kind === 'thinking') {
+      this.closeActiveStep(nowMs, 'completed');
+    }
+
+    if (!this.activeStep || this.activeStep.kind !== 'tools') {
+      this.stepSeq += 1;
+      const id = `step_${this.stepSeq}`;
+      const step: TurnToolsStep = {
+        id,
+        kind: 'tools',
+        toolCalls: [],
+        startedAt: endedAt,
+        status: 'running',
+      };
+      this.steps.push(step);
+      this.stepStartedAtMs.set(id, nowMs);
+      this.activeStep = step;
+    }
+
+    const record: ToolCallRecord = {
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+      status: input.ok ? 'completed' : 'error',
+      ok: input.ok,
+      ...(input.outputSummary !== undefined ? { outputSummary: input.outputSummary } : {}),
+      ...(input.rawOutput !== undefined ? { rawOutput: input.rawOutput } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      startedAt: endedAt,
+      endedAt,
+    };
+    this.activeStep.toolCalls.push(record);
+    this.toolCallToStep.set(input.toolCallId, this.activeStep);
+    return this.activeStep.id;
+  }
+
+  onTextDelta(nowMs: number): void {
+    if (this.activeStep?.kind === 'thinking') {
+      this.closeActiveStep(nowMs, 'completed');
+    } else if (
+      this.activeStep?.kind === 'tools' &&
+      this.activeStep.toolCalls.every((tc) => tc.status !== 'running')
+    ) {
+      this.closeActiveStep(nowMs, 'completed');
+    }
+  }
+
+  finalize(
+    nowMs: number,
+    options: {
+      interrupted: boolean;
+      aborted: boolean;
+      thinkingTokens: number | null;
+      thinkingDurationMs: number | null;
+      turnStartedAtMs: number;
+      firstNonThinkingMs: number | null;
+    },
+  ): TurnStep[] {
+    const closeMode: 'completed' | 'interrupted' =
+      options.interrupted || options.aborted ? 'interrupted' : 'completed';
+    this.closeActiveStep(nowMs, closeMode);
+
+    const endedAt = new Date(nowMs).toISOString();
+    for (const step of this.steps) {
+      if (step.kind === 'thinking' && step.status === 'running') {
+        const startMs = this.stepStartedAtMs.get(step.id) ?? nowMs;
+        step.endedAt = endedAt;
+        step.durationMs = Math.max(1, nowMs - startMs);
+        step.status = closeMode;
+      } else if (step.kind === 'tools') {
+        for (const tc of step.toolCalls) {
+          if (tc.status === 'running') {
+            tc.endedAt = endedAt;
+            tc.status =
+              closeMode === 'interrupted'
+                ? 'interrupted'
+                : tc.ok === false
+                  ? 'error'
+                  : 'completed';
+          }
+        }
+        if (step.status === 'running') {
+          const hasFailure = step.toolCalls.some(
+            (tc) => tc.status === 'error' || tc.ok === false,
+          );
+          step.endedAt = endedAt;
+          step.status =
+            closeMode === 'interrupted'
+              ? 'interrupted'
+              : hasFailure
+                ? 'failed'
+                : 'completed';
+        }
+      }
+    }
+
+    const thinkingSteps = this.steps.filter(
+      (s): s is TurnThinkingStep => s.kind === 'thinking',
+    );
+    if (typeof options.thinkingTokens === 'number' && options.thinkingTokens > 0) {
+      if (thinkingSteps.length === 0) {
+        const tokenEndMs = options.firstNonThinkingMs ?? nowMs;
+        const durationMs =
+          options.thinkingDurationMs ?? Math.max(1, tokenEndMs - options.turnStartedAtMs);
+        const tokenStep: TurnThinkingStep = {
+          id: this.steps.length === 0 ? 'step_1' : 'step_thinking',
+          kind: 'thinking',
+          content: '',
+          thinkingTokens: options.thinkingTokens,
+          startedAt: new Date(options.turnStartedAtMs).toISOString(),
+          endedAt: new Date(tokenEndMs).toISOString(),
+          durationMs,
+          status: closeMode,
+        };
+        this.steps.unshift(tokenStep);
+      } else if (thinkingSteps.length === 1) {
+        thinkingSteps[0]!.thinkingTokens = options.thinkingTokens;
+      }
+    }
+
+    return this.steps.map((step) =>
+      step.kind === 'thinking'
+        ? { ...step }
+        : { ...step, toolCalls: step.toolCalls.map((tc) => ({ ...tc })) },
+    );
+  }
 }
 
 export interface ControlPlaneDeps {
@@ -580,6 +903,7 @@ export class ControlPlane {
         reasoning: turn.reasoning ?? null,
         thinkingTokens: turn.thinkingTokens ?? null,
         thinkingDurationMs: turn.thinkingDurationMs ?? null,
+        steps: turn.steps,
         toolCalls: turn.toolCalls,
         aborted: turn.aborted,
         interrupted: turn.interrupted,
@@ -862,6 +1186,7 @@ export class ControlPlane {
     reasoning: string | null;
     thinkingTokens?: number | null;
     thinkingDurationMs?: number | null;
+    steps?: TurnStep[];
     toolCalls?: SessionTurnResult['toolCalls'];
     aborted: boolean;
     interrupted?: boolean;
@@ -916,8 +1241,14 @@ export class ControlPlane {
           toolCallId: tc.toolCallId,
           toolName: tc.toolName,
           ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
+          ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
         });
-        if (tc.ok !== undefined || tc.outputSummary !== undefined || tc.durationMs !== undefined) {
+        if (
+          tc.ok !== undefined ||
+          tc.outputSummary !== undefined ||
+          tc.rawOutput !== undefined ||
+          tc.durationMs !== undefined
+        ) {
           await this.deps.transcripts.append(targetSession.id, {
             id: makeId('evt'),
             sessionId: targetSession.id,
@@ -928,6 +1259,7 @@ export class ControlPlane {
             toolName: tc.toolName,
             ok: tc.ok !== false,
             ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
+            ...(tc.rawOutput !== undefined ? { rawOutput: tc.rawOutput } : {}),
             ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
           });
         }
@@ -948,6 +1280,7 @@ export class ControlPlane {
       ...(input.thinkingDurationMs !== undefined && input.thinkingDurationMs !== null
         ? { thinkingDurationMs: input.thinkingDurationMs }
         : {}),
+      ...(input.steps && input.steps.length > 0 ? { steps: input.steps } : {}),
       harnessId: (input.sourceSession.harnessId ?? 'mock') as HarnessId,
       modelId: input.sourceSession.modelId ?? 'default',
       thinkingLevel: input.sourceSession.thinkingLevel,
@@ -1429,12 +1762,13 @@ export class ControlPlane {
       let reasoningStartMs: number | null = null;
       let reasoningEndMs: number | null = null;
       let firstNonThinkingMs: number | null = null;
+      const stepRecorder = new TurnStepRecorder();
       const toolTracker = new Map<
         string,
         {
           toolCallId: string;
           toolName: string;
-          status: 'running' | 'completed' | 'error';
+          status: 'running' | 'completed' | 'error' | 'interrupted';
           inputSummary?: string;
           rawInput?: unknown;
           ok?: boolean;
@@ -1499,6 +1833,7 @@ export class ControlPlane {
               if (reasoningStartMs !== null && reasoningEndMs === null) {
                 reasoningEndMs = nowMs;
               }
+              stepRecorder.onTextDelta(nowMs);
               fullText += ev.text;
               this.deps.eventBus.publish(
                 {
@@ -1510,22 +1845,27 @@ export class ControlPlane {
                 eventMeta,
               );
               break;
-            case 'reasoning_delta':
+            case 'reasoning_delta': {
+              const recorded = stepRecorder.onReasoningDelta(ev.text, nowMs);
               if (reasoningStartMs === null) {
                 reasoningStartMs = nowMs;
               }
               reasoningEndMs = nowMs;
               reasoning += ev.text;
-              this.deps.eventBus.publish(
-                {
-                  type: 'session.reasoning',
-                  sessionId: session.id,
-                  turnId,
-                  text: ev.text,
-                },
-                eventMeta,
-              );
+              if (recorded) {
+                this.deps.eventBus.publish(
+                  {
+                    type: 'session.reasoning',
+                    sessionId: session.id,
+                    turnId,
+                    stepId: recorded.stepId,
+                    text: recorded.text,
+                  },
+                  eventMeta,
+                );
+              }
               break;
+            }
             case 'tool_start': {
               if (firstNonThinkingMs === null) {
                 firstNonThinkingMs = nowMs;
@@ -1536,6 +1876,15 @@ export class ControlPlane {
               const inputSummary =
                 ev.inputSummary ?? summarizeToolInput(ev.toolName, ev.input);
               const rawInput = truncateRawPayload(ev.input);
+              const stepId = stepRecorder.onToolStart(
+                {
+                  toolCallId: ev.toolCallId,
+                  toolName: ev.toolName,
+                  ...(inputSummary !== undefined ? { inputSummary } : {}),
+                  ...(rawInput !== undefined ? { rawInput } : {}),
+                },
+                nowMs,
+              );
               const existing = toolTracker.get(ev.toolCallId);
               if (!existing) {
                 toolTracker.set(ev.toolCallId, {
@@ -1558,6 +1907,7 @@ export class ControlPlane {
                   type: 'session.tool_call',
                   sessionId: session.id,
                   turnId,
+                  stepId,
                   toolCallId: ev.toolCallId,
                   toolName: ev.toolName,
                   ...(inputSummary !== undefined
@@ -1573,6 +1923,7 @@ export class ControlPlane {
                 timestamp: new Date(nowMs).toISOString(),
                 type: 'tool_call',
                 turnId,
+                stepId,
                 toolCallId: ev.toolCallId,
                 toolName: ev.toolName,
                 ...(inputSummary !== undefined ? { inputSummary } : {}),
@@ -1592,6 +1943,17 @@ export class ControlPlane {
                   : tracked
                     ? Math.max(0, nowMs - tracked.startedAtMs)
                     : undefined;
+              const stepId = stepRecorder.onToolEnd(
+                {
+                  toolCallId: ev.toolCallId,
+                  toolName,
+                  ok: ev.ok,
+                  ...(outputSummary !== undefined ? { outputSummary } : {}),
+                  ...(rawOutput !== undefined ? { rawOutput } : {}),
+                  ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+                },
+                nowMs,
+              );
 
               if (tracked) {
                 tracked.status = ev.ok ? 'completed' : 'error';
@@ -1618,6 +1980,7 @@ export class ControlPlane {
                   type: 'session.tool_result',
                   sessionId: session.id,
                   turnId,
+                  stepId,
                   toolCallId: ev.toolCallId,
                   toolName,
                   ok: ev.ok,
@@ -1633,6 +1996,7 @@ export class ControlPlane {
                 timestamp: new Date(nowMs).toISOString(),
                 type: 'tool_result',
                 turnId,
+                stepId,
                 toolCallId: ev.toolCallId,
                 toolName,
                 ok: ev.ok,
@@ -1683,28 +2047,56 @@ export class ControlPlane {
         await pendingTranscriptChain;
       }
 
+      const finalizeNowMs = Date.now();
+      const currentWorkerPreCheck = this.deps.store.getWorker(worker.id);
+      const isAbortedRun =
+        aborted ||
+        activeRun.cancelled ||
+        controller.signal.aborted ||
+        currentWorkerPreCheck?.status === 'cancelled';
+      const wasInterrupted = activeRun.cancelKind === 'interrupt_now';
+
+      const finalSteps = stepRecorder.finalize(finalizeNowMs, {
+        interrupted: wasInterrupted,
+        aborted: isAbortedRun,
+        thinkingTokens,
+        thinkingDurationMs,
+        turnStartedAtMs: startedAtMs,
+        firstNonThinkingMs,
+      });
+      activeRun.finalSteps = finalSteps;
+
       if (thinkingDurationMs === null) {
-        if (reasoningStartMs !== null) {
-          const endMs = reasoningEndMs ?? firstNonThinkingMs ?? Date.now();
+        const thinkingStepsDuration = finalSteps
+          .filter((s): s is TurnThinkingStep => s.kind === 'thinking')
+          .reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+        if (thinkingStepsDuration > 0) {
+          thinkingDurationMs = thinkingStepsDuration;
+        } else if (reasoningStartMs !== null) {
+          const endMs = reasoningEndMs ?? firstNonThinkingMs ?? finalizeNowMs;
           thinkingDurationMs = Math.max(1, endMs - reasoningStartMs);
         } else if (thinkingTokens !== null && thinkingTokens > 0) {
-          const endMs = firstNonThinkingMs ?? Date.now();
+          const endMs = firstNonThinkingMs ?? finalizeNowMs;
           thinkingDurationMs = Math.max(1, endMs - startedAtMs);
         }
       }
 
-      const completedToolCalls = Array.from(toolTracker.values()).map((tc) => ({
+      const completedToolCalls: ToolCallRecord[] = Array.from(toolTracker.values()).map((tc) => ({
         toolCallId: tc.toolCallId,
         toolName: tc.toolName,
         status:
           tc.status === 'running'
-            ? tc.ok === false
-              ? ('error' as const)
-              : ('completed' as const)
+            ? isAbortedRun
+              ? ('interrupted' as const)
+              : tc.ok === false
+                ? ('error' as const)
+                : ('completed' as const)
             : tc.status,
         ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
+        ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
         ...(tc.ok !== undefined ? { ok: tc.ok } : {}),
         ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
+        ...(tc.rawOutput !== undefined ? { rawOutput: tc.rawOutput } : {}),
         ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
       }));
 
@@ -1718,6 +2110,7 @@ export class ControlPlane {
           reasoning: reasoning || null,
           thinkingTokens,
           thinkingDurationMs,
+          ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
           ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
           aborted: true,
           commitSha: null,
@@ -1726,20 +2119,14 @@ export class ControlPlane {
         };
       }
 
-      const finishedAt = new Date().toISOString();
-      const durationMs = Date.now() - startedAtMs;
-      const currentWorker = this.deps.store.getWorker(worker.id);
-      const wasInterrupted = activeRun.cancelKind === 'interrupt_now';
+      const finishedAt = new Date(finalizeNowMs).toISOString();
+      const durationMs = finalizeNowMs - startedAtMs;
+      const currentWorker = currentWorkerPreCheck;
 
       let turnCommitSha: string | null = null;
       let turnDiffSummary: TurnDiffSummary | null = null;
 
-      if (
-        aborted ||
-        activeRun.cancelled ||
-        controller.signal.aborted ||
-        currentWorker?.status === 'cancelled'
-      ) {
+      if (isAbortedRun) {
         aborted = true;
         if (currentWorker && currentWorker.status !== 'cancelled') {
           this.deps.store.updateWorker({
@@ -1766,6 +2153,7 @@ export class ControlPlane {
           reasoning: reasoning || null,
           ...(thinkingTokens !== null ? { thinkingTokens } : {}),
           ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+          ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
           harnessId,
           modelId,
           thinkingLevel: session.thinkingLevel,
@@ -1860,6 +2248,7 @@ export class ControlPlane {
           reasoning: reasoning || null,
           ...(thinkingTokens !== null ? { thinkingTokens } : {}),
           ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+          ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
           harnessId,
           modelId,
           thinkingLevel: session.thinkingLevel,
@@ -1905,6 +2294,7 @@ export class ControlPlane {
             outputTokens: hasUsage ? usageTotals.outputTokens : undefined,
             ...(thinkingTokens !== null ? { thinkingTokens } : {}),
             ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+            ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
             commitSha: turnCommitSha,
             diffSummary: turnDiffSummary,
             memoryInjected,
@@ -1920,6 +2310,7 @@ export class ControlPlane {
         reasoning: reasoning || null,
         ...(thinkingTokens !== null ? { thinkingTokens } : {}),
         ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+        ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
         ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
         aborted,
         ...(aborted && wasInterrupted ? { interrupted: true } : {}),
@@ -2050,6 +2441,9 @@ export class ControlPlane {
               workerId: active.workerId,
               reason,
               ...(cancelKind === 'interrupt_now' ? { interrupted: true } : {}),
+              ...(active.finalSteps && active.finalSteps.length > 0
+                ? { steps: active.finalSteps }
+                : {}),
             },
             meta,
           );

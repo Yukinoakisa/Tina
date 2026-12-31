@@ -317,13 +317,13 @@ describe('UI polish: collapsed turn activity, Markdown tables, streamlined Chine
     render(<App client={client} />);
 
     const turn = await screen.findByTestId('assistant-turn-turn_multi_tools');
-    const reasoningBtn = within(turn).getByTestId('reasoning-capsule-turn_multi_tools');
-    const toolsBtn = within(turn).getByTestId('tools-capsule-turn_multi_tools');
+    const reasoningBtn = within(turn).getByTestId('step-toggle-step_1');
+    const toolsBtn = within(turn).getByTestId('step-toggle-step_2');
 
-    expect(reasoningBtn).toHaveTextContent('Thought process · 0.7s');
-    expect(toolsBtn).toHaveTextContent('Ran 4 tools · 1 failed · 0.3s');
-    expect(within(turn).queryByTestId('reasoning-detail-turn_multi_tools')).not.toBeInTheDocument();
-    expect(within(turn).queryByTestId('tools-list-turn_multi_tools')).not.toBeInTheDocument();
+    expect(reasoningBtn).toHaveTextContent('思考 · 0.7s');
+    expect(toolsBtn).toHaveTextContent('工具调用 · 4 个工具 · 1 失败 · 0.3s');
+    expect(within(turn).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
+    expect(within(turn).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
 
     // Level 1 expand -> shows 4 collapsed tool cards
     await user.click(toolsBtn);
@@ -496,9 +496,10 @@ describe('UI polish: collapsed turn activity, Markdown tables, streamlined Chine
       type: 'session.reasoning',
       sessionId: 'sess_ui_1',
       turnId: 'turn_cancel_me',
+      stepId: 'step_1',
       text: 'Thinking before cancel...',
     });
-    await within(center).findByTestId('live-reasoning-toggle');
+    await within(center).findByTestId('step-toggle-step_1');
 
     // Click Stop button
     await user.click(within(center).getByRole('button', { name: 'Stop generation' }));

@@ -176,6 +176,7 @@ export function CenterChatPane() {
     streaming?.text,
     streaming?.reasoning,
     streaming?.toolCalls.length,
+    streaming?.steps.length,
   ]);
 
   const currentHarnessId = (activeSession?.harnessId ?? 'mock') as HarnessId;
@@ -824,15 +825,19 @@ export function CenterChatPane() {
                   )}
                 </div>
 
-                {/* Collapsible compact 1-line thinking & tool-call capsules */}
+                {/* Chronological per-step collapsible timeline */}
                 <PersistedTurnActivity
                   sessionId={activeSession?.id}
                   turnId={turn.turnId}
                   turnKey={turn.turnId}
+                  steps={turn.steps}
                   reasoning={turn.reasoning}
                   thinkingTokens={turn.thinkingTokens}
                   thinkingDurationMs={turn.thinkingDurationMs}
                   toolCalls={turn.toolCalls}
+                  timestamp={turn.timestamp}
+                  aborted={turn.aborted}
+                  interrupted={turn.interrupted}
                 />
 
                 {/* Borderless, bubbleless AI Markdown body */}

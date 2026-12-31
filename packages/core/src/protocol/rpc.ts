@@ -29,8 +29,10 @@ import type {
   SessionRolloverReason,
   SessionRolloverResult,
   ThinkingLevel,
+  ToolCallRecord,
   TriageResult,
   TurnDiffSummary,
+  TurnStep,
   UsageLedgerEntry,
   Worker,
   WorktreeCleanupResult,
@@ -121,15 +123,8 @@ export interface SessionTurnResult {
   reasoning?: string | null;
   thinkingTokens?: number | null;
   thinkingDurationMs?: number | null;
-  toolCalls?: Array<{
-    toolCallId: string;
-    toolName: string;
-    status?: 'running' | 'completed' | 'error';
-    inputSummary?: string;
-    ok?: boolean;
-    outputSummary?: string;
-    durationMs?: number;
-  }>;
+  steps?: TurnStep[];
+  toolCalls?: ToolCallRecord[];
   aborted: boolean;
   interrupted?: boolean;
   commitSha?: string | null;
