@@ -148,7 +148,7 @@ function WorkbenchShell() {
 
       {/* Modals & Overlays */}
       <SettingsModal />
-      <CommandPalette />
+      <CommandPalette onOpenBotEditor={handleOpenBotEditor} />
       <BotEditorModal
         open={botEditorOpen}
         editingBot={editingBot}

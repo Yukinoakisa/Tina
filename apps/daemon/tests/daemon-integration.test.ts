@@ -383,4 +383,114 @@ describe('TinaDaemon end-to-end integration', () => {
       await daemon.stop();
     }
   });
+
+  it('atomically stops an active running process and releases run locks before sessions.delete removes the session', async () => {
+    const dir = await makeTempDir();
+    const cfg = loadDaemonConfig({ TINA_HOME: dir, TINA_HTTP_PORT: '0' });
+    const subprocessAdapter = new MockHarnessAdapter({
+      id: 'mock',
+      spawnRealSubprocess: true,
+      subprocessHoldMs: 30_000,
+    });
+    const harnesses = new Map<HarnessId, HarnessAdapter>([['mock', subprocessAdapter]]);
+    const daemon = new TinaDaemon(cfg, { harnesses });
+    await daemon.start();
+
+    try {
+      const createdRes = await callHttpRpc<{ session: { id: string } }>(
+        daemon.httpTransport.baseUrl,
+        'sessions.create',
+        {
+          botId: TINA_SYSTEM_BOT_ID,
+          kind: 'bot_main',
+          title: 'Running session to delete',
+          harnessId: 'mock',
+          modelId: 'mock-fast',
+        },
+      );
+      expect('result' in createdRes).toBe(true);
+      const sessionId = 'result' in createdRes ? createdRes.result.session.id : '';
+      const session = daemon.services.store.getSession(sessionId)!;
+
+      const events: DaemonEventEnvelope[] = [];
+      const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
+
+      const turnPromise = daemon.services.controlPlane.executeTurn({
+        session,
+        prompt: 'Long running turn before delete',
+        cwd: dir,
+      });
+
+      let runningWorkerPid: number | null = null;
+      for (let i = 0; i < 40; i += 1) {
+        const workers = daemon.services.store.listWorkers({ sessionId });
+        if (workers[0]?.pid) {
+          runningWorkerPid = workers[0].pid;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(runningWorkerPid).not.toBeNull();
+      expect(isProcessAlive(runningWorkerPid!)).toBe(true);
+      expect(daemon.services.controlPlane.hasActiveRun(sessionId)).toBe(true);
+
+      // Delete the running session via RPC -> must atomically stop child process tree, release lock, then delete row
+      const deleteRes = await callHttpRpc<{ deleted: boolean }>(
+        daemon.httpTransport.baseUrl,
+        'sessions.delete',
+        { sessionId },
+      );
+      expect('result' in deleteRes && deleteRes.result.deleted).toBe(true);
+
+      const turnResult = await turnPromise;
+      expect(turnResult.aborted).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 50));
+      expect(isProcessAlive(runningWorkerPid!)).toBe(false);
+      expect(daemon.services.controlPlane.hasActiveRun(sessionId)).toBe(false);
+      expect(daemon.services.store.getSession(sessionId)).toBeNull();
+      expect(daemon.services.store.listWorkers({ sessionId })).toHaveLength(0);
+      expect(
+        events.some(
+          (e) =>
+            e.event.type === 'session.aborted' &&
+            e.event.sessionId === sessionId &&
+            e.event.reason === 'session_deleted',
+        ),
+      ).toBe(true);
+
+      // Archived sessions reject sessions.send with CONFLICT to stay strictly read-only
+      const archivedSession = daemon.services.store.createSession({
+        botId: TINA_SYSTEM_BOT_ID,
+        kind: 'bot_main',
+        title: 'Historical archived session',
+        harnessId: 'mock',
+        modelId: 'mock-fast',
+      });
+      daemon.services.store.updateSession({
+        sessionId: archivedSession.id,
+        status: 'archived',
+      });
+      const sendArchivedRes = await callHttpRpc(
+        daemon.httpTransport.baseUrl,
+        'sessions.send',
+        {
+          sessionId: archivedSession.id,
+          prompt: 'Should be rejected',
+        },
+      );
+      expect('error' in sendArchivedRes).toBe(true);
+      if ('error' in sendArchivedRes) {
+        expect(sendArchivedRes.error.code).toBe(
+          JsonRpcErrorCode.OPTIMISTIC_LOCK_CONFLICT,
+        );
+        expect(sendArchivedRes.error.message).toContain('archived');
+      }
+
+      unsub();
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

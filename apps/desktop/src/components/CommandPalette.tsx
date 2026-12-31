@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { Command } from 'cmdk';
 import {
   Bot as BotIcon,
@@ -5,13 +6,19 @@ import {
   MessageSquare,
   Moon,
   Palette,
+  Plus,
   Search,
   Settings,
   Sun,
 } from 'lucide-react';
+import type { Bot } from '@tina/core';
 import { useTinaStore } from '../store/useTinaStore.js';
 
-export function CommandPalette() {
+interface CommandPaletteProps {
+  onOpenBotEditor?: (bot: Bot | null) => void;
+}
+
+export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
   const {
     commandPaletteOpen,
     setCommandPaletteOpen,
@@ -24,9 +31,20 @@ export function CommandPalette() {
     setAccent,
     setActiveSessionId,
     setSelectedItemId,
-    createSession,
+    selectBot,
     openSettings,
   } = useTinaStore();
+
+  const orderedSessions = useMemo(() => {
+    return [...sessions]
+      .sort((a, b) => {
+        const aArchived = a.status === 'archived' ? 1 : 0;
+        const bArchived = b.status === 'archived' ? 1 : 0;
+        if (aArchived !== bArchived) return aArchived - bArchived;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, 12);
+  }, [sessions]);
 
   if (!commandPaletteOpen) return null;
 
@@ -63,19 +81,28 @@ export function CommandPalette() {
               heading="Bots"
               className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
             >
+              <Command.Item
+                value="new bot create specialist bot 新建机器人"
+                data-testid="command-palette-new-bot"
+                onSelect={() => {
+                  close();
+                  onOpenBotEditor?.(null);
+                }}
+                className="flex cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] text-ink-secondary aria-selected:bg-[var(--bg-active)] aria-selected:text-ink"
+              >
+                <Plus size={15} strokeWidth={1.5} />
+                <span>New Bot</span>
+                <span className="ml-auto text-[11px] text-ink-muted">
+                  Create specialist
+                </span>
+              </Command.Item>
+
               {bots.map((bot) => (
                 <Command.Item
                   key={bot.id}
                   value={`bot ${bot.name} ${bot.slug}`}
                   onSelect={() => {
-                    const existing = sessions.find(
-                      (s) => s.botId === bot.id && s.kind !== 'item_primary',
-                    );
-                    if (existing) {
-                      setActiveSessionId(existing.id);
-                    } else {
-                      void createSession(bot.id);
-                    }
+                    void selectBot(bot.id);
                     close();
                   }}
                   className="flex cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] text-ink-secondary aria-selected:bg-[var(--bg-active)] aria-selected:text-ink"
@@ -87,12 +114,12 @@ export function CommandPalette() {
               ))}
             </Command.Group>
 
-            {sessions.length > 0 && (
+            {orderedSessions.length > 0 && (
               <Command.Group
                 heading="Sessions"
                 className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
-                {sessions.slice(0, 12).map((session) => (
+                {orderedSessions.map((session) => (
                   <Command.Item
                     key={session.id}
                     value={`session ${session.title ?? session.id}`}
@@ -104,6 +131,11 @@ export function CommandPalette() {
                   >
                     <MessageSquare size={15} strokeWidth={1.5} />
                     <span className="truncate">{session.title ?? session.id}</span>
+                    {session.status === 'archived' && (
+                      <span className="ml-auto rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[10px] text-ink-muted">
+                        Archived
+                      </span>
+                    )}
                   </Command.Item>
                 ))}
               </Command.Group>

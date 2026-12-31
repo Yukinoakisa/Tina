@@ -315,6 +315,12 @@ export class ControlPlane {
     if (!session) {
       throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
     }
+    if (session.status === 'archived') {
+      throw new TinaError(
+        'CONFLICT',
+        `Session ${session.id} is archived and read-only; start a new session instead`,
+      );
+    }
     if (!input.prompt || !input.prompt.trim()) {
       throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
     }
@@ -759,26 +765,30 @@ export class ControlPlane {
     } catch (err) {
       const finishedAt = new Date().toISOString();
       const message = err instanceof Error ? err.message : String(err);
-      this.deps.store.updateWorker({
-        workerId: worker.id,
-        status: 'failed',
-        finishedAt,
-        durationMs: Date.now() - startedAtMs,
-        errorMessage: message,
-      });
-      this.deps.store.updateSession({
-        sessionId: session.id,
-        status: 'idle',
-        lastActivityAt: finishedAt,
-      });
-      await this.deps.transcripts.append(session.id, {
-        id: makeId('evt'),
-        sessionId: session.id,
-        timestamp: finishedAt,
-        type: 'system_note',
-        level: 'error',
-        message,
-      });
+      if (this.deps.store.getWorker(worker.id)) {
+        this.deps.store.updateWorker({
+          workerId: worker.id,
+          status: 'failed',
+          finishedAt,
+          durationMs: Date.now() - startedAtMs,
+          errorMessage: message,
+        });
+      }
+      if (this.deps.store.getSession(session.id)) {
+        this.deps.store.updateSession({
+          sessionId: session.id,
+          status: 'idle',
+          lastActivityAt: finishedAt,
+        });
+        await this.deps.transcripts.append(session.id, {
+          id: makeId('evt'),
+          sessionId: session.id,
+          timestamp: finishedAt,
+          type: 'system_note',
+          level: 'error',
+          message,
+        });
+      }
       this.deps.eventBus.publish(
         {
           type: 'worker.status',
@@ -943,6 +953,21 @@ export class ControlPlane {
       this.workerToSession.delete(worker.id);
     }
 
+    // If the session was deleted while this turn was aborting, exit cleanly without
+    // writing back to removed SQLite rows or recreating its JSONL transcript.
+    if (!this.deps.store.getSession(session.id)) {
+      return {
+        turnId,
+        workerId: worker.id,
+        text: fullText,
+        reasoning: reasoning || null,
+        aborted: true,
+        commitSha: null,
+        diffSummary: null,
+        memoryInjected,
+      };
+    }
+
     const finishedAt = new Date().toISOString();
     const durationMs = Date.now() - startedAtMs;
     const currentWorker = this.deps.store.getWorker(worker.id);
@@ -952,7 +977,7 @@ export class ControlPlane {
 
     if (aborted || controller.signal.aborted || currentWorker?.status === 'cancelled') {
       aborted = true;
-      if (currentWorker?.status !== 'cancelled') {
+      if (currentWorker && currentWorker.status !== 'cancelled') {
         this.deps.store.updateWorker({
           workerId: worker.id,
           status: 'cancelled',
@@ -1139,8 +1164,20 @@ export class ControlPlane {
   }
 
   // ---------------------------------------------------------------------------
-  // Atomic Zero-Token Cancellation (Stop)
+  // Atomic Zero-Token Cancellation (Stop) & Safe Session Deletion
   // ---------------------------------------------------------------------------
+
+  hasActiveRun(sessionId: string): boolean {
+    return this.activeRuns.has(sessionId);
+  }
+
+  async deleteSession(sessionId: string): Promise<boolean> {
+    if (this.activeRuns.has(sessionId)) {
+      await this.stopSession(sessionId, 'session_deleted');
+    }
+    this.pendingHandoffs.delete(sessionId);
+    return this.deps.store.deleteSession(sessionId);
+  }
 
   async stopSession(
     sessionId: string,
@@ -1153,60 +1190,66 @@ export class ControlPlane {
 
     if (!active.stopPromise) {
       active.stopPromise = (async () => {
-        active.controller.abort();
-        await active.handle.abort(reason);
+        try {
+          active.controller.abort();
+          await active.handle.abort(reason);
 
-        const now = new Date().toISOString();
-        this.deps.store.updateWorker({
-          workerId: active.workerId,
-          status: 'cancelled',
-          finishedAt: now,
-          errorMessage: reason,
-        });
-        this.deps.store.updateSession({
-          sessionId,
-          status: 'aborted',
-          lastActivityAt: now,
-        });
-        await this.deps.transcripts.append(sessionId, {
-          id: makeId('evt'),
-          sessionId,
-          timestamp: now,
-          type: 'system_note',
-          level: 'warning',
-          message: `Worker ${active.workerId} cancelled (${reason})`,
-        });
+          const now = new Date().toISOString();
+          const session = this.deps.store.getSession(sessionId);
+          if (this.deps.store.getWorker(active.workerId)) {
+            this.deps.store.updateWorker({
+              workerId: active.workerId,
+              status: 'cancelled',
+              finishedAt: now,
+              errorMessage: reason,
+            });
+          }
+          if (session) {
+            this.deps.store.updateSession({
+              sessionId,
+              status: 'aborted',
+              lastActivityAt: now,
+            });
+            await this.deps.transcripts.append(sessionId, {
+              id: makeId('evt'),
+              sessionId,
+              timestamp: now,
+              type: 'system_note',
+              level: 'warning',
+              message: `Worker ${active.workerId} cancelled (${reason})`,
+            });
+          }
 
-        const session = this.deps.store.getSession(sessionId);
-        const meta = {
-          sessionId,
-          itemId: session?.itemId ?? undefined,
-          botId: session?.botId,
-        };
-
-        this.deps.eventBus.publish(
-          {
-            type: 'worker.status',
-            workerId: active.workerId,
+          const meta = {
             sessionId,
-            status: 'cancelled',
-            errorMessage: reason,
-          },
-          meta,
-        );
-        this.deps.eventBus.publish(
-          {
-            type: 'session.aborted',
-            sessionId,
-            turnId: active.turnId,
-            workerId: active.workerId,
-            reason,
-          },
-          meta,
-        );
+            itemId: session?.itemId ?? undefined,
+            botId: session?.botId,
+          };
 
-        this.activeRuns.delete(sessionId);
-        this.workerToSession.delete(active.workerId);
+          this.deps.eventBus.publish(
+            {
+              type: 'worker.status',
+              workerId: active.workerId,
+              sessionId,
+              status: 'cancelled',
+              errorMessage: reason,
+            },
+            meta,
+          );
+          this.deps.eventBus.publish(
+            {
+              type: 'session.aborted',
+              sessionId,
+              turnId: active.turnId,
+              workerId: active.workerId,
+              reason,
+            },
+            meta,
+          );
+        } finally {
+          this.activeRuns.delete(sessionId);
+          this.workerToSession.delete(active.workerId);
+        }
       })();
     }
 

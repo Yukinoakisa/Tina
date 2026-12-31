@@ -434,6 +434,41 @@ function createMockDaemonClient() {
           return { projects } as RpcMethodMap[M]['result'];
         case 'bots.list':
           return { bots: bots.map((b) => ({ ...b })) } as RpcMethodMap[M]['result'];
+        case 'bots.create': {
+          const p = params as {
+            slug: string;
+            name: string;
+            description?: string;
+            systemPrompt?: string | null;
+            defaultHarnessId?: Bot['defaultHarnessId'];
+            defaultModelId?: string | null;
+            defaultThinkingLevel?: Bot['defaultThinkingLevel'];
+            maxHops?: number;
+            tokenBudget?: number;
+          };
+          const created: Bot = {
+            id: `bot_${bots.length + 1}`,
+            slug: p.slug,
+            name: p.name,
+            role: 'specialist',
+            description: p.description ?? null,
+            avatar: null,
+            defaultHarnessId: p.defaultHarnessId ?? 'mock',
+            defaultModelId: p.defaultModelId ?? null,
+            defaultThinkingLevel: p.defaultThinkingLevel ?? 'medium',
+            soulPath: `/data/memory/bots/${p.slug}/SOUL.md`,
+            memoryPath: `/data/memory/bots/${p.slug}/MEMORY.md`,
+            maxHops: p.maxHops ?? 6,
+            tokenBudget: p.tokenBudget ?? 120000,
+            isSystem: false,
+            isBuiltin: false,
+            systemPrompt: p.systemPrompt ?? null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          bots.push(created);
+          return { bot: { ...created } } as RpcMethodMap[M]['result'];
+        }
         case 'bots.update': {
           const p = params as {
             botId: string;
@@ -462,7 +497,49 @@ function createMockDaemonClient() {
           return { deleted: idx >= 0 } as RpcMethodMap[M]['result'];
         }
         case 'sessions.list':
-          return { sessions } as RpcMethodMap[M]['result'];
+          return { sessions: sessions.map((s) => ({ ...s })) } as RpcMethodMap[M]['result'];
+        case 'sessions.create': {
+          const p = params as {
+            botId: string;
+            kind?: Session['kind'];
+            title?: string | null;
+            harnessId?: Session['harnessId'];
+            modelId?: string | null;
+            thinkingLevel?: Session['thinkingLevel'];
+          };
+          const ts = new Date(Date.parse(now) + (sessions.length + 1) * 1000).toISOString();
+          const created: Session = {
+            id: `sess_created_${sessions.length + 1}`,
+            botId: p.botId,
+            itemId: null,
+            projectId: 'proj_1',
+            kind: p.kind ?? 'bot_main',
+            title: p.title ?? 'New session',
+            harnessId: p.harnessId ?? 'mock',
+            modelId: p.modelId ?? 'mock-pro',
+            thinkingLevel: p.thinkingLevel ?? 'medium',
+            worktreePath: '/workspace/tina',
+            branchName: 'main',
+            jsonlPath: `/data/transcripts/sess_created_${sessions.length + 1}.jsonl`,
+            parentSessionId: null,
+            forkFromTurnId: null,
+            externalSessionId: null,
+            status: 'idle',
+            createdAt: ts,
+            updatedAt: ts,
+            lastActivityAt: ts,
+          };
+          sessions.unshift(created);
+          turnsBySession[created.id] = [];
+          return { session: { ...created } } as RpcMethodMap[M]['result'];
+        }
+        case 'sessions.delete': {
+          const p = params as { sessionId: string };
+          const idx = sessions.findIndex((s) => s.id === p.sessionId);
+          if (idx >= 0) sessions.splice(idx, 1);
+          delete turnsBySession[p.sessionId];
+          return { deleted: idx >= 0 } as RpcMethodMap[M]['result'];
+        }
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
         case 'approvals.list':
@@ -1466,10 +1543,10 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       render(<App client={client} />);
 
       const left = await screen.findByTestId('left-sidebar');
-      // 1. Dedicated macOS traffic-light safe area & single unique create button (no duplicate New Bot + button)
+      // 1. Dedicated macOS traffic-light safe area, unique top New session action, and dedicated bottom New Bot row
       expect(within(left).getByTestId('traffic-light-safe-area')).toBeInTheDocument();
       expect(within(left).getByRole('button', { name: 'New session' })).toBeInTheDocument();
-      expect(within(left).queryByRole('button', { name: 'New Bot' })).not.toBeInTheDocument();
+      expect(within(left).getByTestId('sidebar-new-bot-btn')).toBeInTheDocument();
 
       // 2. Builtin Tina has NO edit/delete buttons; specialist Builder retains edit/delete
       const tinaRow = within(left).getByTestId('sidebar-bot-tina');
@@ -1528,5 +1605,176 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     } finally {
       delete window.tina;
     }
+  });
+
+  it('restores New Bot entry in LeftSidebar and ⌘K Command Palette and opens the Bot creation dialog', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const left = await screen.findByTestId('left-sidebar');
+    const newBotBtn = within(left).getByTestId('sidebar-new-bot-btn');
+    expect(newBotBtn).toHaveTextContent('New Bot');
+
+    // 1. Clicking LeftSidebar "New Bot" opens BotEditorModal and creates a specialist Bot
+    await user.click(newBotBtn);
+    expect(await screen.findByText('New Specialist Bot')).toBeInTheDocument();
+
+    await user.type(screen.getByPlaceholderText('e.g. Builder, Reviewer'), 'Reviewer');
+    await user.click(screen.getByRole('button', { name: 'Create Bot' }));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'bots.create' &&
+            (c.params as { name: string; slug: string }).name === 'Reviewer' &&
+            (c.params as { slug: string }).slug === 'reviewer',
+        ),
+      ).toBe(true);
+      expect(within(left).getByTestId('sidebar-bot-reviewer')).toBeInTheDocument();
+    });
+
+    // 2. Opening ⌘K Command Palette includes "New Bot" item and opens BotEditorModal
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const palette = await screen.findByTestId('command-palette');
+    const paletteNewBot = within(palette).getByTestId('command-palette-new-bot');
+    expect(paletteNewBot).toHaveTextContent('New Bot');
+
+    await user.click(paletteNewBot);
+    await waitFor(() => {
+      expect(screen.queryByTestId('command-palette')).not.toBeInTheDocument();
+      expect(screen.getByText('New Specialist Bot')).toBeInTheDocument();
+    });
+  });
+
+  it('never falls back to archived sessions on delete/boot, auto-creates a fresh active session when active sessions are deleted, and offers New session from here on archived sessions', async () => {
+    const user = userEvent.setup();
+    const { client, calls, sessions } = createMockDaemonClient();
+
+    // Put a newer-timestamped archived session FIRST in the list to prove initial load & delete never pick it
+    sessions.unshift({
+      id: 'sess_archived_old',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      projectId: 'proj_1',
+      kind: 'bot_main',
+      title: 'Tina · Archived History',
+      harnessId: 'mock',
+      modelId: 'mock-pro',
+      thinkingLevel: 'medium',
+      worktreePath: '/workspace/tina',
+      branchName: 'main',
+      jsonlPath: '/data/transcripts/sess_archived_old.jsonl',
+      parentSessionId: null,
+      forkFromTurnId: null,
+      externalSessionId: null,
+      status: 'archived',
+      archivedAt: '2026-12-31T05:00:00.000Z',
+      createdAt: '2026-12-31T03:00:00.000Z',
+      updatedAt: '2026-12-31T05:00:00.000Z',
+      lastActivityAt: '2026-12-31T05:00:00.000Z',
+    });
+
+    // Also add an archived-only session for Builder to test ⌘K bot switching fallback
+    sessions.push({
+      id: 'sess_builder_archived',
+      botId: 'bot_builder',
+      itemId: null,
+      projectId: 'proj_1',
+      kind: 'bot_main',
+      title: 'Builder · Archived Only',
+      harnessId: 'dsh',
+      modelId: 'provider/beta-model',
+      thinkingLevel: 'high',
+      worktreePath: '/workspace/tina',
+      branchName: 'main',
+      jsonlPath: '/data/transcripts/sess_builder_archived.jsonl',
+      parentSessionId: null,
+      forkFromTurnId: null,
+      externalSessionId: null,
+      status: 'archived',
+      archivedAt: '2026-12-31T05:00:00.000Z',
+      createdAt: '2026-12-31T03:00:00.000Z',
+      updatedAt: '2026-12-31T05:00:00.000Z',
+      lastActivityAt: '2026-12-31T05:00:00.000Z',
+    });
+
+    render(<App client={client} />);
+
+    const left = await screen.findByTestId('left-sidebar');
+    const center = screen.getByTestId('center-chat-pane');
+
+    // 1. Initial load always picks non-archived active session, never the archived session
+    await waitFor(() => {
+      expect(within(center).getByRole('heading', { name: 'Tina · Main' })).toBeInTheDocument();
+      expect(within(center).queryByTestId('archived-session-banner')).not.toBeInTheDocument();
+      expect(within(center).getByLabelText('Message composer')).toBeInTheDocument();
+    });
+
+    // 2. Deleting Tina's last active session auto-creates & selects a fresh active session (never stuck on archived)
+    const deleteActiveBtn = within(left).getByRole('button', {
+      name: 'Delete session Tina · Main',
+    });
+    await user.click(deleteActiveBtn);
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sessions.delete' &&
+            (c.params as { sessionId: string }).sessionId === 'sess_main',
+        ),
+      ).toBe(true);
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sessions.create' &&
+            (c.params as { botId: string }).botId === TINA_SYSTEM_BOT_ID,
+        ),
+      ).toBe(true);
+      expect(
+        within(center).getByRole('heading', { name: 'Tina · New session' }),
+      ).toBeInTheDocument();
+      expect(within(center).queryByTestId('archived-session-banner')).not.toBeInTheDocument();
+      expect(within(center).getByLabelText('Message composer')).toBeInTheDocument();
+    });
+
+    // 3. Proactively clicking an archived session shows clear read-only banner + "New session from here" CTA
+    await user.click(within(left).getByRole('button', { name: 'Tina · Archived History' }));
+
+    const archivedBanner = await within(center).findByTestId('archived-session-banner');
+    expect(archivedBanner).toHaveTextContent('Archived session');
+    expect(within(center).getByTestId('archived-session-readonly-footer')).toBeInTheDocument();
+    expect(within(center).queryByLabelText('Message composer')).not.toBeInTheDocument();
+
+    const createCallsBefore = calls.filter((c) => c.method === 'sessions.create').length;
+    await user.click(within(archivedBanner).getByTestId('new-session-from-archived-btn'));
+
+    await waitFor(() => {
+      const createCallsAfter = calls.filter((c) => c.method === 'sessions.create');
+      expect(createCallsAfter.length).toBe(createCallsBefore + 1);
+      expect(within(center).queryByTestId('archived-session-banner')).not.toBeInTheDocument();
+      expect(within(center).getByLabelText('Message composer')).toBeInTheDocument();
+    });
+
+    // 4. Switching to a Bot via ⌘K that only has archived sessions auto-creates a fresh active session
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const palette = await screen.findByTestId('command-palette');
+    await user.click(within(palette).getByText('Builder'));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sessions.create' &&
+            (c.params as { botId: string }).botId === 'bot_builder',
+        ),
+      ).toBe(true);
+      expect(
+        within(center).getByRole('heading', { name: 'Builder · New session' }),
+      ).toBeInTheDocument();
+      expect(within(center).queryByTestId('archived-session-banner')).not.toBeInTheDocument();
+    });
   });
 });

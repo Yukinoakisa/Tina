@@ -134,8 +134,8 @@ export class TinaDaemon {
       .register('sessions.update', (params) => ({
         session: store.updateSession(params),
       }))
-      .register('sessions.delete', (params) => ({
-        deleted: store.deleteSession(params.sessionId),
+      .register('sessions.delete', async (params) => ({
+        deleted: await controlPlane.deleteSession(params.sessionId),
       }))
       .register('sessions.send', (params) => controlPlane.sendMessage(params))
       .register('sessions.dispatch', (params) => controlPlane.dispatchSession(params))

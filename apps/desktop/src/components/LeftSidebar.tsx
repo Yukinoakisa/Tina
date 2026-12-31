@@ -287,17 +287,15 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                                 title="Needs you"
                               />
                             )}
-                            {botSessions.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => void deleteSession(session.id)}
-                                title="Delete session"
-                                aria-label={`Delete session ${session.title || session.id}`}
-                                className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
-                              >
-                                <Trash2 size={13} strokeWidth={1.5} />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => void deleteSession(session.id)}
+                              title="Delete session"
+                              aria-label={`Delete session ${session.title || session.id}`}
+                              className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
+                            >
+                              <Trash2 size={13} strokeWidth={1.5} />
+                            </button>
                           </div>
                         </div>
                       );
@@ -309,6 +307,20 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
           );
         })}
       </nav>
+
+      {/* Quiet New Bot entry below Bot list, above Settings */}
+      <div className="px-2 pb-1.5 pt-1 shrink-0">
+        <button
+          type="button"
+          data-testid="sidebar-new-bot-btn"
+          onClick={() => onOpenBotEditor(null)}
+          aria-label="New Bot"
+          className="flex h-8 w-full items-center gap-2 rounded-sm px-2.5 text-[13px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+        >
+          <Plus size={15} strokeWidth={1.5} />
+          <span>New Bot</span>
+        </button>
+      </div>
 
       {/* Inset hairline + quiet bottom Settings entry */}
       <div className="tina-inset-divider" />

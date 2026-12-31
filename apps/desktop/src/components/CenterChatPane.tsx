@@ -11,6 +11,7 @@ import {
 import { Popover } from '@base-ui/react/popover';
 import {
   AlertCircle,
+  Archive,
   ArrowUp,
   BookmarkPlus,
   Brain,
@@ -115,6 +116,7 @@ export function CenterChatPane() {
     turnsBySessionId,
     streamingBySessionId,
     harnesses,
+    createSession,
     sendMessage,
     stopSession,
     forkSession,
@@ -145,6 +147,7 @@ export function CenterChatPane() {
   const streaming = activeSession ? streamingBySessionId[activeSession.id] : undefined;
   const isStreaming =
     Boolean(streaming?.active) || activeSession?.status === 'streaming';
+  const isArchived = activeSession?.status === 'archived';
 
   // Auto-grow composer textarea up to 200px
   useEffect(() => {
@@ -313,20 +316,20 @@ export function CenterChatPane() {
   };
 
   const handleDragEnter = (e: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(e.dataTransfer)) return;
+    if (isArchived || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
     setIsDraggingFiles(true);
   };
 
   const handleDragOver = (e: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(e.dataTransfer)) return;
+    if (isArchived || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
   };
 
   const handleDragLeave = (e: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(e.dataTransfer)) return;
+    if (isArchived || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -335,7 +338,7 @@ export function CenterChatPane() {
   };
 
   const handleDrop = (e: DragEvent<HTMLElement>) => {
-    if (!hasDraggedFiles(e.dataTransfer)) return;
+    if (isArchived || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsDraggingFiles(false);
@@ -421,7 +424,7 @@ export function CenterChatPane() {
   };
 
   const handleSend = async () => {
-    if (!activeSession || isStreaming) return;
+    if (!activeSession || isStreaming || isArchived) return;
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -609,8 +612,40 @@ export function CenterChatPane() {
           <h1 className="truncate text-[13.5px] font-medium tracking-tight text-ink">
             {activeSession?.title ?? 'Workspace'}
           </h1>
+          {isArchived && (
+            <span className="shrink-0 rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[11px] font-normal text-ink-muted">
+              Archived
+            </span>
+          )}
         </div>
       </header>
+
+      {/* Clear read-only notice & quick New Session CTA when browsing an archived session */}
+      {isArchived && activeSession && (
+        <div
+          data-testid="archived-session-banner"
+          role="status"
+          className="shrink-0 px-6 pb-2"
+        >
+          <div className="mx-auto flex max-w-[var(--chat-max-w)] items-center justify-between gap-3 rounded-md bg-[var(--bg-surface-soft)] px-3.5 py-2 text-[12.5px] text-ink-secondary">
+            <div className="flex min-w-0 items-center gap-2">
+              <Archive size={14} strokeWidth={1.5} className="shrink-0 text-ink-muted" />
+              <span className="truncate">
+                Archived session · Read-only history
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="new-session-from-archived-btn"
+              onClick={() => void createSession(activeSession.botId)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
+            >
+              <Plus size={13} strokeWidth={1.75} />
+              <span>New session from here</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Pure Conversation Stream (max 720px centered) */}
       <div
@@ -741,15 +776,17 @@ export function CenterChatPane() {
                         <GitBranch size={13} strokeWidth={1.5} />
                         <span>Fork</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void rewindSession(activeSession.id, turn.turnId)}
-                        title="Rewind to this turn"
-                        className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
-                      >
-                        <RotateCcw size={13} strokeWidth={1.5} />
-                        <span>Rewind</span>
-                      </button>
+                      {!isArchived && (
+                        <button
+                          type="button"
+                          onClick={() => void rewindSession(activeSession.id, turn.turnId)}
+                          title="Rewind to this turn"
+                          className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
+                        >
+                          <RotateCcw size={13} strokeWidth={1.5} />
+                          <span>Rewind</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -892,10 +929,30 @@ export function CenterChatPane() {
         </div>
       </div>
 
-      {/* Mainstream Rounded Bottom Composer (max 720px centered) */}
+      {/* Mainstream Rounded Bottom Composer or Read-Only Archived Footer (max 720px centered) */}
       <div className="shrink-0 px-6 pb-4 pt-1">
         <div className="mx-auto max-w-[var(--chat-max-w)] space-y-1.5">
-          {selectedItem && (
+          {isArchived && activeSession ? (
+            <div
+              data-testid="archived-session-readonly-footer"
+              className="flex items-center justify-between gap-3 rounded-[14px] bg-[var(--bg-surface-soft)] px-4 py-3 text-[12.5px] text-ink-muted"
+            >
+              <span>
+                This archived session is read-only. Start a fresh session to keep chatting with{' '}
+                {activeBot?.name ?? 'Tina'}.
+              </span>
+              <button
+                type="button"
+                onClick={() => void createSession(activeSession.botId)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-sm bg-surface px-2.5 py-1 text-[12px] font-medium text-ink shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors"
+              >
+                <Plus size={13} strokeWidth={1.75} />
+                <span>New session</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {selectedItem && (
             <div className="flex items-center justify-between px-2 text-[11.5px] text-ink-muted">
               <span className="flex items-center gap-1.5 truncate">
                 <Link2 size={12} strokeWidth={1.5} className="text-accent shrink-0" />
@@ -1192,6 +1249,8 @@ export function CenterChatPane() {
               )}
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     </main>

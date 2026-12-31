@@ -162,6 +162,7 @@ export interface TinaStoreValue {
   // RPC Actions
   refreshAll: () => Promise<void>;
   refreshUsageAndAutomation: () => Promise<void>;
+  selectBot: (botId: string) => Promise<Session>;
   createSession: (botId: string, title?: string) => Promise<Session>;
   deleteSession: (sessionId: string) => Promise<void>;
   sendMessage: (params: {
@@ -356,6 +357,26 @@ function previewTabKey(target: PreviewTarget): string {
   }
 }
 
+export function findLatestActiveSessionForBot(
+  sessionList: readonly Session[],
+  botId: string,
+): Session | null {
+  const active = sessionList.filter(
+    (s) =>
+      s.botId === botId &&
+      s.status !== 'archived' &&
+      !(s.kind === 'item_primary' && s.botId === TINA_SYSTEM_BOT_ID),
+  );
+  if (active.length === 0) return null;
+  active.sort((a, b) => {
+    const aIsItemPrimary = a.kind === 'item_primary' ? 1 : 0;
+    const bIsItemPrimary = b.kind === 'item_primary' ? 1 : 0;
+    if (aIsItemPrimary !== bIsItemPrimary) return aIsItemPrimary - bIsItemPrimary;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+  return active[0] ?? null;
+}
+
 export function resolvePreferredHarnessAndModel(
   harnesses: readonly HarnessDescriptor[],
   preferredHarnessId?: HarnessId | null,
@@ -457,6 +478,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
   const [activePreviewTabId, setActivePreviewTabId] = useState<string | null>(null);
+
+  const sessionsRef = useRef<Session[]>(sessions);
+  sessionsRef.current = sessions;
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -569,14 +595,12 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
       let nextSessions = sessionsRes.sessions;
       const tinaBot = botsRes.bots.find((b) => b.id === TINA_SYSTEM_BOT_ID);
-      // Ensure Tina always has a primary workspace chat session ready on first boot.
-      const hasMainSession = nextSessions.some(
-        (s) =>
-          s.botId === TINA_SYSTEM_BOT_ID &&
-          s.kind !== 'item_primary' &&
-          s.status !== 'archived',
+      // Ensure Tina always has a primary non-archived workspace chat session ready on first boot.
+      const existingTinaActive = findLatestActiveSessionForBot(
+        nextSessions,
+        TINA_SYSTEM_BOT_ID,
       );
-      if (!hasMainSession) {
+      if (!existingTinaActive) {
         const resolved = resolvePreferredHarnessAndModel(
           harnessesRes.harnesses,
           tinaBot?.defaultHarnessId,
@@ -593,14 +617,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       }
 
       const preferredMain =
-        nextSessions.find(
-          (s) =>
-            s.botId === TINA_SYSTEM_BOT_ID &&
-            s.kind !== 'item_primary' &&
-            s.status !== 'archived',
-        ) ??
+        findLatestActiveSessionForBot(nextSessions, TINA_SYSTEM_BOT_ID) ??
+        nextSessions.find((s) => s.status !== 'archived' && s.kind !== 'item_primary') ??
         nextSessions.find((s) => s.status !== 'archived') ??
-        nextSessions[0];
+        null;
 
       if (preferredMain && harnessesRes.harnesses.length > 0) {
         const resolved = resolvePreferredHarnessAndModel(
@@ -636,6 +656,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       }
 
       setSessions(nextSessions);
+      sessionsRef.current = nextSessions;
       setActiveSessionId((curr) => {
         if (curr && nextSessions.some((s) => s.id === curr && s.status !== 'archived')) {
           return curr;
@@ -1057,7 +1078,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         harnessId: resolved.harnessId,
         modelId: resolved.modelId,
       });
-      setSessions((prev) => [res.session, ...prev]);
+      setSessions((prev) => {
+        const next = prev.some((s) => s.id === res.session.id)
+          ? prev
+          : [res.session, ...prev];
+        sessionsRef.current = next;
+        return next;
+      });
+      activeSessionIdRef.current = res.session.id;
       setActiveSessionId(res.session.id);
       setTurnsBySessionId((prev) => ({ ...prev, [res.session.id]: [] }));
       return res.session;
@@ -1065,18 +1093,76 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [bots, client, harnesses],
   );
 
+  const selectBot = useCallback(
+    async (botId: string): Promise<Session> => {
+      const existing = findLatestActiveSessionForBot(sessionsRef.current, botId);
+      if (existing) {
+        activeSessionIdRef.current = existing.id;
+        setActiveSessionId(existing.id);
+        return existing;
+      }
+      return createSession(botId);
+    },
+    [createSession],
+  );
+
   const deleteSession = useCallback(
     async (sessionId: string): Promise<void> => {
+      const target = sessionsRef.current.find((s) => s.id === sessionId) ?? null;
+      const wasActive = activeSessionIdRef.current === sessionId;
+
       await client.call('sessions.delete', { sessionId });
-      setSessions((prev) => {
-        const next = prev.filter((s) => s.id !== sessionId);
-        setActiveSessionId((curr) =>
-          curr === sessionId ? next[0]?.id ?? null : curr,
-        );
-        return next;
+
+      setStreamingBySessionId((prev) => {
+        if (!prev[sessionId]) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
       });
+      setTurnsBySessionId((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+
+      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      sessionsRef.current = remaining;
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+
+      const targetBotId = target?.botId ?? TINA_SYSTEM_BOT_ID;
+      const nextActiveForBot = findLatestActiveSessionForBot(remaining, targetBotId);
+      const deletedNonArchived = target !== null && target.status !== 'archived';
+
+      if (
+        !nextActiveForBot &&
+        (deletedNonArchived || wasActive || targetBotId === TINA_SYSTEM_BOT_ID)
+      ) {
+        await createSession(targetBotId);
+        return;
+      }
+
+      if (wasActive) {
+        if (nextActiveForBot) {
+          activeSessionIdRef.current = nextActiveForBot.id;
+          setActiveSessionId(nextActiveForBot.id);
+        } else {
+          const fallbackActive =
+            findLatestActiveSessionForBot(remaining, TINA_SYSTEM_BOT_ID) ??
+            remaining.find(
+              (s) => s.status !== 'archived' && s.kind !== 'item_primary',
+            ) ??
+            null;
+          if (fallbackActive) {
+            activeSessionIdRef.current = fallbackActive.id;
+            setActiveSessionId(fallbackActive.id);
+          } else {
+            await createSession(TINA_SYSTEM_BOT_ID);
+          }
+        }
+      }
     },
-    [client],
+    [client, createSession],
   );
 
   const sendMessage = useCallback(
@@ -1430,9 +1516,25 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     async (botId: string) => {
       await client.call('bots.delete', { botId });
       setBots((prev) => prev.filter((b) => b.id !== botId));
+      const remaining = sessionsRef.current.filter((s) => s.botId !== botId);
+      sessionsRef.current = remaining;
+      setSessions((prev) => prev.filter((s) => s.botId !== botId));
+
+      const activeStillExists = remaining.some(
+        (s) => s.id === activeSessionIdRef.current,
+      );
+      if (!activeStillExists) {
+        const nextTina = findLatestActiveSessionForBot(remaining, TINA_SYSTEM_BOT_ID);
+        if (nextTina) {
+          activeSessionIdRef.current = nextTina.id;
+          setActiveSessionId(nextTina.id);
+        } else {
+          await createSession(TINA_SYSTEM_BOT_ID);
+        }
+      }
       notify('Deleted Bot', 'info');
     },
-    [client, notify],
+    [client, createSession, notify],
   );
 
   const createItem = useCallback(
@@ -1816,6 +1918,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     readPreviewDiff,
     refreshAll,
     refreshUsageAndAutomation,
+    selectBot,
     createSession,
     deleteSession,
     sendMessage,
