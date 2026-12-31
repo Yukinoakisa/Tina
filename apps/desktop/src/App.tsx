@@ -114,8 +114,11 @@ function WorkbenchShell() {
   };
 
   return (
-    <div className="relative flex h-screen w-screen overflow-hidden bg-canvas text-ink text-[13px]">
-      <Group orientation="horizontal" className="h-full w-full">
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink text-[13px]">
+      <Group
+        orientation="horizontal"
+        className="h-full min-h-0 w-full min-w-0 flex-1 overflow-hidden"
+      >
         {/* Left Pane: Bots + Sessions + quiet bottom Settings */}
         {!sidebarCollapsed && (
           <>
@@ -124,7 +127,8 @@ function WorkbenchShell() {
               defaultSize={240}
               minSize={200}
               maxSize={320}
-              className="h-full"
+              className="h-full min-h-0 min-w-0 overflow-hidden"
+              style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
             >
               <LeftSidebar onOpenBotEditor={handleOpenBotEditor} />
             </Panel>
@@ -136,7 +140,8 @@ function WorkbenchShell() {
         <Panel
           id="tina-center-chat"
           minSize={340}
-          className="h-full min-w-0"
+          className="h-full min-h-0 min-w-0 overflow-hidden"
+          style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
         >
           <CenterChatPane />
         </Panel>
@@ -150,7 +155,8 @@ function WorkbenchShell() {
               defaultSize={480}
               minSize={300}
               maxSize={720}
-              className="h-full"
+              className="h-full min-h-0 min-w-0 overflow-hidden"
+              style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
             >
               <AnimatePresence mode="wait">
                 <motion.div
@@ -159,7 +165,7 @@ function WorkbenchShell() {
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: 16 }}
                   transition={{ duration: 0.16, ease: 'easeOut' }}
-                  className="h-full w-full"
+                  className="h-full min-h-0 w-full min-w-0 overflow-hidden"
                 >
                   <PreviewSplitPane />
                 </motion.div>
@@ -176,7 +182,8 @@ function WorkbenchShell() {
           defaultSize={324}
           minSize={260}
           maxSize={460}
-          className="h-full"
+          className="h-full min-h-0 min-w-0 overflow-hidden"
+          style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
         >
           <RightItemsPane />
         </Panel>

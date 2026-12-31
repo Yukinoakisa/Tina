@@ -1819,16 +1819,91 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             }
             break;
 
+          case 'bot.created':
+            setBots((prev) =>
+              prev.some((b) => b.id === ev.bot.id)
+                ? prev.map((b) => (b.id === ev.bot.id ? ev.bot : b))
+                : [...prev, ev.bot],
+            );
+            break;
+
+          case 'bot.updated':
+            setBots((prev) =>
+              prev.some((b) => b.id === ev.bot.id)
+                ? prev.map((b) => (b.id === ev.bot.id ? ev.bot : b))
+                : [...prev, ev.bot],
+            );
+            break;
+
+          case 'bot.deleted': {
+            const removedSessionIds = new Set(
+              sessionsRef.current
+                .filter((s) => s.botId === ev.botId)
+                .map((s) => s.id),
+            );
+            setBots((prev) => prev.filter((b) => b.id !== ev.botId));
+            const remaining = sessionsRef.current.filter((s) => s.botId !== ev.botId);
+            sessionsRef.current = remaining;
+            setSessions((prev) => prev.filter((s) => s.botId !== ev.botId));
+            if (removedSessionIds.size > 0) {
+              setStreamingBySessionId((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const sid of removedSessionIds) {
+                  if (sid in next) {
+                    delete next[sid];
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+              setQueueBySessionId((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const sid of removedSessionIds) {
+                  if (sid in next) {
+                    delete next[sid];
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
+            if (
+              activeSessionIdRef.current &&
+              removedSessionIds.has(activeSessionIdRef.current)
+            ) {
+              const nextTina = findLatestActiveSessionForBot(
+                remaining,
+                TINA_SYSTEM_BOT_ID,
+              );
+              if (nextTina) {
+                activeSessionIdRef.current = nextTina.id;
+                setActiveSessionId(nextTina.id);
+              }
+            }
+            break;
+          }
+
           case 'item.created':
             setItems((prev) =>
-              prev.some((i) => i.id === ev.item.id) ? prev : [ev.item, ...prev],
+              prev.some((i) => i.id === ev.item.id)
+                ? prev.map((i) => (i.id === ev.item.id ? ev.item : i))
+                : [ev.item, ...prev],
             );
             break;
 
           case 'item.updated':
             setItems((prev) =>
-              prev.map((i) => (i.id === ev.item.id ? ev.item : i)),
+              prev.some((i) => i.id === ev.item.id)
+                ? prev.map((i) => (i.id === ev.item.id ? ev.item : i))
+                : [ev.item, ...prev],
             );
+            break;
+
+          case 'item.deleted':
+            setItems((prev) => prev.filter((i) => i.id !== ev.itemId));
+            setSelectedItemId((curr) => (curr === ev.itemId ? null : curr));
             break;
 
           case 'item.message_synced':
@@ -2683,7 +2758,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const createBot = useCallback(
     async (params: Parameters<TinaStoreValue['createBot']>[0]) => {
       const res = await client.call('bots.create', params);
-      setBots((prev) => [...prev, res.bot]);
+      setBots((prev) =>
+        prev.some((b) => b.id === res.bot.id)
+          ? prev.map((b) => (b.id === res.bot.id ? res.bot : b))
+          : [...prev, res.bot],
+      );
       notify(`Created Bot ${res.bot.name}`, 'success');
       return res.bot;
     },

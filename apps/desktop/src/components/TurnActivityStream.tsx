@@ -99,26 +99,26 @@ function ToolDetailBody({
     <div
       data-testid={`tool-call-detail-${tool.toolCallId}`}
       data-tool-status={tool.status ?? (tool.ok === false ? 'error' : 'completed')}
-      className={`space-y-2 font-mono ${
+      className={`min-w-0 max-w-full space-y-2 font-mono ${
         compact ? 'text-[11px]' : 'text-[11.5px]'
       }`}
     >
       {inputDetail && (
-        <div className="space-y-0.5">
+        <div className="min-w-0 max-w-full space-y-0.5">
           <div className="text-[10px] font-sans font-medium uppercase tracking-wide text-ink-muted">
             Input
           </div>
-          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
+          <pre className="max-h-40 max-w-full overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
             {inputDetail}
           </pre>
         </div>
       )}
       {outputDetail && (
-        <div className="space-y-0.5">
+        <div className="min-w-0 max-w-full space-y-0.5">
           <div className="text-[10px] font-sans font-medium uppercase tracking-wide text-ink-muted">
             Output
           </div>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
+          <pre className="max-h-48 max-w-full overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xs bg-[var(--bg-canvas)]/75 p-2 text-ink-secondary">
             {outputDetail}
           </pre>
         </div>
@@ -172,18 +172,18 @@ function MultiToolSubItem({
     <div
       data-testid={`tool-call-card-${tool.toolCallId}`}
       data-tool-status={status}
-      className="rounded-md bg-[var(--bg-surface-soft)] overflow-hidden transition-colors"
+      className="w-full max-w-full min-w-0 rounded-md bg-[var(--bg-surface-soft)] overflow-hidden transition-colors"
     >
       <button
         type="button"
         disabled={!hasDetails}
         aria-expanded={hasDetails ? expanded : undefined}
         onClick={() => hasDetails && onToggle()}
-        className={`flex w-full items-center justify-between gap-2 text-left transition-colors ${
+        className={`flex w-full max-w-full min-w-0 overflow-hidden items-center justify-between gap-2 text-left transition-colors ${
           hasDetails ? 'hover:bg-[var(--bg-hover)] cursor-pointer' : 'cursor-default'
         } ${compact ? 'px-2.5 py-1.5 text-[11.5px]' : 'px-3 py-1.5 text-[12px]'}`}
       >
-        <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           {isRunning ? (
             <Loader2
               size={12}
@@ -238,7 +238,7 @@ function MultiToolSubItem({
 
       {expanded && hasDetails && (
         <div
-          className={`border-t border-[var(--border-subtle)] ${
+          className={`min-w-0 max-w-full overflow-hidden border-t border-[var(--border-subtle)] ${
             compact ? 'px-2.5 py-2' : 'px-3 py-2'
           }`}
         >
@@ -302,62 +302,65 @@ function ThinkingStepRow({
 
   const labelContent = (
     <>
-      {hasContent ? (
-        <ChevronRight
-          size={12}
-          strokeWidth={1.75}
-          className={`shrink-0 text-ink-muted transition-transform ${
-            expanded ? 'rotate-90' : ''
-          }`}
-        />
-      ) : (
-        <ChevronRight
-          size={12}
-          strokeWidth={1.75}
-          className="shrink-0 text-ink-muted/40"
-        />
-      )}
-      {isRunning ? (
-        <span
-          aria-hidden="true"
-          className="h-1.5 w-1.5 shrink-0 rounded-full bg-running animate-pulse"
-        />
-      ) : (
-        <Brain
-          size={compact ? 11.5 : 12.5}
-          strokeWidth={1.5}
-          className="shrink-0 text-ink-muted"
-        />
-      )}
-      <span className="truncate font-medium">
-        {isRunning ? '正在思考…' : '思考'}
+      <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        {isRunning ? (
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-running animate-pulse"
+          />
+        ) : (
+          <Brain
+            size={compact ? 11.5 : 12.5}
+            strokeWidth={1.5}
+            className="shrink-0 text-ink-muted"
+          />
+        )}
+        <span className="flex-1 min-w-0 truncate text-left font-medium">
+          {isRunning ? '正在思考…' : '思考'}
+        </span>
       </span>
-      {durationMs !== undefined && (
-        <>
-          {isRunning ? (
-            <span className="sr-only"> </span>
-          ) : (
-            <span className="shrink-0 text-ink-muted">{' · '}</span>
+
+      <span className="flex shrink-0 items-center gap-1">
+        <span className="inline-flex shrink-0 items-center">
+          {durationMs !== undefined && (
+            <>
+              {isRunning ? (
+                <span className="sr-only"> </span>
+              ) : null}
+              <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                {isRunning
+                  ? formatDurationSeconds(durationMs)
+                  : ` · ${formatDurationSeconds(durationMs)}`}
+              </span>
+            </>
           )}
-          <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
-            {formatDurationSeconds(durationMs)}
-          </span>
-        </>
-      )}
-      {hasTokens && !hasContent && (
-        <>
-          <span className="shrink-0 text-ink-muted">{' · '}</span>
-          <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
-            {`${step.thinkingTokens} tokens`}
-          </span>
-        </>
-      )}
-      {isInterrupted && (
-        <>
-          <span className="shrink-0 text-ink-muted">{' · '}</span>
-          <span className="shrink-0 text-[11px] text-ink-muted">已中断</span>
-        </>
-      )}
+          {hasTokens && !hasContent && (
+            <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+              {` · ${step.thinkingTokens} tokens`}
+            </span>
+          )}
+          {isInterrupted && (
+            <span className="shrink-0 text-[11px] text-ink-muted">
+              {' · 已中断'}
+            </span>
+          )}
+        </span>
+        {hasContent ? (
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className={`shrink-0 text-ink-muted transition-transform ${
+              expanded ? 'rotate-90' : ''
+            }`}
+          />
+        ) : (
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className="shrink-0 text-ink-muted/40"
+          />
+        )}
+      </span>
     </>
   );
 
@@ -367,7 +370,7 @@ function ThinkingStepRow({
       data-step-key={stepKey}
       data-step-kind="thinking"
       data-step-status={step.status}
-      className="flex flex-col items-start gap-1"
+      className="flex w-full max-w-full min-w-0 flex-col items-start gap-1 overflow-hidden"
     >
       {hasContent ? (
         <button
@@ -375,14 +378,14 @@ function ThinkingStepRow({
           data-testid={`step-toggle-${step.id}`}
           aria-expanded={expanded}
           onClick={onToggle}
-          className={`inline-flex max-w-full items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors cursor-pointer ${rowSizeClass}`}
+          className={`flex w-full max-w-full min-w-0 overflow-hidden items-center justify-between gap-2 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors cursor-pointer ${rowSizeClass}`}
         >
           {labelContent}
         </button>
       ) : (
         <div
           data-testid={`step-row-${step.id}`}
-          className={`inline-flex max-w-full items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] text-ink-muted ${rowSizeClass}`}
+          className={`flex w-full max-w-full min-w-0 overflow-hidden items-center justify-between gap-2 rounded-sm bg-[var(--bg-surface-soft)] text-ink-muted ${rowSizeClass}`}
         >
           {labelContent}
         </div>
@@ -392,7 +395,7 @@ function ThinkingStepRow({
         <div
           ref={contentRef}
           data-testid={`step-detail-${step.id}`}
-          className={`w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--bg-surface-soft)] leading-relaxed text-ink-secondary ${
+          className={`w-full max-w-full min-w-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md bg-[var(--bg-surface-soft)] leading-relaxed text-ink-secondary ${
             compact
               ? 'max-h-36 px-2.5 py-2 text-[11.5px]'
               : 'max-h-52 px-3.5 py-2.5 text-[12.5px]'
@@ -464,104 +467,107 @@ function ToolsStepRow({
       data-step-key={stepKey}
       data-step-kind="tools"
       data-step-status={step.status}
-      className="flex flex-col items-start gap-1"
+      className="flex w-full max-w-full min-w-0 flex-col items-start gap-1 overflow-hidden"
     >
       <button
         type="button"
         data-testid={`step-toggle-${step.id}`}
         aria-expanded={expanded}
         onClick={onToggle}
-        className={`inline-flex max-w-full items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors cursor-pointer ${rowSizeClass}`}
+        className={`flex w-full max-w-full min-w-0 overflow-hidden items-center justify-between gap-2 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors cursor-pointer ${rowSizeClass}`}
       >
-        <ChevronRight
-          size={12}
-          strokeWidth={1.75}
-          className={`shrink-0 text-ink-muted transition-transform ${
-            expanded ? 'rotate-90' : ''
-          }`}
-        />
-        {isRunning ? (
-          <Loader2
-            size={compact ? 11.5 : 12.5}
-            strokeWidth={1.75}
-            className="shrink-0 animate-spin text-running"
-          />
-        ) : failedCount > 0 ? (
-          <XCircle
-            size={compact ? 11.5 : 12.5}
-            strokeWidth={1.75}
-            className="shrink-0 text-danger"
-          />
-        ) : isInterrupted ? (
-          <CircleSlash
-            size={compact ? 11.5 : 12.5}
-            strokeWidth={1.75}
-            className="shrink-0 text-needs-you"
-          />
-        ) : (
-          <Wrench
-            size={compact ? 11.5 : 12.5}
-            strokeWidth={1.5}
-            className="shrink-0 text-ink-muted"
-          />
-        )}
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          {isRunning ? (
+            <Loader2
+              size={compact ? 11.5 : 12.5}
+              strokeWidth={1.75}
+              className="shrink-0 animate-spin text-running"
+            />
+          ) : failedCount > 0 ? (
+            <XCircle
+              size={compact ? 11.5 : 12.5}
+              strokeWidth={1.75}
+              className="shrink-0 text-danger"
+            />
+          ) : isInterrupted ? (
+            <CircleSlash
+              size={compact ? 11.5 : 12.5}
+              strokeWidth={1.75}
+              className="shrink-0 text-needs-you"
+            />
+          ) : (
+            <Wrench
+              size={compact ? 11.5 : 12.5}
+              strokeWidth={1.5}
+              className="shrink-0 text-ink-muted"
+            />
+          )}
 
-        <span className="shrink-0 font-medium">工具调用</span>
-        <span className="shrink-0 text-ink-muted">{' · '}</span>
-
-        {singleTool ? (
-          <>
-            <span className="shrink-0 font-mono font-medium text-ink">
-              {singleTool.toolName}
-            </span>
-            {singleTool.inputSummary && (
+          <span className="flex-1 min-w-0 truncate text-left">
+            <span className="font-medium">工具调用</span>
+            <span className="text-ink-muted">{' · '}</span>
+            {singleTool ? (
               <>
-                <span className="sr-only"> </span>
-                <span className="min-w-0 truncate font-mono text-[11px] text-ink-muted">
-                  {singleTool.inputSummary}
+                <span className="font-mono font-medium text-ink">
+                  {singleTool.toolName}
                 </span>
+                {singleTool.inputSummary && (
+                  <>
+                    <span className="sr-only"> </span>
+                    <span className="ml-1 font-mono text-[11px] text-ink-muted">
+                      {singleTool.inputSummary}
+                    </span>
+                  </>
+                )}
               </>
-            )}
-            {failedCount > 0 && (
-              <span className="shrink-0 text-danger">{' · 失败'}</span>
-            )}
-          </>
-        ) : (
-          <>
-            {runningTool ? (
+            ) : runningTool ? (
               <>
-                <span className="shrink-0 font-mono font-medium text-ink">
+                <span className="font-mono font-medium text-ink">
                   {runningTool.toolName}
                 </span>
-                <span className="shrink-0 text-ink-muted">
+                <span className="text-ink-muted">
                   {` (${count} 个工具)`}
                 </span>
               </>
             ) : (
-              <span className="shrink-0">{`${count} 个工具`}</span>
+              <span>{`${count} 个工具`}</span>
             )}
-            {failedCount > 0 && (
+          </span>
+        </span>
+
+        <span className="flex shrink-0 items-center gap-1">
+          <span className="inline-flex shrink-0 items-center">
+            {singleTool && failedCount > 0 && (
+              <span className="shrink-0 text-danger">{' · 失败'}</span>
+            )}
+            {!singleTool && failedCount > 0 && (
               <span className="shrink-0 text-danger">{` · ${failedCount} 失败`}</span>
             )}
-          </>
-        )}
-
-        {isInterrupted && (
-          <span className="shrink-0 text-[11px] font-medium text-needs-you">
-            {' · 已中断'}
+            {isInterrupted && (
+              <span className="shrink-0 text-[11px] font-medium text-needs-you">
+                {' · 已中断'}
+              </span>
+            )}
+            {durationMs !== undefined && (
+              <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                {` · ${formatDurationSeconds(durationMs)}`}
+              </span>
+            )}
           </span>
-        )}
-        {durationMs !== undefined && (
-          <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
-            {` · ${formatDurationSeconds(durationMs)}`}
-          </span>
-        )}
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className={`shrink-0 text-ink-muted transition-transform ${
+              expanded ? 'rotate-90' : ''
+            }`}
+          />
+        </span>
       </button>
 
       {expanded && singleTool && (
         <div
           data-testid={`step-detail-${step.id}`}
-          className={`w-full rounded-md bg-[var(--bg-surface-soft)] ${
+          className={`w-full max-w-full min-w-0 overflow-hidden rounded-md bg-[var(--bg-surface-soft)] ${
             compact ? 'px-2.5 py-2' : 'px-3 py-2.5'
           }`}
         >
@@ -576,11 +582,11 @@ function ToolsStepRow({
       {expanded && !singleTool && calls.length > 1 && (
         <div
           data-testid={`step-detail-${step.id}`}
-          className="flex w-full flex-col gap-1 pl-2.5 border-l border-[var(--border-subtle)]"
+          className="flex w-full max-w-full min-w-0 flex-col gap-1 overflow-hidden pl-2.5 border-l border-[var(--border-subtle)]"
         >
           <div
             data-testid={`step-tools-list-${step.id}`}
-            className="flex flex-col gap-1"
+            className="flex min-w-0 max-w-full flex-col gap-1"
           >
             {calls.map((tc) => {
               const detailKey = `${stepKey}:${tc.toolCallId}`;
@@ -717,19 +723,21 @@ export function LiveTurnActivity({
   return (
     <div
       data-testid="live-turn-activity"
-      className="flex flex-col gap-1"
+      className="flex w-full max-w-full min-w-0 flex-col gap-1 overflow-hidden"
     >
       {showPlaceholder ? (
         <div
           data-testid="live-status-bar"
-          className={`inline-flex self-start max-w-full items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary ${rowSizeClass}`}
+          className={`flex w-full max-w-full min-w-0 overflow-hidden items-center justify-between gap-2 rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary ${rowSizeClass}`}
         >
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-running animate-pulse"
-          />
-          <span data-testid="live-status-phase" className="truncate font-medium">
-            {placeholderLabel}
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-running animate-pulse"
+            />
+            <span data-testid="live-status-phase" className="flex-1 min-w-0 truncate font-medium">
+              {placeholderLabel}
+            </span>
           </span>
           <span
             data-testid="live-status-timer"
@@ -816,7 +824,7 @@ export function PersistedTurnActivity({
   return (
     <div
       data-testid={`turn-activity-${turnKey}`}
-      className="flex flex-col gap-1"
+      className="flex w-full max-w-full min-w-0 flex-col gap-1 overflow-hidden"
     >
       <TurnStepsTimeline
         sessionId={sessionId}

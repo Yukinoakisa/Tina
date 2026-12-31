@@ -243,9 +243,9 @@ export function RightItemsPane() {
     return (
       <aside
         data-testid="right-items-pane"
-        className="flex h-full w-full flex-col bg-right text-ink"
+        className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-right text-ink"
       >
-        <header className="flex h-[var(--titlebar-h)] shrink-0 items-center justify-between gap-2 px-3.5">
+        <header className="flex h-[var(--titlebar-h)] min-w-0 shrink-0 items-center justify-between gap-2 px-3.5">
           <button
             type="button"
             onClick={() => setSelectedItemId(null)}
@@ -262,12 +262,12 @@ export function RightItemsPane() {
           </span>
         </header>
 
-        <div className="px-4 pb-2.5">
-          <h2 className="text-[14px] font-semibold leading-snug text-ink">
+        <div className="shrink-0 min-w-0 px-4 pb-2.5">
+          <h2 className="break-words text-[14px] font-semibold leading-snug text-ink">
             {selectedItem.title}
           </h2>
           {selectedItem.summary && (
-            <p className="mt-0.5 text-[12px] text-ink-secondary">
+            <p className="mt-0.5 break-words text-[12px] text-ink-secondary">
               {selectedItem.summary}
             </p>
           )}
@@ -278,7 +278,7 @@ export function RightItemsPane() {
         <div
           ref={itemThreadRef}
           data-testid="item-detail-thread"
-          className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 select-text"
+          className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter px-3.5 py-3 space-y-3 select-text"
         >
           {activeItemTurns.length === 0 &&
             !showOptimisticItemPrompt &&
@@ -331,7 +331,7 @@ export function RightItemsPane() {
             return (
               <div
                 key={`${turn.turnId}-${turn.role}-${idx}`}
-                className={`flex flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}`}
+                className={`flex w-full min-w-0 max-w-full flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}`}
               >
                 {turn.sourceSessionId && isUser && (
                   <span className="px-1 text-[10.5px] text-ink-muted">
@@ -339,7 +339,7 @@ export function RightItemsPane() {
                   </span>
                 )}
                 {!isUser && (
-                  <div className="w-full max-w-[92%]">
+                  <div className="w-full min-w-0 max-w-[92%]">
                     <PersistedTurnActivity
                       sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
                       turnId={turn.turnId}
@@ -368,7 +368,7 @@ export function RightItemsPane() {
                 {turn.content && (
                   <div
                     data-role={turn.role}
-                    className={`max-w-[88%] rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[88%] min-w-0 rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
                       isUser
                         ? 'rounded-br-[4px] bg-[var(--bg-bubble-user)] text-ink'
                         : 'rounded-bl-[4px] bg-[var(--bg-bubble-ai)] text-ink shadow-[var(--shadow-card)]'
@@ -413,10 +413,10 @@ export function RightItemsPane() {
           })}
 
           {showOptimisticItemPrompt && pendingItemTurn && (
-            <div className="flex flex-col items-end gap-1">
+            <div className="flex w-full min-w-0 max-w-full flex-col items-end gap-1">
               <div
                 data-role="user"
-                className="max-w-[88%] rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap"
+                className="max-w-[88%] min-w-0 rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
               >
                 {pendingItemTurn.prompt}
               </div>
@@ -426,9 +426,9 @@ export function RightItemsPane() {
           {activeItemStreaming?.active && (
             <div
               data-testid="item-live-streaming-turn"
-              className="flex flex-col items-start gap-1.5"
+              className="flex w-full min-w-0 max-w-full flex-col items-start gap-1.5"
             >
-              <div className="w-full max-w-[92%]">
+              <div className="w-full min-w-0 max-w-[92%]">
                 <LiveTurnActivity
                   sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
                   streaming={activeItemStreaming}
@@ -436,7 +436,7 @@ export function RightItemsPane() {
                 />
               </div>
               {activeItemStreaming.text && (
-                <div className="max-w-[88%] rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap">
+                <div className="max-w-[88%] min-w-0 rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                   {activeItemStreaming.text}
                 </div>
               )}
@@ -531,7 +531,7 @@ export function RightItemsPane() {
         </div>
 
         {/* Dedicated compact Item composer with consistent queue card & stop/queue controls */}
-        <div className="shrink-0 p-3 space-y-1.5">
+        <div className="shrink-0 min-w-0 p-3 space-y-1.5">
           {effectiveItemSessionId && (
             <QueuedMessagesCard
               compact
@@ -618,10 +618,10 @@ export function RightItemsPane() {
         key={item.id}
         type="button"
         onClick={() => setSelectedItemId(item.id)}
-        className="w-full rounded-md bg-surface p-3 text-left shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors space-y-1"
+        className="w-full min-w-0 max-w-full overflow-hidden rounded-md bg-surface p-3 text-left shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors space-y-1"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-[13px] font-medium text-ink">
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
             {item.title}
           </span>
           <span
@@ -642,11 +642,14 @@ export function RightItemsPane() {
   return (
     <aside
       data-testid="right-items-pane"
-      className="flex h-full w-full flex-col bg-right text-ink select-none"
+      className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-right text-ink select-none"
     >
       {/* Pure Items header: title + Project filter + New Item button */}
-      <header className="flex h-[var(--titlebar-h)] shrink-0 items-center justify-between gap-2 px-4">
-        <span className="text-[13.5px] font-semibold tracking-tight text-ink">
+      <header className="flex h-[var(--titlebar-h)] min-w-0 shrink-0 items-center justify-between gap-2 px-4">
+        <span
+          data-testid="right-items-heading"
+          className="shrink-0 text-[13.5px] font-semibold tracking-tight text-ink"
+        >
           Items
         </span>
 
@@ -679,7 +682,7 @@ export function RightItemsPane() {
       </header>
 
       {creatingItem && (
-        <div className="px-3.5 pb-2.5">
+        <div className="shrink-0 px-3.5 pb-2.5">
           <div className="flex items-center gap-1.5 rounded-md bg-surface p-2 shadow-[var(--shadow-card)]">
             <input
               type="text"
@@ -709,7 +712,7 @@ export function RightItemsPane() {
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto px-3.5 pb-4 pt-1 space-y-4">
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter px-3.5 pb-4 pt-1 space-y-4">
         {/* 1. Needs you (always pinned at top) */}
         {grouped.needsYou.length > 0 && (
           <section className="space-y-2">

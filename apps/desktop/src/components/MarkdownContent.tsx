@@ -279,7 +279,7 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
     <div
       data-testid="markdown-table-wrapper"
       data-streamdown="table-wrapper"
-      className="tina-md-table-wrapper group/table"
+      className="tina-md-table-wrapper group/table w-full max-w-full min-w-0"
     >
       <div
         data-testid="markdown-table-toolbar"
@@ -317,7 +317,10 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
         </button>
       </div>
 
-      <div data-testid="markdown-table-scroll" className="tina-md-table-scroll">
+      <div
+        data-testid="markdown-table-scroll"
+        className="tina-md-table-scroll w-full max-w-full min-w-0"
+      >
         <table
           ref={tableRef}
           data-streamdown="table"
@@ -371,7 +374,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   return (
     <div
       data-markdown-theme={theme ?? 'auto'}
-      className={`tina-prose ${className}`.trim()}
+      className={`tina-prose w-full min-w-0 max-w-full overflow-x-hidden break-words ${className}`.trim()}
     >
       <Streamdown
         isAnimating={isAnimating}

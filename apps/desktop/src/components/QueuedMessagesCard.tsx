@@ -28,7 +28,7 @@ export function QueuedMessagesCard({
     <section
       data-testid={`${testIdPrefix}-card`}
       aria-label={`排队中 · ${queue.length} 条`}
-      className={`rounded-[12px] bg-[var(--bg-surface-soft)] ${
+      className={`w-full max-w-full min-w-0 overflow-hidden rounded-[12px] bg-[var(--bg-surface-soft)] ${
         compact ? 'px-2.5 py-1.5 space-y-1' : 'px-3 py-2 space-y-1'
       }`}
     >
@@ -42,7 +42,7 @@ export function QueuedMessagesCard({
         <span>{`排队中 · ${queue.length} 条`}</span>
       </div>
 
-      <ul className="space-y-0.5">
+      <ul className="min-w-0 max-w-full space-y-0.5">
         {queue.map((item, idx) => {
           const singleLine = item.content.replace(/\s+/g, ' ').trim();
           const attachmentCount = item.attachments?.length ?? 0;
@@ -51,7 +51,7 @@ export function QueuedMessagesCard({
             <li
               key={item.queueId}
               data-testid={`${testIdPrefix}-item-${item.queueId}`}
-              className={`group flex items-center justify-between gap-2 rounded-[8px] transition-colors hover:bg-[var(--bg-hover)] ${
+              className={`group flex min-w-0 max-w-full overflow-hidden items-center justify-between gap-2 rounded-[8px] transition-colors hover:bg-[var(--bg-hover)] ${
                 compact ? 'px-1.5 py-1' : 'px-2 py-1'
               }`}
             >

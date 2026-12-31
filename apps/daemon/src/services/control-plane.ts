@@ -2556,7 +2556,11 @@ export class ControlPlane {
       this.pendingHandoffs.delete(sessionId);
     }
 
-    return this.deps.store.deleteBot(botId);
+    const deleted = this.deps.store.deleteBot(botId);
+    if (deleted) {
+      this.deps.eventBus.publish({ type: 'bot.deleted', botId }, { botId });
+    }
+    return deleted;
   }
 
   async stopSession(

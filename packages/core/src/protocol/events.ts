@@ -1,5 +1,6 @@
 import type {
   Approval,
+  Bot,
   BotHop,
   ChannelStatus,
   CronJob,
@@ -154,12 +155,28 @@ export type DaemonEvent =
       itemId?: string | null;
     }
   | {
+      type: 'bot.created';
+      bot: Bot;
+    }
+  | {
+      type: 'bot.updated';
+      bot: Bot;
+    }
+  | {
+      type: 'bot.deleted';
+      botId: string;
+    }
+  | {
       type: 'item.created';
       item: Item;
     }
   | {
       type: 'item.updated';
       item: Item;
+    }
+  | {
+      type: 'item.deleted';
+      itemId: string;
     }
   | {
       type: 'item.message_synced';

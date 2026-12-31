@@ -94,7 +94,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
   return (
     <aside
       data-testid="left-sidebar"
-      className="flex h-full w-full flex-col bg-sidebar text-ink select-none"
+      className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-sidebar text-ink select-none"
     >
       {/* Dedicated macOS hiddenInset traffic-light safe area (zero overlap with red/yellow/green buttons) */}
       <div
@@ -151,7 +151,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
       {/* Bots & per-Bot isolated sessions */}
       <nav
         aria-label="Bots and sessions"
-        className="flex-1 overflow-y-auto px-2 pb-3 space-y-3"
+        className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter px-2 pb-3 space-y-3"
       >
         {sortedBots.map((bot) => {
           const botSessions = sidebarSessionsByBot.get(bot.id) ?? [];

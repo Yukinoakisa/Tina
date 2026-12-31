@@ -159,8 +159,16 @@ export class TinaDaemon {
         if (!bot) throw new TinaError('NOT_FOUND', `Bot not found: ${params.botId}`);
         return { bot };
       })
-      .register('bots.create', (params) => ({ bot: store.createBot(params) }))
-      .register('bots.update', (params) => ({ bot: store.updateBot(params) }))
+      .register('bots.create', (params) => {
+        const bot = store.createBot(params);
+        eventBus.publish({ type: 'bot.created', bot }, { botId: bot.id });
+        return { bot };
+      })
+      .register('bots.update', (params) => {
+        const bot = store.updateBot(params);
+        eventBus.publish({ type: 'bot.updated', bot }, { botId: bot.id });
+        return { bot };
+      })
       .register('bots.delete', async (params) => ({
         deleted: await controlPlane.deleteBot(params.botId),
       }))
@@ -188,9 +196,16 @@ export class TinaDaemon {
         }
         return { item: store.getItem(item.id) ?? item };
       })
-      .register('items.delete', (params) => ({
-        deleted: store.deleteItem(params.itemId),
-      }))
+      .register('items.delete', (params) => {
+        const deleted = store.deleteItem(params.itemId);
+        if (deleted) {
+          eventBus.publish(
+            { type: 'item.deleted', itemId: params.itemId },
+            { itemId: params.itemId },
+          );
+        }
+        return { deleted };
+      })
       .register('items.close', (params) => controlPlane.closeItem(params))
 
       // Sessions & Workers

@@ -114,7 +114,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     !/jsdom/i.test(navigator.userAgent);
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
       {/* Diff sub-toolbar: branch / file stats + Unified / Split toggle */}
       <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2 text-[12px]">
         <div className="flex min-w-0 items-center gap-2">
@@ -187,7 +187,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
 
       <div className="tina-inset-divider" />
 
-      <div className="flex-1 overflow-auto">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto">
         {loading && (
           <div className="p-6 text-[12.5px] text-ink-muted">Loading diff...</div>
         )}
@@ -269,7 +269,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
   const isMarkdown = file.language === 'markdown';
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-[11.5px] text-ink-muted">
         <span className="truncate font-mono">{file.path}</span>
         <span className="shrink-0 tabular-nums">
@@ -277,7 +277,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
         </span>
       </div>
       <div className="tina-inset-divider" />
-      <div className="flex-1 overflow-auto">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto">
         {isImage && file.base64 ? (
           <div className="flex min-h-full items-center justify-center p-6">
             <img
@@ -323,7 +323,7 @@ function UrlPreviewBody({ tab }: { tab: PreviewTab }) {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-2 px-3.5 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[12px] text-ink-secondary">
           <Globe size={13} strokeWidth={1.5} className="shrink-0 text-ink-muted" />
@@ -346,7 +346,7 @@ function UrlPreviewBody({ tab }: { tab: PreviewTab }) {
         </button>
       </div>
       <div className="tina-inset-divider" />
-      <div className="flex-1 bg-canvas">
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
         <iframe
           src={address}
           title={tab.title}
@@ -392,7 +392,7 @@ export function PreviewSplitPane() {
     <section
       data-testid="preview-split-pane"
       aria-label="Preview split pane"
-      className="flex h-full w-full flex-col bg-surface text-ink shadow-[var(--shadow-card)]"
+      className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface text-ink shadow-[var(--shadow-card)]"
     >
       {/* Multi-tab header bar */}
       <header className="flex h-[var(--titlebar-h)] shrink-0 items-center justify-between gap-2 px-2.5">
@@ -451,7 +451,7 @@ export function PreviewSplitPane() {
 
       <div className="tina-inset-divider" />
 
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
         {activeTab.target.kind === 'diff' && (
           <DiffPreviewBody tab={activeTab} theme={theme} />
         )}

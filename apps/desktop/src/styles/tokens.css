@@ -105,6 +105,11 @@
   --shadow-composer-focus: 0 10px 30px rgba(24, 24, 27, 0.09), 0 0 0 1.5px var(--accent-ring);
   --shadow-popover: 0 14px 40px rgba(24, 24, 27, 0.12), 0 2px 8px rgba(24, 24, 27, 0.05);
   --scrim: rgba(24, 24, 27, 0.24);
+
+  /* Unified minimal thin scrollbar (Warm Paper) */
+  --scrollbar-thumb: rgba(24, 24, 27, 0.16);
+  --scrollbar-thumb-hover: rgba(24, 24, 27, 0.32);
+  --scrollbar-thumb-active: rgba(24, 24, 27, 0.44);
 }
 
 :root[data-accent="terracotta"] {
@@ -198,6 +203,11 @@
   --shadow-composer-focus: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 34px rgba(0, 0, 0, 0.4), 0 0 0 1.5px var(--accent-ring);
   --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 48px rgba(0, 0, 0, 0.52);
   --scrim: rgba(7, 7, 10, 0.62);
+
+  /* Unified minimal thin scrollbar (Graphite) */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.3);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.42);
 }
 
 .dark[data-accent="terracotta"] {
@@ -260,6 +270,8 @@ html,
 body,
 #root {
   height: 100%;
+  width: 100%;
+  overflow: hidden;
   margin: 0;
   padding: 0;
   background-color: var(--bg-canvas);
@@ -267,6 +279,66 @@ body,
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* Lock react-resizable-panels v4 DOM wrappers so panels never create nested scrollbars or overflow */
+[data-group] {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden !important;
+}
+
+[data-panel],
+[data-panel] > div {
+  height: 100% !important;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+
+/* Unified minimal thin scrollbars (6px translucent rounded thumb, light/dark adaptive) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+  transition: background-color 140ms ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
+}
+
+.tina-scroll-gutter {
+  scrollbar-gutter: stable;
+}
+
+.tina-scroll-gutter-both {
+  scrollbar-gutter: stable both-edges;
 }
 
 /* Inset hairline utility (16px breathing margin on both ends, never full-bleed) */
@@ -313,7 +385,12 @@ body,
   font-size: 14px;
   line-height: 1.65;
   color: var(--text-primary);
+  width: 100%;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tina-prose > :first-child {
@@ -436,6 +513,8 @@ body,
   background-color: var(--bg-surface-soft);
   border: 1px solid var(--border-subtle);
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Streamdown fenced code blocks */
@@ -444,6 +523,9 @@ body,
   margin: 0.75em 0;
   padding: 0;
   gap: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 10px;
   border: 1px solid var(--table-border);
   background-color: var(--code-block-bg);
@@ -473,7 +555,11 @@ body,
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .tina-prose [data-streamdown="code-block-body"] pre {
@@ -497,7 +583,11 @@ body,
   line-height: 1.55;
   border-radius: 10px;
   padding: 12px 14px;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
   background-color: var(--code-block-body-bg);
   border: 1px solid var(--table-border);
   margin: 0.75em 0;
@@ -507,6 +597,8 @@ body,
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ==========================================================================
@@ -517,10 +609,14 @@ body,
   margin: 0.85em 0;
   width: 100%;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .tina-prose .tina-md-table-scroll {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   overflow-y: visible;
   border-radius: 10px;
@@ -530,7 +626,7 @@ body,
 }
 
 .tina-prose .tina-md-table-scroll::-webkit-scrollbar {
-  height: 7px;
+  height: 6px;
 }
 
 .tina-prose .tina-md-table-scroll::-webkit-scrollbar-track {
@@ -538,8 +634,12 @@ body,
 }
 
 .tina-prose .tina-md-table-scroll::-webkit-scrollbar-thumb {
-  background-color: var(--border-strong);
+  background-color: var(--scrollbar-thumb);
   border-radius: 999px;
+}
+
+.tina-prose .tina-md-table-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 .tina-prose .tina-md-table {
@@ -564,6 +664,8 @@ body,
   font-weight: 600;
   line-height: 1.4;
   white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
   padding: 9px 14px;
   text-align: left;
   border-bottom: 1px solid var(--table-border);

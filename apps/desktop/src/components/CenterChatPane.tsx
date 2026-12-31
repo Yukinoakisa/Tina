@@ -636,7 +636,7 @@ export function CenterChatPane() {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="relative flex h-full min-w-0 flex-1 flex-col bg-canvas"
+      className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-canvas"
     >
       {/* Gentle Drag & Drop overlay */}
       {isDraggingFiles && (
@@ -656,7 +656,7 @@ export function CenterChatPane() {
 
       {/* Ultra-minimal top header: Bot / Session title only (no Rollover button) */}
       <header
-        className={`tina-drag-region flex h-[var(--titlebar-h)] shrink-0 items-center justify-between pr-5 ${
+        className={`tina-drag-region flex h-[var(--titlebar-h)] min-w-0 shrink-0 items-center justify-between overflow-hidden pr-5 ${
           sidebarCollapsed ? 'pl-[84px]' : 'pl-5'
         }`}
       >
@@ -717,13 +717,14 @@ export function CenterChatPane() {
       {/* Pure Conversation Stream (max 720px centered) */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto px-6 py-4 select-text"
+        data-testid="center-chat-scroll"
+        className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter-both px-6 py-4 select-text"
       >
-        <div className="mx-auto flex max-w-[var(--chat-max-w)] flex-col gap-5 pb-4">
+        <div className="mx-auto flex w-full min-w-0 max-w-[var(--chat-max-w)] flex-col gap-5 pb-4">
           {activeSession?.handoffSummary && (
             <div
               data-testid="rollover-handoff-banner"
-              className="rounded-md bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary whitespace-pre-wrap"
+              className="min-w-0 max-w-full rounded-md bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary whitespace-pre-wrap break-words"
             >
               {activeSession.handoffSummary}
             </div>
@@ -762,7 +763,7 @@ export function CenterChatPane() {
                   role={isError ? 'alert' : 'status'}
                   data-testid={isError ? 'session-error-note' : 'session-system-note'}
                   data-level={turn.level ?? 'info'}
-                  className={`flex items-start gap-2.5 rounded-md border-l-2 px-3.5 py-2.5 text-[12.5px] leading-relaxed ${
+                  className={`flex min-w-0 max-w-full items-start gap-2.5 rounded-md border-l-2 px-3.5 py-2.5 text-[12.5px] leading-relaxed ${
                     isError
                       ? 'border-danger bg-[var(--status-error-soft)] text-danger'
                       : 'border-accent bg-[var(--bg-surface-soft)] text-ink-secondary'
@@ -783,12 +784,12 @@ export function CenterChatPane() {
 
             if (turn.role === 'user') {
               return (
-                <div key={key} className="group flex flex-col items-end gap-1.5">
-                  <div className="max-w-[78%] rounded-[14px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-4 py-2.5 text-[14px] leading-[1.65] text-ink whitespace-pre-wrap">
+                <div key={key} className="group flex w-full min-w-0 max-w-full flex-col items-end gap-1.5">
+                  <div className="max-w-[78%] min-w-0 rounded-[14px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-4 py-2.5 text-[14px] leading-[1.65] text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                     {turn.content}
                   </div>
                   {chips.length > 0 && (
-                    <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
+                    <div className="flex max-w-[78%] min-w-0 flex-wrap justify-end gap-1.5">
                       {chips.map((chip) => (
                         <button
                           key={chip.id}
@@ -810,15 +811,15 @@ export function CenterChatPane() {
               <article
                 key={key}
                 data-testid={`assistant-turn-${turn.turnId}`}
-                className="group flex flex-col gap-2"
+                className="group flex w-full min-w-0 max-w-full flex-col gap-2"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-[12px] text-ink-muted">
-                    <span className="font-medium text-ink-secondary">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-muted">
+                    <span className="truncate font-medium text-ink-secondary">
                       {activeBot?.name ?? 'Tina'}
                     </span>
                     {turn.modelId && (
-                      <span className="font-mono text-[11px]">{turn.modelId}</span>
+                      <span className="truncate font-mono text-[11px]">{turn.modelId}</span>
                     )}
                     {turn.interrupted ? (
                       <span
@@ -928,9 +929,12 @@ export function CenterChatPane() {
 
           {/* Live streaming buffer: unified collapsible thinking & tool summary + streaming markdown */}
           {streaming?.active && (
-            <article data-testid="live-streaming-turn" className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 text-[12px] text-ink-muted">
-                <span className="font-medium text-ink-secondary">
+            <article
+              data-testid="live-streaming-turn"
+              className="flex w-full min-w-0 max-w-full flex-col gap-2"
+            >
+              <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-muted">
+                <span className="truncate font-medium text-ink-secondary">
                   {activeBot?.name ?? 'Tina'}
                 </span>
               </div>
@@ -947,8 +951,11 @@ export function CenterChatPane() {
       </div>
 
       {/* Mainstream Rounded Bottom Composer or Read-Only Archived Footer (max 720px centered) */}
-      <div className="shrink-0 px-6 pb-4 pt-1">
-        <div className="mx-auto max-w-[var(--chat-max-w)] space-y-1.5">
+      <div
+        data-testid="center-chat-composer-shell"
+        className="shrink-0 min-w-0 px-6 pb-4 pt-1"
+      >
+        <div className="mx-auto w-full min-w-0 max-w-[var(--chat-max-w)] space-y-1.5">
           {isArchived && activeSession ? (
             <div
               data-testid="archived-session-readonly-footer"
@@ -1003,7 +1010,8 @@ export function CenterChatPane() {
           )}
 
           <div
-            className="rounded-[14px] bg-surface p-2.5 transition-shadow"
+            data-testid="center-chat-composer"
+            className="min-w-0 max-w-full rounded-[14px] bg-surface p-2.5 transition-shadow"
             style={{
               boxShadow: focusedComposer
                 ? 'var(--shadow-composer-focus)'
