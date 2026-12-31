@@ -32,6 +32,8 @@ afterEach(async () => {
   }
 });
 
+let activeAuthToken = '';
+
 async function rpc<R = unknown>(
   baseUrl: string,
   method: string,
@@ -39,14 +41,17 @@ async function rpc<R = unknown>(
 ): Promise<JsonRpcResponse<R>> {
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${activeAuthToken}`,
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'm2-rpc', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
 }
 
 describe('M2 daemon capabilities: main<->item sync, preview RPCs, health & runtime metadata', () => {
-  it('supports TINA_DATA_DIR, writes runtime daemon.json, serves enriched /health and CORS preflight', async () => {
+  it('supports TINA_DATA_DIR, writes 0600 runtime daemon.json with authToken, serves minimal /health and strict loopback CORS', async () => {
     const dir = await makeTempDir();
     const cfg = loadDaemonConfig({
       TINA_DATA_DIR: dir,
@@ -56,33 +61,44 @@ describe('M2 daemon capabilities: main<->item sync, preview RPCs, health & runti
 
     const daemon = new TinaDaemon(cfg);
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     try {
-      const healthRes = await fetch(`${daemon.httpTransport.baseUrl}/health`);
+      const healthRes = await fetch(`${daemon.httpTransport.baseUrl}/health`, {
+        headers: { origin: 'http://127.0.0.1:5173' },
+      });
       expect(healthRes.status).toBe(200);
-      expect(healthRes.headers.get('access-control-allow-origin')).toBe('*');
-      const health = (await healthRes.json()) as {
-        ok: boolean;
-        service: string;
-        pid: number;
-        httpUrl: string;
-        wsUrl: string;
-      };
-      expect(health.ok).toBe(true);
-      expect(health.service).toBe('tina-daemon');
-      expect(health.pid).toBe(process.pid);
-      expect(health.httpUrl).toBe(daemon.httpTransport.baseUrl);
-      expect(health.wsUrl).toBe(daemon.httpTransport.wsUrl);
+      expect(healthRes.headers.get('access-control-allow-origin')).toBe(
+        'http://127.0.0.1:5173',
+      );
+      const health = (await healthRes.json()) as Record<string, unknown>;
+      expect(health['ok']).toBe(true);
+      expect(health['service']).toBe('tina-daemon');
+      expect(health['version']).toBe('0.1.0');
+      expect(health['authToken']).toBeUndefined();
 
       const optionsRes = await fetch(`${daemon.httpTransport.baseUrl}/rpc`, {
         method: 'OPTIONS',
+        headers: { origin: 'http://localhost:5173' },
       });
       expect(optionsRes.status).toBe(204);
+      expect(optionsRes.headers.get('access-control-allow-origin')).toBe(
+        'http://localhost:5173',
+      );
 
       const runtimeRaw = await fs.readFile(cfg.runtimeInfoPath, 'utf8');
-      const runtimeMeta = JSON.parse(runtimeRaw) as { pid: number; httpUrl: string };
+      const runtimeMeta = JSON.parse(runtimeRaw) as {
+        pid: number;
+        httpUrl: string;
+        authToken: string;
+      };
       expect(runtimeMeta.pid).toBe(process.pid);
       expect(runtimeMeta.httpUrl).toBe(daemon.httpTransport.baseUrl);
+      expect(runtimeMeta.authToken).toBe(daemon.authToken);
+      if (process.platform !== 'win32') {
+        const stat = await fs.stat(cfg.runtimeInfoPath);
+        expect(stat.mode & 0o777).toBe(0o600);
+      }
     } finally {
       await daemon.stop();
     }
@@ -98,6 +114,7 @@ describe('M2 daemon capabilities: main<->item sync, preview RPCs, health & runti
     ]);
     const daemon = new TinaDaemon(cfg, { harnesses });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
@@ -202,8 +219,12 @@ describe('M2 daemon capabilities: main<->item sync, preview RPCs, health & runti
     const cfg = loadDaemonConfig({ TINA_DATA_DIR: dir, TINA_HTTP_PORT: '0' });
     const daemon = new TinaDaemon(cfg);
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     try {
+      // Register repoDir as a project so it enters the server-side preview whitelist
+      daemon.services.store.createProject({ name: 'Sample Repo', rootPath: repoDir });
+
       // Markdown file preview
       const mdRes = await rpc<{
         language: string | null;

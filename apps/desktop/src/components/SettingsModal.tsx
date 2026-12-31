@@ -120,8 +120,10 @@ export function SettingsModal() {
   const [channelName, setChannelName] = useState('');
   const [channelType, setChannelType] = useState<ChannelType>('webhook');
   const [webhookSecret, setWebhookSecret] = useState('');
+  const [editingHasSecret, setEditingHasSecret] = useState(false);
   const [feishuAppId, setFeishuAppId] = useState('');
   const [feishuAppSecret, setFeishuAppSecret] = useState('');
+  const [editingHasAppSecret, setEditingHasAppSecret] = useState(false);
   const [debounceEnabled, setDebounceEnabled] = useState(true);
   const [debounceMs, setDebounceMs] = useState('5000');
   const [allowMentionsBot, setAllowMentionsBot] = useState(true);
@@ -272,8 +274,10 @@ export function SettingsModal() {
     setChannelName('');
     setChannelType('webhook');
     setWebhookSecret('');
+    setEditingHasSecret(false);
     setFeishuAppId('');
     setFeishuAppSecret('');
+    setEditingHasAppSecret(false);
     setDebounceEnabled(true);
     setDebounceMs('5000');
     setAllowMentionsBot(true);
@@ -288,9 +292,11 @@ export function SettingsModal() {
     setEditingChannelId(ch.id);
     setChannelName(ch.name);
     setChannelType(ch.type);
-    setWebhookSecret(typeof cfg['secret'] === 'string' ? cfg['secret'] : '');
+    setWebhookSecret('');
+    setEditingHasSecret(Boolean(cfg['hasSecret']));
     setFeishuAppId(typeof cfg['appId'] === 'string' ? cfg['appId'] : '');
-    setFeishuAppSecret(typeof cfg['appSecret'] === 'string' ? cfg['appSecret'] : '');
+    setFeishuAppSecret('');
+    setEditingHasAppSecret(Boolean(cfg['hasAppSecret']));
     setDebounceEnabled(cfg['debounceEnabled'] !== false);
     setDebounceMs(String(ch.debounceMs ?? 5000));
     setAllowMentionsBot(cfg['allowMentionsBot'] !== false);
@@ -864,7 +870,11 @@ export function SettingsModal() {
                           aria-label="Webhook secret"
                           value={webhookSecret}
                           onChange={(e) => setWebhookSecret(e.target.value)}
-                          placeholder="Optional Bearer / X-Tina-Token secret (blank = local open)"
+                          placeholder={
+                            editingChannelId && editingHasSecret
+                              ? '已配置密钥（留空保留原密钥）'
+                              : 'Optional Bearer / X-Tina-Token secret (blank = local open)'
+                          }
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
                         />
                       ) : (
@@ -882,7 +892,11 @@ export function SettingsModal() {
                             aria-label="Feishu App Secret"
                             value={feishuAppSecret}
                             onChange={(e) => setFeishuAppSecret(e.target.value)}
-                            placeholder="Official Feishu appSecret"
+                            placeholder={
+                              editingChannelId && editingHasAppSecret
+                                ? '已配置 App Secret（留空保留原密钥）'
+                                : 'Official Feishu appSecret'
+                            }
                             className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:outline-none"
                           />
                         </div>

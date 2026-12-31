@@ -43,6 +43,8 @@ async function initTempGitRepo(repoDir: string): Promise<void> {
   await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir });
 }
 
+let activeAuthToken = '';
+
 async function rpc<R = unknown>(
   baseUrl: string,
   method: string,
@@ -50,7 +52,10 @@ async function rpc<R = unknown>(
 ): Promise<JsonRpcResponse<R>> {
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${activeAuthToken}`,
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'm3-mem-rpc', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
@@ -161,6 +166,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
       harnesses: new Map<HarnessId, HarnessAdapter>([['mock', adapter]]),
     });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
@@ -367,6 +373,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
       homeRollover: { maxTurns: 2, maxTokens: 50_000 },
     });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
@@ -523,6 +530,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
       homeRollover: { maxTurns: 50, maxTokens: 1000 },
     });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     try {
       // 1. maxTokens auto-rollover on first turn (600 + 500 = 1100 >= 1000)

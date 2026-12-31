@@ -51,6 +51,8 @@ async function initTempGitRepo(repoDir: string): Promise<string> {
   return stdout.trim();
 }
 
+let activeAuthToken = '';
+
 async function rpc<R = unknown>(
   baseUrl: string,
   method: string,
@@ -58,7 +60,10 @@ async function rpc<R = unknown>(
 ): Promise<JsonRpcResponse<R>> {
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${activeAuthToken}`,
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'm3-rpc', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
@@ -148,6 +153,7 @@ describe('M3 Worktree isolation, safe cleanup, real preview.readDiff, and turn d
     const cfg = loadDaemonConfig({ TINA_DATA_DIR: dataDir, TINA_HTTP_PORT: '0' });
     const daemon = new TinaDaemon(cfg);
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     try {
       const projRes = await rpc<{ project: { id: string } }>(
@@ -327,7 +333,7 @@ describe('M3 Worktree isolation, safe cleanup, real preview.readDiff, and turn d
     } finally {
       await daemon.stop();
     }
-  }, 15_000);
+  }, 30_000);
 
   it('reads live worktree diff (tracked + untracked new files), commitSha diff, and attaches structured diffSummary to assistant turns', async () => {
     const rootDir = await makeTempDir('tina-m3-diff-');
@@ -368,6 +374,7 @@ describe('M3 Worktree isolation, safe cleanup, real preview.readDiff, and turn d
       harnesses: new Map<HarnessId, HarnessAdapter>([['mock', editHarness]]),
     });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));

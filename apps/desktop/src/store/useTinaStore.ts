@@ -555,7 +555,11 @@ export interface TinaStoreValue {
   selectPreviewTab: (tabId: string) => void;
   closePreviewTab: (tabId: string) => void;
   closeAllPreviews: () => void;
-  readPreviewFile: (path: string, baseDir?: string) => Promise<PreviewFileResult>;
+  readPreviewFile: (
+    path: string,
+    baseDir?: string,
+    sessionId?: string,
+  ) => Promise<PreviewFileResult>;
   readPreviewDiff: (params: {
     sessionId?: string;
     worktreePath?: string;
@@ -2967,8 +2971,12 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   );
 
   const readPreviewFile = useCallback(
-    (path: string, baseDir?: string) =>
-      client.call('preview.readFile', { path, baseDir }),
+    (path: string, baseDir?: string, sessionId?: string) =>
+      client.call('preview.readFile', {
+        path,
+        ...(baseDir !== undefined ? { baseDir } : {}),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      }),
     [client],
   );
 

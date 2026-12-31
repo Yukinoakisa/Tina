@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -16,6 +17,7 @@ export interface DaemonConfig {
   runtimeInfoPath: string;
   httpHost: string;
   httpPort: number;
+  authToken: string;
   dbPath: string;
   transcriptsDir: string;
   memoryDir: string;
@@ -70,12 +72,19 @@ export function loadDaemonConfig(
       ? parsedMaxTokens
       : DEFAULT_HOME_ROLLOVER_MAX_TOKENS;
 
+  const explicitToken = env['TINA_AUTH_TOKEN']?.trim();
+  const authToken =
+    explicitToken && explicitToken.length > 0
+      ? explicitToken
+      : crypto.randomBytes(32).toString('hex');
+
   return {
     dataDir,
     socketPath: env['TINA_SOCKET_PATH'] || path.join(dataDir, 'run', 'daemon.sock'),
     runtimeInfoPath: path.join(dataDir, 'run', 'daemon.json'),
     httpHost: env['TINA_HTTP_HOST'] || '127.0.0.1',
     httpPort,
+    authToken,
     dbPath: env['TINA_DB_PATH'] || path.join(dataDir, 'state', 'tina.db'),
     transcriptsDir: path.join(dataDir, 'transcripts'),
     memoryDir: path.join(dataDir, 'memory'),

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,12 +12,31 @@ const mode = process.argv[2] === 'start' ? 'start' : 'dev';
 const daemonHost = process.env['TINA_HTTP_HOST'] || '127.0.0.1';
 const daemonPort = process.env['TINA_HTTP_PORT'] || '17420';
 const daemonBaseUrl = `http://${daemonHost}:${daemonPort}`;
+const dataDir = path.resolve(
+  process.env['TINA_DATA_DIR'] ||
+    process.env['TINA_HOME'] ||
+    path.join(os.homedir(), '.tina'),
+);
+const runtimeInfoPath = path.join(dataDir, 'run', 'daemon.json');
 const devPort = process.env['TINA_DESKTOP_DEV_PORT'] || '5173';
 const devUrl = process.env['TINA_DESKTOP_DEV_URL'] || `http://127.0.0.1:${devPort}`;
+
+function readRuntimeAuthToken() {
+  try {
+    const raw = fs.readFileSync(runtimeInfoPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.authToken === 'string' && parsed.authToken.trim()
+      ? parsed.authToken.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 const sharedEnv = {
   ...process.env,
   TINA_NODE_EXECUTABLE: process.env['TINA_NODE_EXECUTABLE'] || process.execPath,
+  TINA_DATA_DIR: dataDir,
   TINA_HTTP_HOST: daemonHost,
   TINA_HTTP_PORT: daemonPort,
   TINA_DESKTOP_DEV_PORT: devPort,
@@ -173,22 +194,38 @@ async function main() {
   ensureBuildArtifacts();
 
   const daemonAlreadyRunning = await probeDaemonHealth();
+  let resolvedAuthToken =
+    process.env['TINA_AUTH_TOKEN']?.trim() || readRuntimeAuthToken() || null;
+
   if (!daemonAlreadyRunning) {
+    if (!resolvedAuthToken) {
+      resolvedAuthToken = crypto.randomBytes(32).toString('hex');
+    }
+    const daemonEnv = {
+      ...sharedEnv,
+      TINA_AUTH_TOKEN: resolvedAuthToken,
+    };
     if (mode === 'start') {
       launch(
         'daemon',
         process.execPath,
         [path.join(REPO_ROOT, 'apps', 'daemon', 'dist', 'index.js')],
-        sharedEnv,
+        daemonEnv,
       );
     } else {
-      launch('daemon', 'pnpm', ['--filter', '@tina/daemon', 'dev'], sharedEnv);
+      launch('daemon', 'pnpm', ['--filter', '@tina/daemon', 'dev'], daemonEnv);
     }
     await waitForReady(probeDaemonHealth, `tina-daemon (${daemonBaseUrl}/health)`);
+    resolvedAuthToken = readRuntimeAuthToken() || resolvedAuthToken;
   }
 
+  const runtimeEnv = {
+    ...sharedEnv,
+    ...(resolvedAuthToken ? { TINA_AUTH_TOKEN: resolvedAuthToken } : {}),
+  };
+
   if (mode === 'start') {
-    const startEnv = { ...sharedEnv };
+    const startEnv = { ...runtimeEnv };
     delete startEnv['TINA_DESKTOP_DEV_URL'];
     launch(
       'desktop',
@@ -198,13 +235,17 @@ async function main() {
       { isPrimary: true },
     );
   } else {
-    launch('vite', 'pnpm', ['--filter', '@tina/desktop', 'dev'], sharedEnv);
+    const viteEnv = {
+      ...runtimeEnv,
+      ...(resolvedAuthToken ? { VITE_TINA_AUTH_TOKEN: resolvedAuthToken } : {}),
+    };
+    launch('vite', 'pnpm', ['--filter', '@tina/desktop', 'dev'], viteEnv);
     await waitForReady(() => probeHttpReady(devUrl), `desktop Vite dev server (${devUrl})`);
     launch(
       'desktop',
       'pnpm',
       ['--filter', '@tina/desktop', 'exec', 'electron', '.'],
-      { ...sharedEnv, TINA_DESKTOP_DEV_URL: devUrl },
+      { ...runtimeEnv, TINA_DESKTOP_DEV_URL: devUrl },
       { isPrimary: true },
     );
   }

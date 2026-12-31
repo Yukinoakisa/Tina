@@ -13,6 +13,7 @@ export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'dis
 export interface DaemonClientOptions {
   httpUrl?: string;
   wsUrl?: string;
+  authToken?: string | null;
   fetchImpl?: typeof fetch;
   webSocketCtor?: typeof WebSocket;
   eventSourceCtor?: typeof EventSource;
@@ -55,6 +56,32 @@ function toWsUrl(httpUrl: string): string {
   return `${normalized.replace(/^http:\/\//, 'ws://')}/ws`;
 }
 
+function resolveDefaultAuthToken(): string | null {
+  const envToken =
+    typeof import.meta !== 'undefined'
+      ? (import.meta.env?.['VITE_TINA_AUTH_TOKEN'] as string | undefined)
+      : undefined;
+  if (envToken && envToken.trim().length > 0) {
+    return envToken.trim();
+  }
+  return null;
+}
+
+function appendQueryParams(
+  baseUrl: string,
+  params: Record<string, string | number | null | undefined>,
+): string {
+  const entries = Object.entries(params).filter(
+    ([, value]) => value !== null && value !== undefined && String(value).length > 0,
+  );
+  if (entries.length === 0) return baseUrl;
+  const separator = baseUrl.includes('?') ? '&' : '?';
+  const query = entries
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    .join('&');
+  return `${baseUrl}${separator}${query}`;
+}
+
 function resolveDefaultHttpUrl(): string {
   if (typeof window !== 'undefined') {
     const queryUrl = new URLSearchParams(window.location.search).get('daemonUrl');
@@ -81,8 +108,10 @@ function resolveDefaultHttpUrl(): string {
 export class TinaDaemonClient implements TinaDaemonClientLike {
   private _httpUrl: string;
   private _wsUrl: string;
+  private _authToken: string | null;
   private readonly explicitHttpUrl?: string;
   private readonly explicitWsUrl?: string;
+  private readonly explicitAuthToken?: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly webSocketCtor?: typeof WebSocket;
   private readonly eventSourceCtor?: typeof EventSource;
@@ -93,8 +122,11 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
   constructor(options: DaemonClientOptions = {}) {
     this.explicitHttpUrl = options.httpUrl?.replace(/\/+$/, '');
     this.explicitWsUrl = options.wsUrl;
+    this.explicitAuthToken = options.authToken;
     this._httpUrl = this.explicitHttpUrl ?? resolveDefaultHttpUrl();
     this._wsUrl = this.explicitWsUrl ?? toWsUrl(this._httpUrl);
+    this._authToken =
+      options.authToken !== undefined ? options.authToken : resolveDefaultAuthToken();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.webSocketCtor =
       'webSocketCtor' in options
@@ -125,12 +157,15 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
     }
 
     this.initPromise = (async () => {
-      if (!this.explicitHttpUrl && typeof window !== 'undefined' && window.tina?.getDaemonEndpoint) {
+      if (typeof window !== 'undefined' && window.tina?.getDaemonEndpoint) {
         try {
           const ep = await window.tina.getDaemonEndpoint();
-          if (ep?.httpUrl) {
+          if (!this.explicitHttpUrl && ep?.httpUrl) {
             this._httpUrl = ep.httpUrl.replace(/\/+$/, '');
             this._wsUrl = ep.wsUrl || toWsUrl(this._httpUrl);
+          }
+          if (this.explicitAuthToken === undefined && ep?.authToken) {
+            this._authToken = ep.authToken;
           }
         } catch {
           // Fallback to default local endpoint.
@@ -153,9 +188,14 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
     const id = `rpc_${this.nextId++}`;
     const params = args[0];
 
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (this._authToken) {
+      headers['authorization'] = `Bearer ${this._authToken}`;
+    }
+
     const res = await this.fetchImpl(`${this._httpUrl}/rpc`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({
         jsonrpc: JSONRPC_VERSION,
         id,
@@ -256,8 +296,10 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
         scheduleReconnect();
         return;
       }
-      const sseUrl =
-        lastSeq > 0 ? `${this._httpUrl}/events?afterSeq=${lastSeq}` : `${this._httpUrl}/events`;
+      const sseUrl = appendQueryParams(`${this._httpUrl}/events`, {
+        afterSeq: lastSeq > 0 ? lastSeq : undefined,
+        token: this._authToken,
+      });
       const sse = new this.eventSourceCtor(sseUrl);
       activeSse = sse;
       const onSseFrame = (ev: Event): void => {
@@ -298,7 +340,10 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
         return;
       }
 
-      const url = lastSeq > 0 ? `${this._wsUrl}?afterSeq=${lastSeq}` : this._wsUrl;
+      const url = appendQueryParams(this._wsUrl, {
+        afterSeq: lastSeq > 0 ? lastSeq : undefined,
+        token: this._authToken,
+      });
       let opened = false;
       try {
         const ws = new this.webSocketCtor(url);

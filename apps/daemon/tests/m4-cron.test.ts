@@ -27,6 +27,8 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
+let activeAuthToken = '';
+
 async function rpc<R = unknown>(
   baseUrl: string,
   method: string,
@@ -34,7 +36,10 @@ async function rpc<R = unknown>(
 ): Promise<JsonRpcResponse<R>> {
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${activeAuthToken}`,
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'm4-cron', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
@@ -82,6 +87,7 @@ describe('M4 Built-in Cron scheduler engine', () => {
       ]),
     });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -9,21 +10,82 @@ import type { DaemonEventBus } from '../services/registry.js';
 /**
  * Local HTTP JSON-RPC + SSE + WebSocket transport.
  *
- * Endpoints:
- * - GET  /health   Health check
- * - POST /rpc      JSON-RPC 2.0 invocation
- * - GET  /events   Server-Sent Events real-time stream (with Last-Event-ID replay)
- * - WS   /ws       WebSocket real-time event stream + bidirectional JSON-RPC
+ * Security invariants:
+ * - Strict Origin validation: never emits `Access-Control-Allow-Origin: *`.
+ *   Only permits requests with no Origin header (local CLI/main process),
+ *   `file://` / `null` (Electron `loadFile`, still authenticated via local token),
+ *   or loopback HTTP(S) origins (`127.0.0.1`, `localhost`, `[::1]`).
+ * - Cryptographic local bearer token required on `/rpc`, `/events`, and `/ws`.
+ * - `/health` returns minimal non-sensitive liveness payload only (never leaks token).
+ * - `/ingress/webhook/:channelId` retains per-channel webhook secret authentication.
  */
 export interface HttpHealthPayload {
   ok: true;
   service: 'tina-daemon';
   version?: string;
-  pid: number;
-  httpUrl: string;
-  wsUrl: string;
-  socketPath?: string;
-  startedAt?: string;
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+export function isAllowedOrigin(origin: string | undefined): boolean {
+  if (origin === undefined || origin === '') {
+    return true;
+  }
+  const trimmed = origin.trim();
+  if (trimmed === 'null' || trimmed.startsWith('file://')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function buildCorsHeaders(origin: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    vary: 'Origin',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers':
+      'content-type, last-event-id, authorization, x-tina-token',
+  };
+  if (origin && isAllowedOrigin(origin)) {
+    headers['access-control-allow-origin'] = origin;
+  }
+  return headers;
+}
+
+function timingSafeTokenEquals(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractRequestAuthToken(
+  req: http.IncomingMessage,
+  url: URL,
+): string | null {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (match?.[1]) {
+      return match[1].trim();
+    }
+  }
+  const tokenHeader = req.headers['x-tina-token'];
+  if (typeof tokenHeader === 'string' && tokenHeader.trim()) {
+    return tokenHeader.trim();
+  }
+  const queryToken = url.searchParams.get('token');
+  if (queryToken && queryToken.trim()) {
+    return queryToken.trim();
+  }
+  return null;
 }
 
 export class HttpTransport {
@@ -36,6 +98,7 @@ export class HttpTransport {
     private readonly port: number,
     private readonly router: RpcRouter,
     private readonly eventBus: DaemonEventBus,
+    private readonly authToken: string,
     private readonly getHealthMeta?: () => Partial<HttpHealthPayload>,
     private readonly onWebhookIngress?: (
       channelId: string,
@@ -54,6 +117,13 @@ export class HttpTransport {
     return `ws://${this.host}:${this.boundPort}/ws`;
   }
 
+  private isAuthorized(req: http.IncomingMessage, url: URL): boolean {
+    if (!this.authToken) return false;
+    const provided = extractRequestAuthToken(req, url);
+    if (!provided) return false;
+    return timingSafeTokenEquals(provided, this.authToken);
+  }
+
   async start(): Promise<void> {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -66,13 +136,31 @@ export class HttpTransport {
 
     server.on('upgrade', (req, socket, head) => {
       const url = new URL(req.url ?? '/', this.baseUrl);
-      if (url.pathname === '/ws') {
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          wss.emit('connection', ws, req);
-        });
-      } else {
+      if (url.pathname !== '/ws') {
         socket.destroy();
+        return;
       }
+
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (!isAllowedOrigin(origin)) {
+        socket.write(
+          'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden: untrusted Origin',
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (!this.isAuthorized(req, url)) {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized: missing or invalid local auth token',
+        );
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -151,11 +239,18 @@ export class HttpTransport {
     res: http.ServerResponse,
   ): Promise<void> {
     const url = new URL(req.url ?? '/', this.baseUrl);
-    const corsHeaders: Record<string, string> = {
-      'access-control-allow-origin': '*',
-      'access-control-allow-methods': 'GET, POST, OPTIONS',
-      'access-control-allow-headers': 'content-type, last-event-id, authorization, x-tina-token',
-    };
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    if (!isAllowedOrigin(origin)) {
+      res.writeHead(403, {
+        vary: 'Origin',
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: untrusted Origin' }));
+      return;
+    }
+
+    const corsHeaders = buildCorsHeaders(origin);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, corsHeaders);
@@ -164,13 +259,11 @@ export class HttpTransport {
     }
 
     if (req.method === 'GET' && url.pathname === '/health') {
+      const meta = this.getHealthMeta?.() ?? {};
       const payload: HttpHealthPayload = {
         ok: true,
         service: 'tina-daemon',
-        pid: process.pid,
-        httpUrl: this.baseUrl,
-        wsUrl: this.wsUrl,
-        ...(this.getHealthMeta?.() ?? {}),
+        ...(meta.version ? { version: meta.version } : {}),
       };
       res.writeHead(200, {
         ...corsHeaders,
@@ -180,7 +273,44 @@ export class HttpTransport {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname.startsWith('/ingress/webhook/')) {
+      const channelId = decodeURIComponent(
+        url.pathname.slice('/ingress/webhook/'.length).replace(/\/+$/, ''),
+      );
+      if (!channelId || !this.onWebhookIngress) {
+        res.writeHead(404, {
+          ...corsHeaders,
+          'content-type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ ok: false, error: 'Webhook endpoint not configured' }));
+        return;
+      }
+
+      const raw = await readRequestBody(req);
+      const webhookRes = await this.onWebhookIngress(channelId, req.headers, raw);
+      res.writeHead(webhookRes.statusCode, {
+        ...corsHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify(webhookRes.body));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/rpc') {
+      if (!this.isAuthorized(req, url)) {
+        res.writeHead(401, {
+          ...corsHeaders,
+          'content-type': 'application/json; charset=utf-8',
+        });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'Unauthorized: missing or invalid local auth token',
+          }),
+        );
+        return;
+      }
+
       const raw = await readRequestBody(req);
       let parsed: unknown;
       try {
@@ -208,30 +338,21 @@ export class HttpTransport {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname.startsWith('/ingress/webhook/')) {
-      const channelId = decodeURIComponent(
-        url.pathname.slice('/ingress/webhook/'.length).replace(/\/+$/, ''),
-      );
-      if (!channelId || !this.onWebhookIngress) {
-        res.writeHead(404, {
+    if (req.method === 'GET' && url.pathname === '/events') {
+      if (!this.isAuthorized(req, url)) {
+        res.writeHead(401, {
           ...corsHeaders,
           'content-type': 'application/json; charset=utf-8',
         });
-        res.end(JSON.stringify({ ok: false, error: 'Webhook endpoint not configured' }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'Unauthorized: missing or invalid local auth token',
+          }),
+        );
         return;
       }
 
-      const raw = await readRequestBody(req);
-      const webhookRes = await this.onWebhookIngress(channelId, req.headers, raw);
-      res.writeHead(webhookRes.statusCode, {
-        ...corsHeaders,
-        'content-type': 'application/json; charset=utf-8',
-      });
-      res.end(JSON.stringify(webhookRes.body));
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/events') {
       req.socket?.setNoDelay?.(true);
       res.writeHead(200, {
         ...corsHeaders,

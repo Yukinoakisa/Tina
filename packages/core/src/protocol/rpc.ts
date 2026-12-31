@@ -701,6 +701,10 @@ export interface RpcMethodMap {
     params: Record<string, never> | undefined;
     result: { channels: Channel[] };
   };
+  'channels.get': {
+    params: { channelId: string };
+    result: { channel: Channel };
+  };
   'channels.create': {
     params: {
       name: string;
@@ -853,6 +857,7 @@ export interface RpcMethodMap {
     params: {
       path: string;
       baseDir?: string;
+      sessionId?: string;
       maxBytes?: number;
     };
     result: PreviewFileResult;

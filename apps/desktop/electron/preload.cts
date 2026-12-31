@@ -9,6 +9,7 @@ export interface TinaDaemonEndpoint {
   httpUrl: string;
   wsUrl: string;
   socketPath: string | null;
+  authToken?: string | null;
   pid: number | null;
   version: string | null;
   spawned: boolean;

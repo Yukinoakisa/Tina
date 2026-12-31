@@ -136,7 +136,7 @@ export function BotEditorModal({
       if (editingBot) {
         await updateBot({
           botId: editingBot.id,
-          name: cleanName,
+          ...(isSystem ? {} : { name: cleanName }),
           description: summary,
           systemPrompt: cleanPrompt || null,
           defaultHarnessId: (harnessId || null) as HarnessId | null,

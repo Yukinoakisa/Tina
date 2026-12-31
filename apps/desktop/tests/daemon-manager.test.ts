@@ -93,6 +93,8 @@ describe('Electron DaemonManager lifecycle', () => {
     expect(spawnArgs[2].detached).toBe(true);
     expect(spawnArgs[2].stdio).toBe('ignore');
     expect(spawnArgs[2].env?.['TINA_HTTP_PORT']).toBe('17420');
+    expect(spawnArgs[2].env?.['TINA_AUTH_TOKEN']).toMatch(/^[a-f0-9]{64}$/);
+    expect(endpoint.authToken).toBe(spawnArgs[2].env?.['TINA_AUTH_TOKEN']);
     expect(unref).toHaveBeenCalledTimes(1);
 
     // Closing all Electron windows intentionally keeps the background daemon alive

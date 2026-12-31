@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,10 +42,20 @@ export interface DaemonEndpointInfo {
   httpUrl: string;
   wsUrl: string;
   socketPath: string | null;
+  authToken: string | null;
   pid: number | null;
   version: string | null;
   spawned: boolean;
   healthy: boolean;
+}
+
+export interface DaemonRuntimeInfoFile {
+  pid?: number;
+  version?: string;
+  httpUrl?: string;
+  wsUrl?: string;
+  socketPath?: string;
+  authToken?: string;
 }
 
 export interface DaemonHealthResponse {
@@ -83,6 +94,7 @@ export interface DaemonManagerOptions {
   spawnImpl?: SpawnLike;
   sleepImpl?: (ms: number) => Promise<void>;
   fileExistsImpl?: (filePath: string) => boolean;
+  readFileImpl?: (filePath: string) => string | null;
 }
 
 /**
@@ -106,9 +118,11 @@ export class DaemonManager {
   private readonly spawnImpl: SpawnLike;
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly fileExistsImpl: (filePath: string) => boolean;
+  private readonly readFileImpl: (filePath: string) => string | null;
 
   private lastEndpoint: DaemonEndpointInfo | null = null;
   private spawnedPid: number | null = null;
+  private resolvedAuthToken: string | null = null;
 
   constructor(options: DaemonManagerOptions = {}) {
     const env = options.env ?? process.env;
@@ -152,6 +166,43 @@ export class DaemonManager {
       options.sleepImpl ??
       ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.fileExistsImpl = options.fileExistsImpl ?? ((p) => fs.existsSync(p));
+    this.readFileImpl =
+      options.readFileImpl ??
+      ((p) => {
+        try {
+          return fs.readFileSync(p, 'utf8');
+        } catch {
+          return null;
+        }
+      });
+    this.resolvedAuthToken = env['TINA_AUTH_TOKEN']?.trim() || null;
+  }
+
+  get runtimeInfoPath(): string {
+    return path.join(this.dataDir, 'run', 'daemon.json');
+  }
+
+  get authToken(): string | null {
+    const runtime = this.readRuntimeInfo();
+    if (runtime?.authToken) {
+      this.resolvedAuthToken = runtime.authToken;
+      return runtime.authToken;
+    }
+    return this.lastEndpoint?.authToken ?? this.resolvedAuthToken;
+  }
+
+  readRuntimeInfo(): DaemonRuntimeInfoFile | null {
+    const raw = this.readFileImpl(this.runtimeInfoPath);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as DaemonRuntimeInfoFile;
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    } catch {
+      // Ignore partial or malformed runtime info file.
+    }
+    return null;
   }
 
   get baseUrl(): string {
@@ -163,13 +214,17 @@ export class DaemonManager {
   }
 
   get currentEndpoint(): DaemonEndpointInfo {
+    const runtime = this.readRuntimeInfo();
+    const token =
+      runtime?.authToken ?? this.lastEndpoint?.authToken ?? this.resolvedAuthToken;
     return (
       this.lastEndpoint ?? {
-        httpUrl: this.baseUrl,
-        wsUrl: this.wsUrl,
-        socketPath: this.socketPath,
-        pid: this.spawnedPid,
-        version: null,
+        httpUrl: runtime?.httpUrl ?? this.baseUrl,
+        wsUrl: runtime?.wsUrl ?? this.wsUrl,
+        socketPath: runtime?.socketPath ?? this.socketPath,
+        authToken: token,
+        pid: runtime?.pid ?? this.spawnedPid,
+        version: runtime?.version ?? null,
         spawned: this.spawnedPid !== null,
         healthy: false,
       }
@@ -200,12 +255,18 @@ export class DaemonManager {
   async ensureRunning(): Promise<DaemonEndpointInfo> {
     const existing = await this.probeHealth();
     if (existing) {
+      const runtime = this.readRuntimeInfo();
+      const authToken = runtime?.authToken ?? this.resolvedAuthToken ?? null;
+      if (authToken) {
+        this.resolvedAuthToken = authToken;
+      }
       this.lastEndpoint = {
-        httpUrl: existing.httpUrl ?? this.baseUrl,
-        wsUrl: existing.wsUrl ?? this.wsUrl,
-        socketPath: existing.socketPath ?? this.socketPath,
-        pid: existing.pid ?? null,
-        version: existing.version ?? null,
+        httpUrl: existing.httpUrl ?? runtime?.httpUrl ?? this.baseUrl,
+        wsUrl: existing.wsUrl ?? runtime?.wsUrl ?? this.wsUrl,
+        socketPath: existing.socketPath ?? runtime?.socketPath ?? this.socketPath,
+        authToken,
+        pid: existing.pid ?? runtime?.pid ?? null,
+        version: existing.version ?? runtime?.version ?? null,
         spawned: false,
         healthy: true,
       };
@@ -218,6 +279,10 @@ export class DaemonManager {
       );
     }
 
+    const spawnAuthToken =
+      this.env['TINA_AUTH_TOKEN']?.trim() || crypto.randomBytes(32).toString('hex');
+    this.resolvedAuthToken = spawnAuthToken;
+
     const child = this.spawnImpl(this.nodeExecutable, [this.daemonEntryPath], {
       detached: true,
       stdio: 'ignore',
@@ -227,6 +292,7 @@ export class DaemonManager {
         TINA_SOCKET_PATH: this.socketPath,
         TINA_HTTP_HOST: this.host,
         TINA_HTTP_PORT: String(this.port),
+        TINA_AUTH_TOKEN: spawnAuthToken,
       },
     });
     child.unref();
@@ -236,12 +302,16 @@ export class DaemonManager {
     while (Date.now() <= deadline) {
       const health = await this.probeHealth();
       if (health) {
+        const runtime = this.readRuntimeInfo();
+        const authToken = runtime?.authToken ?? spawnAuthToken;
+        this.resolvedAuthToken = authToken;
         this.lastEndpoint = {
-          httpUrl: health.httpUrl ?? this.baseUrl,
-          wsUrl: health.wsUrl ?? this.wsUrl,
-          socketPath: health.socketPath ?? this.socketPath,
-          pid: health.pid ?? this.spawnedPid,
-          version: health.version ?? null,
+          httpUrl: health.httpUrl ?? runtime?.httpUrl ?? this.baseUrl,
+          wsUrl: health.wsUrl ?? runtime?.wsUrl ?? this.wsUrl,
+          socketPath: health.socketPath ?? runtime?.socketPath ?? this.socketPath,
+          authToken,
+          pid: health.pid ?? runtime?.pid ?? this.spawnedPid,
+          version: health.version ?? runtime?.version ?? null,
           spawned: true,
           healthy: true,
         };

@@ -29,6 +29,8 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
+let activeAuthToken = '';
+
 async function rpc<R = unknown>(
   baseUrl: string,
   method: string,
@@ -36,7 +38,10 @@ async function rpc<R = unknown>(
 ): Promise<JsonRpcResponse<R>> {
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${activeAuthToken}`,
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'm4-ingress', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
@@ -55,6 +60,7 @@ describe('M4 Generic Message Proxy Gateway (Webhook, Feishu WS, Prefilter+Deboun
     const cfg = loadDaemonConfig({ TINA_DATA_DIR: dir, TINA_HTTP_PORT: '0' });
     const daemon = new TinaDaemon(cfg);
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     try {
       // Create Webhook channel with secret, blocked chat, allowlist, keyword block, and 40ms test debounce
@@ -295,6 +301,7 @@ describe('M4 Generic Message Proxy Gateway (Webhook, Feishu WS, Prefilter+Deboun
 
     const daemon = new TinaDaemon(cfg, { feishuClientFactory: mockFeishuFactory });
     await daemon.start();
+    activeAuthToken = daemon.authToken;
 
     const events: DaemonEventEnvelope[] = [];
     const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));

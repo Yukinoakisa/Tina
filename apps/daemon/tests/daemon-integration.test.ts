@@ -62,10 +62,15 @@ async function callHttpRpc<R = unknown>(
   baseUrl: string,
   method: string,
   params?: unknown,
+  authToken?: string,
 ): Promise<JsonRpcResponse<R>> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authToken) {
+    headers['authorization'] = `Bearer ${authToken}`;
+  }
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: 'http-1', method, params }),
   });
   return (await res.json()) as JsonRpcResponse<R>;
@@ -103,6 +108,8 @@ describe('TinaDaemon end-to-end integration', () => {
       const httpInfo = await callHttpRpc<{ wsUrl: string; httpUrl: string }>(
         daemon.httpTransport.baseUrl,
         'daemon.info',
+        undefined,
+        daemon.authToken,
       );
       expect('result' in httpInfo).toBe(true);
       const wsUrl = 'result' in httpInfo ? httpInfo.result.wsUrl : '';
@@ -110,7 +117,7 @@ describe('TinaDaemon end-to-end integration', () => {
 
       // 3. Connect WebSocket & SSE listeners before dispatching work
       const wsEvents: DaemonEventEnvelope[] = [];
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(daemon.authToken)}`);
       await new Promise<void>((resolve, reject) => {
         ws.once('open', () => resolve());
         ws.once('error', reject);
@@ -127,6 +134,7 @@ describe('TinaDaemon end-to-end integration', () => {
 
       const sseController = new AbortController();
       const sseRes = await fetch(`${daemon.httpTransport.baseUrl}/events`, {
+        headers: { authorization: `Bearer ${daemon.authToken}` },
         signal: sseController.signal,
       });
       expect(sseRes.status).toBe(200);
@@ -137,6 +145,7 @@ describe('TinaDaemon end-to-end integration', () => {
         daemon.httpTransport.baseUrl,
         'items.create',
         { title: 'Verify dual transport' },
+        daemon.authToken,
       );
       expect('result' in createdItemRes).toBe(true);
       const itemId = 'result' in createdItemRes ? createdItemRes.result.item.id : '';
@@ -144,13 +153,18 @@ describe('TinaDaemon end-to-end integration', () => {
       const dispatchRes = await callHttpRpc<{
         session: { id: string };
         turn: { text: string };
-      }>(daemon.httpTransport.baseUrl, 'sessions.dispatch', {
-        botId: TINA_SYSTEM_BOT_ID,
-        itemId,
-        harnessId: 'mock',
-        modelId: 'mock-fast',
-        prompt: 'Hello Tina',
-      });
+      }>(
+        daemon.httpTransport.baseUrl,
+        'sessions.dispatch',
+        {
+          botId: TINA_SYSTEM_BOT_ID,
+          itemId,
+          harnessId: 'mock',
+          modelId: 'mock-fast',
+          prompt: 'Hello Tina',
+        },
+        daemon.authToken,
+      );
       expect('result' in dispatchRes).toBe(true);
       if ('result' in dispatchRes) {
         expect(dispatchRes.result.turn.text).toContain('Ack: Hello Tina');
@@ -407,6 +421,7 @@ describe('TinaDaemon end-to-end integration', () => {
           harnessId: 'mock',
           modelId: 'mock-fast',
         },
+        daemon.authToken,
       );
       expect('result' in createdRes).toBe(true);
       const sessionId = 'result' in createdRes ? createdRes.result.session.id : '';
@@ -440,6 +455,7 @@ describe('TinaDaemon end-to-end integration', () => {
         daemon.httpTransport.baseUrl,
         'sessions.delete',
         { sessionId },
+        daemon.authToken,
       );
       expect('result' in deleteRes && deleteRes.result.deleted).toBe(true);
 
@@ -479,6 +495,7 @@ describe('TinaDaemon end-to-end integration', () => {
           sessionId: archivedSession.id,
           prompt: 'Should be rejected',
         },
+        daemon.authToken,
       );
       expect('error' in sendArchivedRes).toBe(true);
       if ('error' in sendArchivedRes) {

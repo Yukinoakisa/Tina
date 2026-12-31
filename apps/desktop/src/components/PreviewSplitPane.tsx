@@ -227,13 +227,14 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
   const [file, setFile] = useState<PreviewFileResult | null>(null);
 
   const filePath = tab.target.kind === 'file' ? tab.target.path : '';
+  const fileSessionId = tab.target.kind === 'file' ? tab.target.sessionId : undefined;
 
   useEffect(() => {
     if (!filePath) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void readPreviewFile(filePath)
+    void readPreviewFile(filePath, undefined, fileSessionId)
       .then((res) => {
         if (!cancelled) setFile(res);
       })
@@ -249,7 +250,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     return () => {
       cancelled = true;
     };
-  }, [filePath, readPreviewFile]);
+  }, [filePath, fileSessionId, readPreviewFile]);
 
   if (loading) {
     return <div className="p-6 text-[12.5px] text-ink-muted">Loading {filePath}...</div>;

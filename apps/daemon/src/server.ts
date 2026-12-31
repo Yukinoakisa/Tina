@@ -1,14 +1,20 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { TinaError } from '@tina/core';
 import type { DaemonConfig } from './config.js';
 import { RpcRouter } from './rpc/router.js';
-import { readPreviewDiff, readPreviewFile } from './services/preview.js';
+import {
+  readPreviewDiff,
+  readPreviewFile,
+  type PreviewAccessPolicy,
+} from './services/preview.js';
 import {
   createServiceContainer,
   type DaemonServiceContainer,
   type ServiceContainerOptions,
 } from './services/registry.js';
+import { redactChannelSecrets } from './storage/sqlite-store.js';
 import { HttpTransport } from './transport/http-server.js';
 import { UnixSocketTransport } from './transport/unix-socket.js';
 
@@ -38,14 +44,72 @@ export class TinaDaemon {
       config.httpPort,
       this.router,
       this.services.eventBus,
+      config.authToken,
       () => ({
         version: DAEMON_VERSION,
-        socketPath: this.config.socketPath,
-        startedAt: this.services.startedAt,
       }),
       (channelId, headers, rawBody) =>
         this.services.ingress.handleWebhook(channelId, headers, rawBody),
     );
+  }
+
+  get authToken(): string {
+    return this.config.authToken;
+  }
+
+  private async buildPreviewAccessPolicy(
+    sessionId?: string,
+  ): Promise<PreviewAccessPolicy> {
+    const { store, transcripts, controlPlane } = this.services;
+    const allowedRoots = new Set<string>([
+      path.join(os.tmpdir(), 'tina-attachments'),
+    ]);
+    const allowedFiles = new Set<string>();
+
+    for (const project of store.listProjects()) {
+      if (project.rootPath) allowedRoots.add(project.rootPath);
+    }
+    for (const session of store.listSessions({ includeArchived: true })) {
+      if (session.worktreePath) allowedRoots.add(session.worktreePath);
+      if (session.repoPath) allowedRoots.add(session.repoPath);
+    }
+    for (const worker of store.listWorkers()) {
+      if (worker.worktreePath) allowedRoots.add(worker.worktreePath);
+      if (worker.repoPath) allowedRoots.add(worker.repoPath);
+    }
+
+    if (sessionId) {
+      const events = await transcripts.readRawEvents(sessionId);
+      for (const entry of events) {
+        if (entry.type === 'turn_user' && entry.attachments) {
+          for (const att of entry.attachments) {
+            if (att.path) allowedFiles.add(att.path);
+          }
+        }
+      }
+      const queued = controlPlane.listQueuedMessages(sessionId);
+      for (const item of queued.queue) {
+        if (item.attachments) {
+          for (const att of item.attachments) {
+            if (att.path) allowedFiles.add(att.path);
+          }
+        }
+      }
+    }
+
+    const forbiddenRoots = [
+      path.dirname(this.config.dbPath),
+      path.dirname(this.config.runtimeInfoPath),
+      this.config.transcriptsDir,
+      this.config.memoryDir,
+    ];
+
+    return {
+      allowedRoots: Array.from(allowedRoots),
+      allowedFiles: Array.from(allowedFiles),
+      forbiddenRoots,
+      forbiddenDirectDirs: [this.config.dataDir],
+    };
   }
 
   private registerHandlers(): void {
@@ -258,16 +322,25 @@ export class TinaDaemon {
       }))
 
       // Channels, Filter Rules, Cron Jobs, Ingress, Usage
-      .register('channels.list', () => ({ channels: store.listChannels() }))
+      .register('channels.list', () => ({
+        channels: store.listChannels().map(redactChannelSecrets),
+      }))
+      .register('channels.get', (params) => {
+        const channel = store.getChannel(params.channelId);
+        if (!channel) {
+          throw new TinaError('NOT_FOUND', `Channel not found: ${params.channelId}`);
+        }
+        return { channel: redactChannelSecrets(channel) };
+      })
       .register('channels.create', async (params) => {
         const channel = store.createChannel(params);
         await ingress.syncChannels();
-        return { channel: store.getChannel(channel.id) ?? channel };
+        return { channel: redactChannelSecrets(store.getChannel(channel.id) ?? channel) };
       })
       .register('channels.update', async (params) => {
         const channel = store.updateChannel(params);
         await ingress.syncChannels();
-        return { channel: store.getChannel(channel.id) ?? channel };
+        return { channel: redactChannelSecrets(store.getChannel(channel.id) ?? channel) };
       })
       .register('channels.delete', async (params) => {
         const deleted = store.deleteChannel(params.channelId);
@@ -327,7 +400,15 @@ export class TinaDaemon {
       }))
 
       // Preview Split Pane (safe read-only file & diff readers)
-      .register('preview.readFile', (params) => readPreviewFile(params))
+      .register('preview.readFile', async (params) => {
+        const policy = await this.buildPreviewAccessPolicy(params.sessionId);
+        return readPreviewFile({
+          path: params.path,
+          baseDir: params.baseDir,
+          maxBytes: params.maxBytes,
+          policy,
+        });
+      })
       .register('preview.readDiff', (params) => {
         let resolvedWorktree = params.worktreePath;
         if (!resolvedWorktree && params.sessionId) {
@@ -354,9 +435,11 @@ export class TinaDaemon {
     this.services.cronEngine.start();
     await this.services.ingress.start();
 
-    await fs.mkdir(path.dirname(this.config.runtimeInfoPath), { recursive: true });
+    const runtimeDir = path.dirname(this.config.runtimeInfoPath);
+    await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    const tmpRuntimePath = `${this.config.runtimeInfoPath}.tmp.${process.pid}`;
     await fs.writeFile(
-      this.config.runtimeInfoPath,
+      tmpRuntimePath,
       JSON.stringify(
         {
           name: '@tina/daemon',
@@ -367,12 +450,20 @@ export class TinaDaemon {
           wsUrl: this.httpTransport.wsUrl,
           socketPath: this.config.socketPath,
           dataDir: this.config.dataDir,
+          authToken: this.config.authToken,
         },
         null,
         2,
       ),
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     );
+    if (process.platform !== 'win32') {
+      await fs.chmod(tmpRuntimePath, 0o600).catch(() => undefined);
+    }
+    await fs.rename(tmpRuntimePath, this.config.runtimeInfoPath);
+    if (process.platform !== 'win32') {
+      await fs.chmod(this.config.runtimeInfoPath, 0o600).catch(() => undefined);
+    }
   }
 
   async stop(): Promise<void> {

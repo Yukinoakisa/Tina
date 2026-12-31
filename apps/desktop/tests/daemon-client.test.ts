@@ -139,4 +139,59 @@ describe('TinaDaemonClient concurrent init()', () => {
     ]);
     unsubscribe();
   });
+
+  it('forwards authToken from getDaemonEndpoint() via Authorization Bearer header and WS/SSE token query', async () => {
+    window.tina = {
+      platform: 'darwin',
+      getDaemonEndpoint: vi.fn(async () => ({
+        httpUrl: 'http://127.0.0.1:17997',
+        wsUrl: 'ws://127.0.0.1:17997/ws',
+        socketPath: null,
+        authToken: 'secret_local_token_abc',
+        pid: 123,
+        version: '0.1.0',
+        spawned: false,
+        healthy: true,
+      })),
+      checkDaemonHealth: vi.fn(),
+      openExternal: vi.fn(),
+      windowControl: vi.fn(),
+      invokeRpc: vi.fn(),
+      onDaemonEvent: vi.fn(() => () => {}),
+    };
+
+    const capturedHeaders: Array<Record<string, string>> = [];
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 'rpc_1', result: { ok: true, timestamp: 'now' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const openedWsUrls: string[] = [];
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public readonly url: string) {
+        openedWsUrls.push(url);
+        queueMicrotask(() => this.onopen?.());
+      }
+      close(): void {}
+    }
+
+    const client = new TinaDaemonClient({
+      fetchImpl,
+      webSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    await client.call('daemon.ping');
+    expect(capturedHeaders[0]?.['authorization']).toBe('Bearer secret_local_token_abc');
+
+    const unsub = client.subscribeEvents(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    expect(openedWsUrls).toEqual(['ws://127.0.0.1:17997/ws?token=secret_local_token_abc']);
+    unsub();
+  });
 });

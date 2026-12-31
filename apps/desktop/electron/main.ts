@@ -157,8 +157,13 @@ function startDaemonNotificationStream(): void {
   const connect = async (): Promise<void> => {
     while (!controller.signal.aborted) {
       try {
+        const token = daemonManager.authToken ?? cachedEndpoint.authToken;
+        const headers: Record<string, string> = { accept: 'text/event-stream' };
+        if (token) {
+          headers['authorization'] = `Bearer ${token}`;
+        }
         const res = await fetch(`${daemonManager.baseUrl}/events`, {
-          headers: { accept: 'text/event-stream' },
+          headers,
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
@@ -473,12 +478,13 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('tina:check-health', async () => {
     const health = await daemonManager.probeHealth();
+    const runtime = daemonManager.readRuntimeInfo();
     return {
       healthy: health !== null,
       httpUrl: daemonManager.baseUrl,
       wsUrl: daemonManager.wsUrl,
-      pid: health?.pid ?? null,
-      version: health?.version ?? null,
+      pid: health?.pid ?? runtime?.pid ?? cachedEndpoint.pid ?? null,
+      version: health?.version ?? runtime?.version ?? null,
     };
   });
 
@@ -595,9 +601,14 @@ function registerIpcHandlers(): void {
     'tina:rpc',
     async (_event, payload: { id?: string | number | null; method?: string; params?: unknown }) => {
       try {
+        const token = daemonManager.authToken ?? cachedEndpoint.authToken;
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (token) {
+          headers['authorization'] = `Bearer ${token}`;
+        }
         const res = await fetch(`${daemonManager.baseUrl}/rpc`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers,
           body: JSON.stringify({
             jsonrpc: '2.0',
             id: payload?.id ?? null,

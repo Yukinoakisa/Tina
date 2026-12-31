@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -44,14 +45,75 @@ const EXT_INFO: Record<string, { mimeType: string; language: string | null; isBi
   '.webp': { mimeType: 'image/webp', language: null, isBinary: true },
 };
 
+function isPathInside(targetPath: string, rootPath: string): boolean {
+  const rel = path.relative(rootPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Resolves symlinks for an existing path, or resolves the deepest existing
+ * ancestor and rejoins remaining segments so non-existent targets still
+ * normalize macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp`.
+ */
+export async function resolveRealPathSafe(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    const suffix: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      suffix.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = await fs.realpath(current);
+        return path.join(realParent, ...suffix);
+      } catch {
+        // Keep walking up until an existing ancestor is found.
+      }
+    }
+  }
+}
+
+function getDefaultForbiddenRoots(): string[] {
+  const home = os.homedir();
+  const roots = [
+    path.join(home, '.ssh'),
+    path.join(home, '.gnupg'),
+    path.join(home, '.aws'),
+    path.join(home, '.kube'),
+    path.join(home, '.tina', 'state'),
+    path.join(home, '.tina', 'run'),
+    path.join(home, '.tina', 'transcripts'),
+    path.join(home, '.tina', 'memory'),
+  ];
+  if (process.platform !== 'win32') {
+    roots.push('/etc', '/private/etc', '/proc', '/sys');
+  }
+  return roots;
+}
+
+export interface PreviewAccessPolicy {
+  allowedRoots?: string[];
+  allowedFiles?: string[];
+  forbiddenRoots?: string[];
+  forbiddenDirectDirs?: string[];
+}
+
 /**
  * Safe read-only file reader for the Preview Split Pane.
- * Enforces optional root confinement (`baseDir`), regular-file checks, and size caps.
+ * Enforces strict server-side directory/file whitelists, symlink realpath
+ * confinement, sensitive-path denylists, regular-file checks, and size caps.
  */
 export async function readPreviewFile(input: {
   path: string;
   baseDir?: string;
   maxBytes?: number;
+  policy?: PreviewAccessPolicy;
 }): Promise<PreviewFileResult> {
   if (!input.path || input.path.includes('\0')) {
     throw new TinaError('VALIDATION_ERROR', 'Invalid file path for preview');
@@ -63,11 +125,14 @@ export async function readPreviewFile(input: {
   );
 
   let resolvedPath: string;
+  let resolvedBase: string | null = null;
   if (input.baseDir) {
-    const resolvedBase = path.resolve(input.baseDir);
+    if (input.baseDir.includes('\0')) {
+      throw new TinaError('VALIDATION_ERROR', 'Invalid baseDir for preview');
+    }
+    resolvedBase = path.resolve(input.baseDir);
     resolvedPath = path.resolve(resolvedBase, input.path);
-    const rel = path.relative(resolvedBase, resolvedPath);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!isPathInside(resolvedPath, resolvedBase)) {
       throw new TinaError(
         'FORBIDDEN',
         `Preview path escapes allowed directory: ${input.path}`,
@@ -77,9 +142,87 @@ export async function readPreviewFile(input: {
     resolvedPath = path.resolve(input.path);
   }
 
+  const realTarget = await resolveRealPathSafe(resolvedPath);
+
+  if (resolvedBase) {
+    const realBase = await resolveRealPathSafe(resolvedBase);
+    if (!isPathInside(realTarget, realBase)) {
+      throw new TinaError(
+        'FORBIDDEN',
+        `Preview symlink escapes allowed directory: ${input.path}`,
+      );
+    }
+  }
+
+  const forbiddenRoots = [
+    ...getDefaultForbiddenRoots(),
+    ...(input.policy?.forbiddenRoots ?? []),
+  ];
+  for (const forbidden of forbiddenRoots) {
+    const realForbidden = await resolveRealPathSafe(forbidden);
+    if (isPathInside(realTarget, realForbidden)) {
+      throw new TinaError(
+        'FORBIDDEN',
+        `Preview access to sensitive path is forbidden: ${input.path}`,
+      );
+    }
+  }
+
+  const forbiddenDirectDirs = [
+    path.join(os.homedir(), '.tina'),
+    ...(input.policy?.forbiddenDirectDirs ?? []),
+  ];
+  for (const dir of forbiddenDirectDirs) {
+    const realDir = await resolveRealPathSafe(dir);
+    if (realTarget === realDir || path.dirname(realTarget) === realDir) {
+      throw new TinaError(
+        'FORBIDDEN',
+        `Preview access to daemon data directory is forbidden: ${input.path}`,
+      );
+    }
+  }
+
+  if (input.policy) {
+    const allowedRoots = input.policy.allowedRoots ?? [];
+    const allowedFiles = input.policy.allowedFiles ?? [];
+    let permitted = false;
+
+    for (const root of allowedRoots) {
+      if (!root) continue;
+      const realRoot = await resolveRealPathSafe(root);
+      if (isPathInside(realTarget, realRoot)) {
+        permitted = true;
+        break;
+      }
+    }
+
+    if (!permitted) {
+      for (const allowedFile of allowedFiles) {
+        if (!allowedFile) continue;
+        const realAllowedFile = await resolveRealPathSafe(allowedFile);
+        if (realTarget === realAllowedFile) {
+          permitted = true;
+          break;
+        }
+      }
+    }
+
+    if (!permitted) {
+      throw new TinaError(
+        'FORBIDDEN',
+        `Preview path is outside allowed project, worktree, or attachment whitelist: ${input.path}`,
+      );
+    }
+  } else if (!resolvedBase) {
+    throw new TinaError(
+      'FORBIDDEN',
+      `Preview path requires an allowed directory whitelist: ${input.path}`,
+    );
+  }
+
   let stat;
   try {
-    stat = await fs.stat(resolvedPath);
+    stat = await fs.stat(realTarget);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new TinaError('NOT_FOUND', `Preview file not found: ${resolvedPath}`);
@@ -98,14 +241,14 @@ export async function readPreviewFile(input: {
     );
   }
 
-  const ext = path.extname(resolvedPath).toLowerCase();
+  const ext = path.extname(realTarget).toLowerCase();
   const info = EXT_INFO[ext] ?? {
     mimeType: 'text/plain',
     language: null,
     isBinary: false,
   };
 
-  const buffer = await fs.readFile(resolvedPath);
+  const buffer = await fs.readFile(realTarget);
   const looksBinary =
     info.isBinary === true ||
     (!info.mimeType.startsWith('text/') &&
@@ -115,8 +258,8 @@ export async function readPreviewFile(input: {
 
   if (looksBinary) {
     return {
-      path: resolvedPath,
-      name: path.basename(resolvedPath),
+      path: realTarget,
+      name: path.basename(realTarget),
       mimeType: info.mimeType,
       language: null,
       isBinary: true,
@@ -127,8 +270,8 @@ export async function readPreviewFile(input: {
   }
 
   return {
-    path: resolvedPath,
-    name: path.basename(resolvedPath),
+    path: realTarget,
+    name: path.basename(realTarget),
     mimeType: info.mimeType,
     language: info.language,
     isBinary: false,

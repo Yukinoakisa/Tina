@@ -19,7 +19,7 @@ export class UnixSocketTransport {
   ) {}
 
   async start(): Promise<void> {
-    await fs.mkdir(path.dirname(this.socketPath), { recursive: true });
+    await fs.mkdir(path.dirname(this.socketPath), { recursive: true, mode: 0o700 });
     await fs.rm(this.socketPath, { force: true });
 
     const server = net.createServer((socket) => {
@@ -56,6 +56,10 @@ export class UnixSocketTransport {
         resolve();
       });
     });
+
+    if (process.platform !== 'win32') {
+      await fs.chmod(this.socketPath, 0o600).catch(() => undefined);
+    }
 
     this.server = server;
   }

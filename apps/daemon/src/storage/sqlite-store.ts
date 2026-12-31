@@ -392,11 +392,13 @@ export class TinaStore {
     maxHops?: number;
     tokenBudget?: number;
   }): Bot {
+    const cleanName = validateBotName(input.name);
     const id = input.id ?? makeId('bot');
     const now = new Date().toISOString();
-    const resolvedSlug = input.slug?.trim()
-      ? input.slug.trim()
-      : this.generateUniqueBotSlug(input.name);
+    const resolvedSlug =
+      input.slug !== undefined
+        ? validateBotSlug(input.slug)
+        : this.generateUniqueBotSlug(cleanName);
     const memPaths = resolveBotMemoryPaths(resolvedSlug, this.dataDir);
     const globalGuardrails = this.getGlobalSettings().guardrails;
 
@@ -406,7 +408,7 @@ export class TinaStore {
         .values({
           id,
           slug: resolvedSlug,
-          name: input.name,
+          name: cleanName,
           role: input.role ?? 'specialist',
           description: input.description ?? null,
           systemPrompt: input.systemPrompt ?? null,
@@ -467,11 +469,38 @@ export class TinaStore {
       throw new TinaError('NOT_FOUND', `Bot not found: ${input.botId}`);
     }
 
+    const rawInput = input as Record<string, unknown>;
+    const isProtectedSystemBot =
+      existing.isSystem ||
+      existing.id === TINA_SYSTEM_BOT_ID ||
+      existing.slug === TINA_SYSTEM_BOT_SLUG;
+
+    if (isProtectedSystemBot) {
+      if (
+        rawInput['name'] !== undefined ||
+        rawInput['slug'] !== undefined ||
+        rawInput['isSystem'] !== undefined ||
+        rawInput['isBuiltin'] !== undefined
+      ) {
+        throw new TinaError(
+          'FORBIDDEN',
+          'Built-in coordinator Bot Tina core identity fields (name, slug, isSystem) cannot be modified',
+        );
+      }
+    }
+
+    if (rawInput['slug'] !== undefined) {
+      validateBotSlug(rawInput['slug']);
+    }
+
+    const nextName =
+      input.name !== undefined ? validateBotName(input.name) : existing.name;
+
     const now = new Date().toISOString();
     this.db
       .update(bots)
       .set({
-        name: input.name ?? existing.name,
+        name: nextName,
         description:
           input.description === undefined ? existing.description : input.description,
         systemPrompt:
@@ -1379,13 +1408,18 @@ export class TinaStore {
       throw new TinaError('NOT_FOUND', `Channel not found: ${input.channelId}`);
     }
 
+    const mergedConfigJson =
+      input.configJson !== undefined
+        ? mergeChannelConfigPreservingSecrets(existing.configJson, input.configJson)
+        : existing.configJson;
+
     const now = new Date().toISOString();
     this.db
       .update(channels)
       .set({
         name: input.name ?? existing.name,
         enabled: input.enabled ?? existing.enabled,
-        configJson: input.configJson ?? existing.configJson,
+        configJson: mergedConfigJson,
         debounceMs: input.debounceMs ?? existing.debounceMs,
         status: input.status ?? existing.status,
         lastError: input.lastError === undefined ? existing.lastError : input.lastError,
@@ -1753,6 +1787,120 @@ export class TinaStore {
       entries,
     };
   }
+}
+
+const BOT_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function validateBotName(name: unknown): string {
+  if (typeof name !== 'string' || name.trim().length === 0) {
+    throw new TinaError('VALIDATION_ERROR', 'Bot name cannot be empty or whitespace');
+  }
+  return name.trim();
+}
+
+function validateBotSlug(slug: unknown): string {
+  if (typeof slug !== 'string') {
+    throw new TinaError('VALIDATION_ERROR', 'Invalid bot slug: expected string');
+  }
+  const trimmed = slug.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    !BOT_SLUG_PATTERN.test(trimmed)
+  ) {
+    throw new TinaError(
+      'VALIDATION_ERROR',
+      `Invalid bot slug "${slug}": must match /^[a-z0-9][a-z0-9_-]{0,63}$/`,
+    );
+  }
+  return trimmed;
+}
+
+const CHANNEL_SECRET_KEYS = ['secret', 'appSecret'] as const;
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...(parsed as Record<string, unknown>) };
+    }
+  } catch {
+    // Ignore malformed JSON.
+  }
+  return {};
+}
+
+function isUnchangedOrPlaceholderSecret(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/^[•*]+$/.test(trimmed) || trimmed === '[REDACTED]') return true;
+  return false;
+}
+
+function mergeChannelConfigPreservingSecrets(
+  existingConfigJson: string,
+  incomingConfigJson: string,
+): string {
+  const existingCfg = parseJsonObject(existingConfigJson);
+  const nextCfg = parseJsonObject(incomingConfigJson);
+
+  for (const key of CHANNEL_SECRET_KEYS) {
+    const clearFlagKey = key === 'secret' ? 'clearSecret' : 'clearAppSecret';
+    if (nextCfg[clearFlagKey] === true) {
+      delete nextCfg[key];
+    } else if (isUnchangedOrPlaceholderSecret(nextCfg[key])) {
+      const prev = existingCfg[key];
+      if (typeof prev === 'string' && prev.trim().length > 0) {
+        nextCfg[key] = prev;
+      } else {
+        delete nextCfg[key];
+      }
+    } else {
+      nextCfg[key] = String(nextCfg[key]).trim();
+    }
+    delete nextCfg[clearFlagKey];
+  }
+
+  delete nextCfg['hasSecret'];
+  delete nextCfg['hasAppSecret'];
+  return JSON.stringify(nextCfg);
+}
+
+/**
+ * Redacts plaintext channel credentials (`secret`, `appSecret`) before sending
+ * a `Channel` object across RPC boundaries.
+ */
+export function redactChannelSecrets(channel: Channel): Channel {
+  const cfg = parseJsonObject(channel.configJson);
+  const hasSecret =
+    typeof cfg['secret'] === 'string' && cfg['secret'].trim().length > 0;
+  const hasAppSecret =
+    typeof cfg['appSecret'] === 'string' && cfg['appSecret'].trim().length > 0;
+
+  delete cfg['secret'];
+  delete cfg['appSecret'];
+
+  if (hasSecret) {
+    cfg['hasSecret'] = true;
+  } else if (channel.type === 'webhook') {
+    cfg['hasSecret'] = false;
+  }
+
+  if (hasAppSecret) {
+    cfg['hasAppSecret'] = true;
+  } else if (channel.type === 'feishu_ws') {
+    cfg['hasAppSecret'] = false;
+  }
+
+  return {
+    ...channel,
+    configJson: JSON.stringify(cfg),
+  };
 }
 
 export function makeId(prefix: string): string {
