@@ -12,6 +12,7 @@ import {
   Sun,
 } from 'lucide-react';
 import type { Bot } from '@tina/core';
+import { useImeGuard } from '../lib/ime-guard.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 
 interface CommandPaletteProps {
@@ -34,6 +35,8 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
     selectBot,
     openSettings,
   } = useTinaStore();
+
+  const paletteIme = useImeGuard();
 
   const orderedSessions = useMemo(() => {
     return [...sessions]
@@ -65,6 +68,13 @@ export function CommandPalette({ onOpenBotEditor }: CommandPaletteProps) {
             <Search size={16} strokeWidth={1.5} className="text-ink-muted" />
             <Command.Input
               autoFocus
+              onCompositionStart={paletteIme.onCompositionStart}
+              onCompositionEnd={paletteIme.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && paletteIme.isComposing(e)) {
+                  e.stopPropagation();
+                }
+              }}
               placeholder="Switch Bot, jump to session or Item, change theme..."
               className="w-full bg-transparent text-[13.5px] text-ink placeholder:text-ink-muted focus:outline-none"
             />

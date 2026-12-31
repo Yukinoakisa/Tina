@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@tina/core';
 import { extractPreviewChips } from '../lib/content-parser.js';
+import { useImeGuard } from '../lib/ime-guard.js';
 import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
 import {
   LiveTurnActivity,
@@ -89,6 +90,8 @@ export function RightItemsPane() {
   const [sendingItem, setSendingItem] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const itemThreadRef = useRef<HTMLDivElement | null>(null);
+  const itemComposerIme = useImeGuard();
+  const newItemIme = useImeGuard();
 
   const filteredItems = useMemo(() => {
     if (!projectFilterId) return items;
@@ -208,7 +211,7 @@ export function RightItemsPane() {
   };
 
   const handleItemKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (itemComposerIme.shouldSubmitOnEnter(e)) {
       e.preventDefault();
       void handleSendItemMessage();
     }
@@ -514,6 +517,8 @@ export function RightItemsPane() {
               value={itemDraft}
               onChange={(e) => setItemDraft(e.target.value)}
               onKeyDown={handleItemKeyDown}
+              onCompositionStart={itemComposerIme.onCompositionStart}
+              onCompositionEnd={itemComposerIme.onCompositionEnd}
               rows={1}
               placeholder="Reply in this Item..."
               aria-label="Reply in this Item"
@@ -611,8 +616,13 @@ export function RightItemsPane() {
               type="text"
               value={newItemTitle}
               onChange={(e) => setNewItemTitle(e.target.value)}
+              onCompositionStart={newItemIme.onCompositionStart}
+              onCompositionEnd={newItemIme.onCompositionEnd}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleCreateItem();
+                if (newItemIme.shouldSubmitOnEnter(e, { allowShift: true })) {
+                  e.preventDefault();
+                  void handleCreateItem();
+                }
                 if (e.key === 'Escape') setCreatingItem(false);
               }}
               placeholder="New item title..."

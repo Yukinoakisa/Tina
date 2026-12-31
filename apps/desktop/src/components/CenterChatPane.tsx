@@ -38,6 +38,7 @@ import type {
   ThinkingLevel,
 } from '@tina/core';
 import { extractPreviewChips, type MessagePreviewChip } from '../lib/content-parser.js';
+import { useImeGuard } from '../lib/ime-guard.js';
 import {
   findModelDescriptor,
   getHarnessDisplayName,
@@ -142,6 +143,7 @@ export function CenterChatPane() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const composerIme = useImeGuard();
 
   const turns = activeSession ? turnsBySessionId[activeSession.id] ?? [] : [];
   const streaming = activeSession ? streamingBySessionId[activeSession.id] : undefined;
@@ -471,7 +473,7 @@ export function CenterChatPane() {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (composerIme.shouldSubmitOnEnter(e)) {
       e.preventDefault();
       void handleSend();
     }
@@ -984,6 +986,8 @@ export function CenterChatPane() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
+              onCompositionStart={composerIme.onCompositionStart}
+              onCompositionEnd={composerIme.onCompositionEnd}
               onPaste={handlePaste}
               onFocus={() => setFocusedComposer(true)}
               onBlur={() => setFocusedComposer(false)}
