@@ -1201,7 +1201,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     // 1. Open Diff preview
     const diffBtn = await within(center).findByRole('button', {
-      name: /Working tree diff/i,
+      name: /工作区变更/i,
     });
     await user.click(diffBtn);
     const preview = await screen.findByTestId('preview-split-pane');
@@ -1218,7 +1218,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     // 3. Open URL preview as a third tab
     await user.click(
-      within(center).getByRole('button', { name: /example\.com\/tina-spec.*Web preview/i }),
+      within(center).getByRole('button', { name: /example\.com\/tina-spec.*网页预览/i }),
     );
     await waitFor(() => {
       expect(within(preview).getByLabelText('Preview URL')).toHaveValue(
@@ -1229,7 +1229,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     // Verify 3 tabs exist and switching back to Diff works
     expect(within(preview).getAllByRole('tab')).toHaveLength(3);
     await user.click(
-      within(preview).getByRole('button', { name: /^Working tree diff$/i }),
+      within(preview).getByRole('button', { name: /^工作区变更$/i }),
     );
     await waitFor(() => {
       expect(within(preview).getByText('+2')).toBeInTheDocument();
@@ -1255,10 +1255,10 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const { client, calls } = createMockDaemonClient();
     render(<App client={client} />);
 
-    // Center chat pane structured Diff summary chip (`2 files · +61 -11`)
+    // Center chat pane structured Diff summary chip (`2 个文件 · +61 -11`)
     const center = await screen.findByTestId('center-chat-pane');
     const centerDiffChip = await within(center).findByTestId('diff-summary-chip-turn_1');
-    expect(centerDiffChip).toHaveTextContent('2 files · +61 -11');
+    expect(centerDiffChip).toHaveTextContent('2 个文件 · +61 -11');
 
     await user.click(centerDiffChip);
     const preview = await screen.findByTestId('preview-split-pane');
@@ -1456,7 +1456,8 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await user.click(within(simSection).getByRole('button', { name: /发送测试/i }));
 
     const simResult = await within(simSection).findByTestId('ingress-simulator-result');
-    expect(simResult).toHaveTextContent('NEW_ITEM');
+    expect(simResult).toHaveTextContent('预过滤：放行');
+    expect(simResult).toHaveTextContent('新建待办');
     expect(simResult).toHaveTextContent('建议回复草稿');
 
     await user.click(within(simResult).getByRole('button', { name: '复制回复草稿' }));

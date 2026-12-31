@@ -386,6 +386,7 @@ describe('Third-pane Markdown rendering, unified link routing, and HTML preview'
       path: '/workspace/交付/hello-world.html',
       sessionId: 'sess_md_item',
     });
+    expect(previewReadCalls[0]).not.toHaveProperty('baseDir');
 
     // 5. HTML Preview defaults to sandboxed web preview iframe, toggles to source, and opens externally
     const iframe = await within(previewPane).findByTestId('html-preview-iframe');

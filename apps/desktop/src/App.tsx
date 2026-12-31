@@ -223,23 +223,29 @@ function WorkbenchShell() {
         onOpenChange={setBotEditorOpen}
       />
 
-      {/* Restrained bottom-right toast notification */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            key={toast.id}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 10 }}
-            transition={{ duration: 0.14 }}
-            role="status"
-            onClick={clearToast}
-            className="fixed bottom-4 right-4 z-50 cursor-pointer rounded-md bg-elevated px-3.5 py-2 text-[12.5px] text-ink shadow-[var(--shadow-popover)]"
-          >
-            {toast.message}
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Restrained top-center toast notification (never blocks bottom composers/send buttons) */}
+      <div
+        data-testid="toast-container"
+        className="fixed top-4 left-1/2 -translate-x-1/2 z-50 pointer-events-none flex flex-col items-center gap-2"
+      >
+        <AnimatePresence>
+          {toast && (
+            <motion.div
+              key={toast.id}
+              data-testid="toast-notice"
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.14 }}
+              role="status"
+              onClick={clearToast}
+              className="pointer-events-auto max-w-[min(420px,calc(100vw-2rem))] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-elevated px-3.5 py-2 text-center text-[12.5px] text-ink shadow-[var(--shadow-popover)] break-words"
+            >
+              {toast.message}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
     </div>
   );
 }

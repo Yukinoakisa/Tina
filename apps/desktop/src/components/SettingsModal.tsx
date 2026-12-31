@@ -31,6 +31,7 @@ import {
   type HarnessId,
   type IngressProcessResult,
   type ThinkingLevel,
+  type TriageDecision,
 } from '@tina/core';
 import {
   filterVisibleHarnessesForUi,
@@ -132,6 +133,36 @@ function getFilterActionLabel(action: FilterRuleAction): string {
       return '路由至机器人';
     case 'create_item':
       return '自动建待办';
+  }
+}
+
+function getPrefilterActionLabel(
+  action: IngressProcessResult['prefilter']['action'],
+  forcedAction?: IngressProcessResult['prefilter']['forcedAction'],
+): string {
+  if (action === 'passed') {
+    if (forcedAction === 'create_item') return '放行 · 新建待办';
+    if (forcedAction === 'route_bot') return '放行 · 路由到机器人';
+    return '放行';
+  }
+  switch (action) {
+    case 'blocked':
+      return '拦截';
+    case 'deduped':
+      return '去重忽略';
+    case 'queued':
+      return '防抖合并中';
+  }
+}
+
+function getTriageDecisionLabel(decision: TriageDecision): string {
+  switch (decision) {
+    case 'NEW_ITEM':
+      return '新建待办';
+    case 'UPDATE_ITEM':
+      return '更新待办';
+    case 'IGNORE':
+      return '忽略';
   }
 }
 
@@ -600,9 +631,9 @@ export function SettingsModal() {
       const res = await simulateIngressMessage({
         channelId: simChannelId,
         conversationId: simConversation.trim() || 'sim-chat',
-        conversationName: simConversation.trim() || 'Simulated Chat',
+        conversationName: simConversation.trim() || '模拟会话',
         senderId: simSender.trim() || 'sim-user',
-        senderName: simSender.trim() || 'Tester',
+        senderName: simSender.trim() || '测试用户',
         text: simText.trim(),
         mentionsBot: simMentionsBot,
         bypassDebounce: true,
@@ -1579,12 +1610,15 @@ export function SettingsModal() {
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono font-semibold text-ink">
-                                预过滤：{simResult.prefilter.action}
+                              <span className="font-semibold text-ink">
+                                预过滤：{getPrefilterActionLabel(
+                                  simResult.prefilter.action,
+                                  simResult.prefilter.forcedAction,
+                                )}
                               </span>
                               {simResult.triage && (
-                                <span className="rounded-xs bg-surface px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent shadow-[var(--shadow-card)]">
-                                  {simResult.triage.decision}
+                                <span className="rounded-xs bg-surface px-1.5 py-0.5 text-[11px] font-medium text-accent shadow-[var(--shadow-card)]">
+                                  {getTriageDecisionLabel(simResult.triage.decision)}
                                 </span>
                               )}
                             </div>

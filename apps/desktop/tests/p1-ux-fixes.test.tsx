@@ -217,7 +217,7 @@ describe('P1 #4, #5, #6, #7, #8 frontend UX & reliability fixes', () => {
     // Open PreviewSplitPane via URL chip
     const center = await screen.findByTestId('center-chat-pane');
     const urlChip = await within(center).findByRole('button', {
-      name: /example\.com\/docs.*Web preview/i,
+      name: /example\.com\/docs.*网页预览/i,
     });
     await user.click(urlChip);
     expect(await screen.findByTestId('preview-split-pane')).toBeInTheDocument();

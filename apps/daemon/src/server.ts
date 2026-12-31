@@ -69,6 +69,7 @@ export class TinaDaemon {
     const { store, transcripts, controlPlane } = this.services;
     const allowedRoots = new Set<string>([
       path.join(os.tmpdir(), 'tina-attachments'),
+      this.config.worktreesDir,
     ]);
     const allowedFiles = new Set<string>();
 
@@ -467,8 +468,9 @@ export class TinaDaemon {
 
       // Preview Split Pane (safe read-only file & diff readers)
       .register('preview.readFile', async (params) => {
-        let effectiveBaseDir = params.baseDir;
-        if (!effectiveBaseDir && params.sessionId) {
+        const isAbsolutePath = path.isAbsolute(params.path);
+        let effectiveBaseDir = isAbsolutePath ? undefined : params.baseDir;
+        if (!isAbsolutePath && !effectiveBaseDir && params.sessionId) {
           const session = store.getSession(params.sessionId);
           if (session) {
             const directProject = session.projectId
@@ -486,7 +488,7 @@ export class TinaDaemon {
               session.worktreePath ?? session.repoPath ?? project?.rootPath ?? undefined;
           }
         }
-        if (!path.isAbsolute(params.path) && !effectiveBaseDir) {
+        if (!isAbsolutePath && !effectiveBaseDir) {
           throw new TinaError(
             'VALIDATION_ERROR',
             `Relative preview path requires a valid session or project baseDir: ${params.path}`,

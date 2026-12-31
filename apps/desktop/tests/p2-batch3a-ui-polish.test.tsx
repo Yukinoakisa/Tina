@@ -395,7 +395,7 @@ describe('P2 Batch 3A UI polish', () => {
     await user.click(screen.getByRole('button', { name: /b\.ts/ }));
     await user.click(screen.getByRole('button', { name: /c\.ts/ }));
     await user.click(screen.getByRole('button', { name: /d\.ts/ }));
-    await user.click(screen.getByRole('button', { name: /Working tree diff/ }));
+    await user.click(screen.getByRole('button', { name: /工作区变更/ }));
 
     const previewPane = await screen.findByTestId('preview-split-pane');
     const tabs = within(previewPane).getAllByRole('tab');

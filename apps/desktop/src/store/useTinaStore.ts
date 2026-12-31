@@ -1226,7 +1226,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         }
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to remove queued message',
+          err instanceof Error ? err.message : '移除排队消息失败',
           'error',
         );
       }
@@ -1260,7 +1260,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         void loadSessionHistory(sessionId);
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to interrupt with queued message',
+          err instanceof Error ? err.message : '立即插队发送失败',
           'error',
         );
       }
@@ -1431,7 +1431,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       await refreshUsageAndAutomation();
     } catch (err) {
       notify(
-        err instanceof Error ? `Daemon unreachable: ${err.message}` : 'Failed to connect to Daemon',
+        err instanceof Error
+          ? `后台服务暂时不可达：${err.message}`
+          : '后台服务暂时不可达',
         'warning',
       );
     } finally {
@@ -2008,18 +2010,15 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             }));
             notify(
               ev.activeItemsIncluded > 0
-                ? `Rolled over to fresh Home session (${ev.activeItemsIncluded} active items carried)`
-                : 'Rolled over to fresh Home session',
+                ? `已开启新主会话（保留 ${ev.activeItemsIncluded} 项进行中待办）`
+                : '已开启新主会话',
               'info',
             );
             break;
 
           case 'memory.distilled':
             if (ev.addedCount > 0) {
-              notify(
-                `Distilled ${ev.addedCount} memory ${ev.addedCount === 1 ? 'entry' : 'entries'}`,
-                'info',
-              );
+              notify(`已提炼 ${ev.addedCount} 条长期记忆`, 'info');
             }
             break;
 
@@ -2191,7 +2190,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             setApprovals((prev) =>
               prev.some((a) => a.id === ev.approval.id) ? prev : [ev.approval, ...prev],
             );
-            notify(`Circuit breaker tripped: ${ev.approval.title}`, 'warning');
+            notify(`触发协作熔断：${ev.approval.title}`, 'warning');
             break;
 
           case 'worker.status':
@@ -2323,7 +2322,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     const title =
       target.title ??
       (target.kind === 'diff'
-        ? target.filePath ?? 'Working tree diff'
+        ? target.filePath ?? '工作区变更'
         : target.kind === 'file'
           ? target.path.split('/').pop() ?? target.path
           : target.url);
@@ -2549,7 +2548,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           }
           await loadSessionHistory(params.sessionId);
         } catch (err) {
-          const errorMsg = err instanceof Error ? err.message : 'Failed to queue message';
+          const errorMsg = err instanceof Error ? err.message : '消息加入排队失败';
           notify(errorMsg, 'error');
         }
         return;
@@ -2651,7 +2650,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           await loadSessionHistory(res.syncedSessionId);
         }
       } catch (err) {
-        const errorMsg = err instanceof Error ? err.message : 'Failed to send message';
+        const errorMsg = err instanceof Error ? err.message : '发送消息失败';
         setStreamingBySessionId((prev) => {
           if (!prev[params.sessionId]) return prev;
           const copy = { ...prev };
@@ -2833,7 +2832,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         });
       }
       await loadSessionHistory(sessionId);
-      notify('Generation stopped', 'info');
+      notify('已停止生成', 'info');
     },
     [client, loadSessionHistory, notify, rememberCancelledTurnId, rememberCancelledWorkerId],
   );
@@ -2857,14 +2856,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         setTurnsBySessionId((prev) => ({ ...prev, [res.newSession.id]: [] }));
         notify(
           res.activeItemsIncluded > 0
-            ? `Started fresh Home session with ${res.activeItemsIncluded} active items`
-            : 'Started fresh Home session',
+            ? `已开启新主会话（保留 ${res.activeItemsIncluded} 项进行中待办）`
+            : '已开启新主会话',
           'success',
         );
         return res;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to roll over session',
+          err instanceof Error ? err.message : '开启新会话失败',
           'error',
         );
         return null;
@@ -2881,7 +2880,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       );
       setActiveSessionId(res.session.id);
       await loadSessionHistory(res.session.id);
-      notify('Forked into new session', 'success');
+      notify('已分叉为新会话', 'success');
       return res.session;
     },
     [client, loadSessionHistory, notify],
@@ -2898,7 +2897,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         ...prev,
         [sessionId]: res.activeTurns,
       }));
-      notify('Rewound session to selected turn', 'info');
+      notify('已回退到所选轮次', 'info');
     },
     [client, notify],
   );
@@ -2933,7 +2932,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       setSessions((prev) =>
         prev.map((s) => (s.id === res.session.id ? res.session : s)),
       );
-      notify(`Switched harness to ${harnessId}`, 'info');
+      notify(`已切换引擎至 ${harnessId}`, 'info');
     },
     [client, notify],
   );
@@ -2958,7 +2957,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           ? prev.map((b) => (b.id === res.bot.id ? res.bot : b))
           : [...prev, res.bot],
       );
-      notify(`Created Bot ${res.bot.name}`, 'success');
+      notify(`已创建机器人 ${res.bot.name}`, 'success');
       return res.bot;
     },
     [client, notify],
@@ -2968,7 +2967,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     async (params: Parameters<TinaStoreValue['updateBot']>[0]) => {
       const res = await client.call('bots.update', params);
       setBots((prev) => prev.map((b) => (b.id === res.bot.id ? res.bot : b)));
-      notify(`Updated Bot ${res.bot.name}`, 'success');
+      notify(`已更新机器人 ${res.bot.name}`, 'success');
       return res.bot;
     },
     [client, notify],
@@ -3013,7 +3012,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           await createSession(TINA_SYSTEM_BOT_ID);
         }
       }
-      notify('Deleted Bot', 'info');
+      notify('已删除机器人', 'info');
     },
     [client, createSession, notify],
   );
@@ -3051,11 +3050,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           const archivedMap = new Map(res.archivedSessions.map((s) => [s.id, s]));
           setSessions((prev) => prev.map((s) => archivedMap.get(s.id) ?? s));
         }
-        notify(`Closed item: ${res.item.title}`, 'success');
+        notify(`已关闭待办：${res.item.title}`, 'success');
         return res;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to close item',
+          err instanceof Error ? err.message : '关闭待办失败',
           'error',
         );
         return null;
@@ -3077,7 +3076,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           prev.map((a) => (a.id === res.approval.id ? res.approval : a)),
         );
         setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
-        notify('Decision recorded', 'success');
+        notify('已提交决策', 'success');
         return { ok: true };
       } catch (err) {
         const isConflict = isApprovalConflictError(err);
@@ -3122,7 +3121,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const writeMemory = useCallback(
     async (params: Parameters<TinaStoreValue['writeMemory']>[0]) => {
       await client.call('memory.write', params);
-      notify('Memory saved', 'success');
+      notify('已保存记忆', 'success');
     },
     [client, notify],
   );
@@ -3130,7 +3129,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const rememberRedline = useCallback(
     async (params: Parameters<TinaStoreValue['rememberRedline']>[0]) => {
       const res = await client.call('memory.remember', params);
-      notify(res.added ? 'Saved to memory redlines' : 'Already in memory', 'success');
+      notify(res.added ? '已加入长期记忆' : '该内容已在长期记忆中', 'success');
     },
     [client, notify],
   );
@@ -3138,7 +3137,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const forgetMemory = useCallback(
     async (params: Parameters<TinaStoreValue['forgetMemory']>[0]) => {
       const res = await client.call('memory.forget', params);
-      notify(`Removed ${res.removedCount} matching memory entries`, 'info');
+      notify(`已移除 ${res.removedCount} 条匹配记忆`, 'info');
       return res.removedCount;
     },
     [client, notify],
@@ -3149,11 +3148,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       try {
         const res = await client.call('cronJobs.create', params);
         setCronJobs((prev) => [res.job, ...prev]);
-        notify(`Added cron job ${res.job.name}`, 'success');
+        notify(`已添加定时任务 ${res.job.name}`, 'success');
         return res.job;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to create cron job',
+          err instanceof Error ? err.message : '创建定时任务失败',
           'error',
         );
         return null;
@@ -3167,11 +3166,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       try {
         const res = await client.call('cronJobs.update', params);
         setCronJobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
-        notify(`Updated cron job ${res.job.name}`, 'success');
+        notify(`已更新定时任务 ${res.job.name}`, 'success');
         return res.job;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to update cron job',
+          err instanceof Error ? err.message : '更新定时任务失败',
           'error',
         );
         return null;
@@ -3210,14 +3209,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         }
         notify(
           res.status === 'succeeded'
-            ? `Cron "${res.job.name}" executed`
-            : `Cron "${res.job.name}" failed: ${res.errorMessage ?? 'error'}`,
+            ? `定时任务「${res.job.name}」已执行`
+            : `定时任务「${res.job.name}」执行失败：${res.errorMessage ?? '未知错误'}`,
           res.status === 'succeeded' ? 'success' : 'error',
         );
         return res;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to trigger cron job',
+          err instanceof Error ? err.message : '触发定时任务失败',
           'error',
         );
         return null;
@@ -3231,11 +3230,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       try {
         const res = await client.call('channels.create', params);
         setChannels((prev) => [res.channel, ...prev]);
-        notify(`Added channel ${res.channel.name}`, 'success');
+        notify(`已添加渠道 ${res.channel.name}`, 'success');
         return res.channel;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to create channel',
+          err instanceof Error ? err.message : '创建渠道失败',
           'error',
         );
         return null;
@@ -3251,11 +3250,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         setChannels((prev) =>
           prev.map((c) => (c.id === res.channel.id ? res.channel : c)),
         );
-        notify(`Updated channel ${res.channel.name}`, 'success');
+        notify(`已更新渠道 ${res.channel.name}`, 'success');
         return res.channel;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Failed to update channel',
+          err instanceof Error ? err.message : '更新渠道失败',
           'error',
         );
         return null;
@@ -3335,7 +3334,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         return res;
       } catch (err) {
         notify(
-          err instanceof Error ? err.message : 'Simulation failed',
+          err instanceof Error ? err.message : '模拟入站测试失败',
           'error',
         );
         return null;

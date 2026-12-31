@@ -11,6 +11,7 @@ import {
 } from '@tina/core';
 import { loadDaemonConfig } from '../src/config.js';
 import { TinaDaemon } from '../src/server.js';
+import { readPreviewFile } from '../src/services/preview.js';
 
 const tempDirs: string[] = [];
 
@@ -504,6 +505,156 @@ describe('P0 #1 & P1 #9 Security hardening & bot validation', () => {
       expect('error' in blankUpdate).toBe(true);
       if ('error' in blankUpdate) {
         expect(blankUpdate.error.code).toBe(JsonRpcErrorCode.INVALID_PARAMS);
+      }
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('P1: allows macOS /tmp <-> /private/tmp symlink previews and cross-project/worktree absolute file:// paths while strictly blocking /etc/hosts, ~/.ssh, ~/.tina, and symlink escapes', async () => {
+    const dir = await makeTempDir();
+    const projectADir = await makeTempDir('tina-proj-a-');
+    const projectBDir = await makeTempDir('tina-proj-b-');
+    const worktreeDir = await makeTempDir('tina-wt-a-');
+    const outsideDir = await makeTempDir('tina-outside-p1-');
+
+    await fs.writeFile(path.join(projectADir, 'a.txt'), 'project A content', 'utf8');
+    await fs.writeFile(path.join(projectBDir, 'deliverable.html'), '<h1>Project B</h1>', 'utf8');
+    await fs.writeFile(path.join(worktreeDir, 'wt.ts'), 'export const wt = 1;\n', 'utf8');
+    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'top secret', 'utf8');
+    await fs.symlink(
+      path.join(outsideDir, 'secret.txt'),
+      path.join(projectADir, 'escape-outside.txt'),
+    );
+
+    // 1. Symlinked baseDir vs realpath target (covers macOS /tmp <-> /private/tmp and generic symlink aliases)
+    const symlinkAliasRoot = await makeTempDir('tina-alias-');
+    const aliasToProjectA = path.join(symlinkAliasRoot, 'proj-a-link');
+    await fs.symlink(projectADir, aliasToProjectA);
+    const realProjectA = await fs.realpath(projectADir);
+
+    const directAliasRes = await readPreviewFile({
+      path: path.join(realProjectA, 'a.txt'),
+      baseDir: aliasToProjectA,
+    });
+    expect(directAliasRes.content).toBe('project A content');
+
+    const reverseAliasRes = await readPreviewFile({
+      path: path.join(aliasToProjectA, 'a.txt'),
+      baseDir: realProjectA,
+    });
+    expect(reverseAliasRes.content).toBe('project A content');
+
+    if (process.platform === 'darwin') {
+      const tmpDir = await fs.mkdtemp('/tmp/tina-macos-tmp-');
+      tempDirs.push(tmpDir);
+      const tmpFile = path.join(tmpDir, 'hello.html');
+      await fs.writeFile(tmpFile, '<p>macOS tmp ok</p>', 'utf8');
+      const privateTmpDir = tmpDir.replace(/^\/tmp\b/, '/private/tmp');
+      const privateTmpFile = tmpFile.replace(/^\/tmp\b/, '/private/tmp');
+
+      const macRes1 = await readPreviewFile({
+        path: privateTmpFile,
+        baseDir: tmpDir,
+      });
+      expect(macRes1.content).toBe('<p>macOS tmp ok</p>');
+
+      const macRes2 = await readPreviewFile({
+        path: tmpFile,
+        baseDir: privateTmpDir,
+      });
+      expect(macRes2.content).toBe('<p>macOS tmp ok</p>');
+    }
+
+    const cfg = loadDaemonConfig({ TINA_DATA_DIR: dir, TINA_HTTP_PORT: '0' });
+    const daemon = new TinaDaemon(cfg);
+    await daemon.start();
+
+    try {
+      const base = daemon.httpTransport.baseUrl;
+      const projA = daemon.services.store.createProject({ name: 'Proj A', rootPath: projectADir });
+      daemon.services.store.createProject({ name: 'Proj B', rootPath: projectBDir });
+
+      const sessA = daemon.services.store.createSession({
+        botId: TINA_SYSTEM_BOT_ID,
+        projectId: projA.id,
+        kind: 'bot_main',
+        title: 'Project A Session',
+        harnessId: 'mock',
+        modelId: 'mock-fast',
+        worktreePath: worktreeDir,
+      });
+
+      // 2a. Cross-project absolute file:// path succeeds even when caller passes sessionId & baseDir from Project A / Worktree A
+      const crossProjectRes = await callRpc<{ content: string; name: string }>(
+        base,
+        daemon.authToken,
+        'preview.readFile',
+        {
+          path: path.join(projectBDir, 'deliverable.html'),
+          baseDir: worktreeDir,
+          sessionId: sessA.id,
+        },
+      );
+      expect('result' in crossProjectRes).toBe(true);
+      if ('result' in crossProjectRes) {
+        expect(crossProjectRes.result.content).toBe('<h1>Project B</h1>');
+      }
+
+      // 2b. Main project repo file accessed from its worktree session via absolute path succeeds
+      const worktreeToMainRes = await callRpc<{ content: string }>(
+        base,
+        daemon.authToken,
+        'preview.readFile',
+        {
+          path: path.join(projectADir, 'a.txt'),
+          baseDir: worktreeDir,
+          sessionId: sessA.id,
+        },
+      );
+      expect('result' in worktreeToMainRes).toBe(true);
+      if ('result' in worktreeToMainRes) {
+        expect(worktreeToMainRes.result.content).toBe('project A content');
+      }
+
+      // 2c. Worktree file accessed from a session in Project A via absolute path succeeds
+      const mainToWorktreeRes = await callRpc<{ content: string }>(
+        base,
+        daemon.authToken,
+        'preview.readFile',
+        {
+          path: path.join(worktreeDir, 'wt.ts'),
+          baseDir: projectADir,
+          sessionId: sessA.id,
+        },
+      );
+      expect('result' in mainToWorktreeRes).toBe(true);
+      if ('result' in mainToWorktreeRes) {
+        expect(mainToWorktreeRes.result.content).toContain('wt = 1');
+      }
+
+      // 3. Forbidden system paths (/etc/hosts, ~/.ssh, ~/.tina, daemon.json, tina.db) & symlink escapes remain strictly FORBIDDEN
+      const forbiddenTargets = [
+        '/etc/hosts',
+        path.join(os.homedir(), '.ssh', 'id_rsa'),
+        path.join(os.homedir(), '.tina', 'run', 'daemon.json'),
+        path.join(os.homedir(), '.tina', 'state', 'tina.db'),
+        path.join(os.homedir(), '.tina', 'secret.txt'),
+        cfg.runtimeInfoPath,
+        cfg.dbPath,
+        path.join(projectADir, 'escape-outside.txt'),
+        path.join(outsideDir, 'secret.txt'),
+      ];
+      for (const targetPath of forbiddenTargets) {
+        const res = await callRpc(base, daemon.authToken, 'preview.readFile', {
+          path: targetPath,
+          baseDir: projectADir,
+          sessionId: sessA.id,
+        });
+        expect('error' in res, `Expected FORBIDDEN for ${targetPath}`).toBe(true);
+        if ('error' in res) {
+          expect(res.error.code).toBe(JsonRpcErrorCode.FORBIDDEN);
+        }
       }
     } finally {
       await daemon.stop();

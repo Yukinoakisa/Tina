@@ -125,6 +125,7 @@ export async function readPreviewFile(input: {
     HARD_MAX_PREVIEW_BYTES,
   );
 
+  const isAbsoluteInput = path.isAbsolute(input.path);
   let resolvedPath: string;
   let resolvedBase: string | null = null;
   if (input.baseDir) {
@@ -132,14 +133,10 @@ export async function readPreviewFile(input: {
       throw new TinaError('VALIDATION_ERROR', 'Invalid baseDir for preview');
     }
     resolvedBase = path.resolve(input.baseDir);
-    resolvedPath = path.resolve(resolvedBase, input.path);
-    if (!isPathInside(resolvedPath, resolvedBase)) {
-      throw new TinaError(
-        'FORBIDDEN',
-        `Preview path escapes allowed directory: ${input.path}`,
-      );
-    }
-  } else if (!path.isAbsolute(input.path)) {
+    resolvedPath = isAbsoluteInput
+      ? path.resolve(input.path)
+      : path.resolve(resolvedBase, input.path);
+  } else if (!isAbsoluteInput) {
     throw new TinaError(
       'VALIDATION_ERROR',
       `Relative preview path requires a valid session or project baseDir: ${input.path}`,
@@ -150,12 +147,18 @@ export async function readPreviewFile(input: {
 
   const realTarget = await resolveRealPathSafe(resolvedPath);
 
-  if (resolvedBase) {
+  // Enforce local baseDir confinement using real paths (resolving macOS /tmp <-> /private/tmp
+  // symlinks before checking containment). For absolute paths backed by a server-side policy
+  // (e.g. cross-project / worktree `file://` links), delegate authorization to the unified
+  // policy whitelist + forbiddenRoots below so a local session baseDir does not falsely block
+  // valid deliverables in another registered project or worktree.
+  const shouldEnforceBaseDir = Boolean(resolvedBase) && (!isAbsoluteInput || !input.policy);
+  if (shouldEnforceBaseDir && resolvedBase) {
     const realBase = await resolveRealPathSafe(resolvedBase);
     if (!isPathInside(realTarget, realBase)) {
       throw new TinaError(
         'FORBIDDEN',
-        `Preview symlink escapes allowed directory: ${input.path}`,
+        `Preview path escapes allowed directory: ${input.path}`,
       );
     }
   }

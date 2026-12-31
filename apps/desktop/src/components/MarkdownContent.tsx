@@ -584,13 +584,17 @@ function MarkdownLink({
     const displayHref = href.trim().replace(/^tina-file:\/\//i, 'file://');
     const fileName =
       localFilePath.split(/[\\/]/).filter(Boolean).pop() ?? localFilePath;
+    const isAbsoluteLocalPath =
+      localFilePath.startsWith('/') ||
+      /^[a-zA-Z]:[\\/]/.test(localFilePath) ||
+      localFilePath.startsWith('\\\\');
     const handleFileClick = (e: MouseEvent<HTMLAnchorElement>) => {
       e.preventDefault();
       onClick?.(e);
       store?.openPreview({
         kind: 'file',
         path: localFilePath,
-        ...(effectiveBaseDir ? { baseDir: effectiveBaseDir } : {}),
+        ...(!isAbsoluteLocalPath && effectiveBaseDir ? { baseDir: effectiveBaseDir } : {}),
         sessionId: effectiveSessionId,
         title: fileName,
       });

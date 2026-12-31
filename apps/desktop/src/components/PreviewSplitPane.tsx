@@ -96,7 +96,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load diff');
+          setError(err instanceof Error ? err.message : '加载代码变更失败');
         }
       })
       .finally(() => {
@@ -244,6 +244,10 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
   const filePath = tab.target.kind === 'file' ? tab.target.path : '';
   const fileSessionId = tab.target.kind === 'file' ? tab.target.sessionId : undefined;
   const explicitBaseDir = tab.target.kind === 'file' ? tab.target.baseDir : undefined;
+  const isAbsoluteFilePath =
+    filePath.startsWith('/') ||
+    /^[a-zA-Z]:[\\/]/.test(filePath) ||
+    filePath.startsWith('\\\\');
   const resolvedBaseDir = (() => {
     if (explicitBaseDir) return explicitBaseDir;
     if (!fileSessionId) return undefined;
@@ -256,6 +260,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     }
     return undefined;
   })();
+  const readBaseDir = isAbsoluteFilePath ? undefined : resolvedBaseDir;
 
   useEffect(() => {
     setHtmlViewMode('preview');
@@ -266,13 +271,13 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void readPreviewFile(filePath, resolvedBaseDir, fileSessionId)
+    void readPreviewFile(filePath, readBaseDir, fileSessionId)
       .then((res) => {
         if (!cancelled) setFile(res);
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Unable to read file');
+          setError(err instanceof Error ? err.message : '无法读取该文件');
         }
       })
       .finally(() => {
@@ -282,7 +287,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     return () => {
       cancelled = true;
     };
-  }, [filePath, resolvedBaseDir, fileSessionId, readPreviewFile]);
+  }, [filePath, readBaseDir, fileSessionId, readPreviewFile]);
 
   if (loading) {
     return <div className="p-6 text-[12.5px] text-ink-muted">正在加载 {filePath}…</div>;

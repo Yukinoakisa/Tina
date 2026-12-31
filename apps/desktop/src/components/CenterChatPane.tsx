@@ -86,7 +86,7 @@ function readFileAsBase64(file: File): Promise<string> {
       const commaIdx = res.indexOf(',');
       resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败'));
     reader.readAsDataURL(file);
   });
 }
@@ -589,12 +589,12 @@ export function CenterChatPane() {
 
   const renderPreviewChipIcon = (chip: MessagePreviewChip) => {
     if (chip.target.kind === 'diff') {
-      return <GitCompareArrows size={14} strokeWidth={1.5} className="text-accent" />;
+      return <GitCompareArrows size={14} strokeWidth={1.5} className="shrink-0 text-accent" />;
     }
     if (chip.target.kind === 'file') {
-      return <FileCode2 size={14} strokeWidth={1.5} className="text-ink-secondary" />;
+      return <FileCode2 size={14} strokeWidth={1.5} className="shrink-0 text-ink-secondary" />;
     }
-    return <Globe size={14} strokeWidth={1.5} className="text-ink-secondary" />;
+    return <Globe size={14} strokeWidth={1.5} className="shrink-0 text-ink-secondary" />;
   };
 
   const renderModelRow = (harnessId: HarnessId, available: boolean, m: HarnessModelDescriptor) => {
@@ -674,7 +674,7 @@ export function CenterChatPane() {
               type="button"
               onClick={() => setSidebarCollapsed(false)}
               aria-label="Expand sidebar"
-              title="Expand sidebar (⌘\)"
+              title="展开侧边栏 (⌘\)"
               className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
             >
               <PanelLeftOpen size={16} strokeWidth={1.5} />
@@ -798,16 +798,19 @@ export function CenterChatPane() {
                     {turn.content}
                   </div>
                   {chips.length > 0 && (
-                    <div className="flex max-w-[78%] min-w-0 flex-wrap justify-end gap-1.5">
+                    <div
+                      data-testid="user-preview-chips"
+                      className="flex max-w-[78%] min-w-0 flex-wrap justify-end gap-1.5"
+                    >
                       {chips.map((chip) => (
                         <button
                           key={chip.id}
                           type="button"
                           onClick={() => openPreview(chip.target, chip.inlinePatch)}
-                          className="inline-flex items-center gap-1.5 rounded-sm bg-surface px-2.5 py-1 text-[12px] text-ink-secondary shadow-[var(--shadow-card)] hover:text-ink transition-colors"
+                          className="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-sm bg-surface px-2.5 py-1 text-[12px] text-ink-secondary shadow-[var(--shadow-card)] hover:text-ink transition-colors"
                         >
                           {renderPreviewChipIcon(chip)}
-                          <span className="max-w-[200px] truncate">{chip.label}</span>
+                          <span className="min-w-0 max-w-[200px] truncate">{chip.label}</span>
                         </button>
                       ))}
                     </div>
@@ -938,25 +941,28 @@ export function CenterChatPane() {
 
                 {/* Interactive Diff / File / URL cards that slide out the Preview Split Pane */}
                 {chips.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1">
+                  <div
+                    data-testid="message-preview-chips"
+                    className="flex max-w-full min-w-0 flex-wrap gap-2 pt-1"
+                  >
                     {chips.map((chip) => (
                       <button
                         key={chip.id}
                         type="button"
                         data-testid={chip.diffStats ? `diff-summary-chip-${turn.turnId}` : undefined}
                         onClick={() => openPreview(chip.target, chip.inlinePatch)}
-                        className="inline-flex items-center gap-2 rounded-md bg-surface px-3 py-1.5 text-left text-[12.5px] text-ink shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors"
+                        className="inline-flex max-w-full min-w-0 items-center gap-2 overflow-hidden rounded-md bg-surface px-3 py-1.5 text-left text-[12.5px] text-ink shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors"
                       >
                         {renderPreviewChipIcon(chip)}
                         <span
-                          className={`max-w-[220px] truncate font-medium ${
+                          className={`min-w-0 max-w-[220px] truncate font-medium ${
                             chip.diffStats ? 'font-mono text-[12px] tabular-nums' : ''
                           }`}
                         >
                           {chip.label}
                         </span>
                         {chip.subtitle && (
-                          <span className="max-w-[180px] truncate text-[11px] text-ink-muted">
+                          <span className="min-w-0 max-w-[180px] truncate text-[11px] text-ink-muted">
                             {chip.subtitle}
                           </span>
                         )}
@@ -1067,16 +1073,16 @@ export function CenterChatPane() {
                       key={att.path}
                       title={att.path}
                       data-testid="composer-attachment-chip"
-                      className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[12px] text-ink-secondary"
+                      className="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[12px] text-ink-secondary"
                     >
                       {att.kind === 'image' ? (
                         <ImageIcon size={12} strokeWidth={1.5} className="text-accent shrink-0" />
                       ) : (
                         <Paperclip size={12} strokeWidth={1.5} className="shrink-0" />
                       )}
-                      <span className="max-w-[180px] truncate">{att.name}</span>
+                      <span className="min-w-0 max-w-[180px] truncate">{att.name}</span>
                       {formattedSize && (
-                        <span className="text-[10.5px] text-ink-muted tabular-nums">
+                        <span className="shrink-0 text-[10.5px] text-ink-muted tabular-nums">
                           {formattedSize}
                         </span>
                       )}
@@ -1086,7 +1092,7 @@ export function CenterChatPane() {
                           setAttachments((prev) => prev.filter((a) => a.path !== att.path))
                         }
                         aria-label={`Remove ${att.name}`}
-                        className="text-ink-muted hover:text-ink"
+                        className="shrink-0 text-ink-muted hover:text-ink"
                       >
                         <X size={12} strokeWidth={1.5} />
                       </button>
@@ -1124,7 +1130,7 @@ export function CenterChatPane() {
                 <button
                   type="button"
                   onClick={() => void handlePickFilesClick()}
-                  title="Attach files or images"
+                  title="附加文件或图片"
                   aria-label="Attach file"
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                 >
@@ -1329,7 +1335,7 @@ export function CenterChatPane() {
                   onClick={() => void handleSend()}
                   disabled={!activeSession || !hasOutgoingContent}
                   aria-label="Send message"
-                  title="Send message (Enter)"
+                  title="发送消息 (Enter)"
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"
                 >
                   <ArrowUp size={16} strokeWidth={1.75} />

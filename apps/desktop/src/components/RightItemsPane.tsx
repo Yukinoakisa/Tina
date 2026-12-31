@@ -85,7 +85,7 @@ function readFileAsBase64(file: File): Promise<string> {
       const commaIdx = res.indexOf(',');
       resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败'));
     reader.readAsDataURL(file);
   });
 }
@@ -790,10 +790,11 @@ export function RightItemsPane() {
                     {event.content}
                   </div>
                   {eventAttachments.length > 0 && (
-                    <div className="flex max-w-[88%] flex-wrap justify-end gap-1">
+                    <div className="flex max-w-[88%] min-w-0 flex-wrap justify-end gap-1">
                       {eventAttachments.map((att) => {
                         const fileName = att.path.split('/').pop() || att.path;
                         const isImg = classifyFile(fileName, att.mimeType) === 'image';
+                        const isAbsAttPath = isAbsoluteLocalPath(att.path);
                         return (
                           <button
                             key={att.path}
@@ -802,21 +803,21 @@ export function RightItemsPane() {
                               openPreview({
                                 kind: 'file',
                                 path: att.path,
-                                ...(selectedItemProjectRoot
+                                ...(!isAbsAttPath && selectedItemProjectRoot
                                   ? { baseDir: selectedItemProjectRoot }
                                   : {}),
                                 mimeType: att.mimeType,
                                 title: fileName,
                               })
                             }
-                            className="inline-flex max-w-full items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+                            className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                           >
                             {isImg ? (
                               <ImageIcon size={11} strokeWidth={1.5} className="shrink-0" />
                             ) : (
                               <FileCode2 size={11} strokeWidth={1.5} className="shrink-0" />
                             )}
-                            <span className="max-w-[160px] truncate">{fileName}</span>
+                            <span className="min-w-0 max-w-[160px] truncate">{fileName}</span>
                           </button>
                         );
                       })}
@@ -876,14 +877,14 @@ export function RightItemsPane() {
                   />
 
                   {event.linkedSessionId && (
-                    <div className="mt-2 flex items-center pt-1">
+                    <div className="mt-2 flex max-w-full min-w-0 items-center pt-1">
                       <button
                         type="button"
                         data-testid={`jump-bot-session-${event.linkedSessionId}`}
                         onClick={() => void openBotSession(event.linkedSessionId!)}
-                        className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+                        className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                       >
-                        <span className="truncate">
+                        <span className="min-w-0 truncate">
                           {isDispatched
                             ? `查看 ${targetSessionBotName} 工作会话`
                             : `前往 ${targetSessionBotName} 工作会话`}
@@ -1085,26 +1086,26 @@ export function RightItemsPane() {
           {attachments.length > 0 && (
             <div
               data-testid="item-composer-attachments"
-              className="flex flex-wrap gap-1 px-0.5"
+              className="flex max-w-full min-w-0 flex-wrap gap-1 px-0.5"
             >
               {attachments.map((att) => (
                 <span
                   key={att.path}
-                  className="inline-flex max-w-full items-center gap-1 rounded-sm bg-surface px-2 py-0.5 text-[11px] text-ink-secondary shadow-[var(--shadow-card)]"
+                  className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden rounded-sm bg-surface px-2 py-0.5 text-[11px] text-ink-secondary shadow-[var(--shadow-card)]"
                 >
                   {att.kind === 'image' ? (
                     <ImageIcon size={11} strokeWidth={1.5} className="shrink-0" />
                   ) : (
                     <FileCode2 size={11} strokeWidth={1.5} className="shrink-0" />
                   )}
-                  <span className="max-w-[140px] truncate">{att.name}</span>
+                  <span className="min-w-0 max-w-[140px] truncate">{att.name}</span>
                   <button
                     type="button"
                     aria-label={`移除附件 ${att.name}`}
                     onClick={() =>
                       setAttachments((prev) => prev.filter((a) => a.path !== att.path))
                     }
-                    className="ml-0.5 rounded-xs text-ink-muted hover:text-ink"
+                    className="ml-0.5 shrink-0 rounded-xs text-ink-muted hover:text-ink"
                   >
                     <X size={11} strokeWidth={1.75} />
                   </button>

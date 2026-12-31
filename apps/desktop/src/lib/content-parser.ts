@@ -16,6 +16,14 @@ export interface MessagePreviewChip {
 const FILE_EXT_PATTERN =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|html|yml|yaml|sh|py|go|rs|sql|toml|txt|png|jpg|jpeg|gif|webp|svg)$/i;
 
+function isAbsoluteLocalPath(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    /^[a-zA-Z]:[\\/]/.test(value) ||
+    value.startsWith('\\\\')
+  );
+}
+
 /**
  * Strips fenced code blocks (```...``` / ~~~...~~~) and inline code spans (`...`)
  * so example URLs inside code snippets are never mis-extracted as preview chips.
@@ -87,13 +95,12 @@ export function extractPreviewChips(input: {
   // 0. Structured Git worktree/commit Diff summary automatically attached by the Daemon
   if (input.diffSummary && input.diffSummary.filesChanged > 0) {
     const summary = input.diffSummary;
-    const fileWord = summary.filesChanged === 1 ? 'file' : 'files';
-    const label = `${summary.filesChanged} ${fileWord} · +${summary.additions} -${summary.deletions}`;
+    const label = `${summary.filesChanged} 个文件 · +${summary.additions} -${summary.deletions}`;
     const firstFile = summary.files[0]?.path;
     const subtitle =
       firstFile && summary.files.length > 1
         ? `${firstFile} +${summary.files.length - 1}`
-        : firstFile ?? summary.branchName ?? 'Git diff';
+        : firstFile ?? summary.branchName ?? '代码变更';
     const effectiveCommitSha = summary.commitSha ?? input.commitSha ?? undefined;
 
     pushUnique(`diff-summary:${input.turnId ?? effectiveCommitSha ?? summary.worktreePath}`, {
@@ -126,11 +133,11 @@ export function extractPreviewChips(input: {
     if (!patch) continue;
     diffIdx += 1;
     const fileMatch = /^diff --git a\/(.+?) b\/(.+)$/m.exec(patch);
-    const title = fileMatch?.[2] ? `Diff · ${fileMatch[2]}` : `Code diff #${diffIdx}`;
+    const title = fileMatch?.[2] ? `变更 · ${fileMatch[2]}` : `代码变更 #${diffIdx}`;
     pushUnique(`diff-inline-${diffIdx}`, {
       id: `diff-inline-${diffIdx}`,
       label: title,
-      subtitle: 'Inspect patch',
+      subtitle: '查看变更补丁',
       inlinePatch: patch,
       target: {
         kind: 'diff',
@@ -150,11 +157,11 @@ export function extractPreviewChips(input: {
     const ref = match[1];
     if (!ref) continue;
     const isWorktree = ref === 'worktree';
-    const title = isWorktree ? 'Working tree diff' : `Commit ${ref.slice(0, 8)}`;
+    const title = isWorktree ? '工作区变更' : `提交 ${ref.slice(0, 8)}`;
     pushUnique(`diff-ref-${ref}`, {
       id: `diff-ref-${ref}`,
       label: title,
-      subtitle: isWorktree ? 'Git worktree' : 'Commit patch',
+      subtitle: isWorktree ? 'Git 工作区' : '提交补丁',
       target: {
         kind: 'diff',
         sessionId: input.sessionId,
@@ -169,6 +176,7 @@ export function extractPreviewChips(input: {
   // 3. Attachments on user turns
   for (const att of input.attachments ?? []) {
     const base = att.path.split('/').pop() ?? att.path;
+    const isAbs = isAbsoluteLocalPath(att.path);
     pushUnique(`file:${att.path}`, {
       id: `file:${att.path}`,
       label: base,
@@ -176,7 +184,7 @@ export function extractPreviewChips(input: {
       target: {
         kind: 'file',
         path: att.path,
-        ...(resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
+        ...(!isAbs && resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
         sessionId: input.sessionId,
         mimeType: att.mimeType,
         title: base,
@@ -194,6 +202,7 @@ export function extractPreviewChips(input: {
     if (!token.includes('/') && !token.includes('.')) continue;
 
     const base = token.split('/').pop() ?? token;
+    const isAbs = isAbsoluteLocalPath(token);
     pushUnique(`file:${token}`, {
       id: `file:${token}`,
       label: base,
@@ -201,7 +210,7 @@ export function extractPreviewChips(input: {
       target: {
         kind: 'file',
         path: token,
-        ...(resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
+        ...(!isAbs && resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
         sessionId: input.sessionId,
         title: base,
       },
@@ -223,7 +232,7 @@ export function extractPreviewChips(input: {
     pushUnique(`url:${rawUrl}`, {
       id: `url:${rawUrl}`,
       label: host.length > 42 ? `${host.slice(0, 39)}...` : host,
-      subtitle: 'Web preview',
+      subtitle: '网页预览',
       target: {
         kind: 'url',
         url: rawUrl,

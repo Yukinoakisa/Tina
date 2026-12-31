@@ -39,10 +39,10 @@ export class AppErrorBoundary extends Component<
         >
           <div className="w-full max-w-lg rounded-lg bg-surface p-6 shadow-[var(--shadow-card)]">
             <h1 className="text-[15px] font-semibold text-ink">
-              Tina encountered a rendering error
+              Tina 界面渲染出现异常
             </h1>
             <p className="mt-2 text-[13px] text-ink-secondary">
-              The interface stopped rendering unexpectedly. You can reload the window to recover.
+              界面意外中断渲染，你可以点击下方按钮重新加载窗口以恢复使用。
             </p>
             <pre className="mt-3 max-h-40 overflow-auto rounded-md bg-[var(--bg-surface-soft)] p-3 font-mono text-[12px] text-danger whitespace-pre-wrap break-words">
               {this.state.error.message || String(this.state.error)}
@@ -53,7 +53,7 @@ export class AppErrorBoundary extends Component<
                 onClick={this.handleReload}
                 className="cursor-pointer rounded-md bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:opacity-90"
               >
-                Reload window
+                重新加载窗口
               </button>
             </div>
           </div>
