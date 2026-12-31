@@ -257,6 +257,12 @@ function createFocusedMockClient() {
           bots.push(created);
           return { bot: { ...created } } as RpcMethodMap[M]['result'];
         }
+        case 'bots.delete': {
+          const p = params as { botId: string };
+          const idx = bots.findIndex((b) => b.id === p.botId);
+          if (idx >= 0) bots.splice(idx, 1);
+          return { deleted: idx >= 0 } as RpcMethodMap[M]['result'];
+        }
         case 'sessions.stop':
           return { stopped: true, workerIds: ['wrk_stop_1'] } as RpcMethodMap[M]['result'];
         case 'usage.summary':
@@ -539,5 +545,65 @@ describe('UI polish: collapsed turn activity, Markdown tables, streamlined Chine
     await new Promise((r) => setTimeout(r, 80));
     expect(within(center).queryByTestId('live-streaming-turn')).not.toBeInTheDocument();
     expect(within(center).queryByRole('button', { name: 'Stop generation' })).not.toBeInTheDocument();
+  });
+
+  it('requires explicit Chinese confirmation before deleting a specialist Bot and blocks invalid guardrail bounds in Settings', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createFocusedMockClient();
+    render(<App client={client} />);
+
+    // 1. Create a specialist bot first
+    await user.click(await screen.findByTestId('sidebar-new-bot-btn'));
+    const createModal = await screen.findByTestId('bot-editor-modal');
+    await user.type(within(createModal).getByLabelText('机器人名称'), '测试助手');
+    await user.click(within(createModal).getByRole('button', { name: '创建机器人' }));
+
+    // 2. Click delete in left sidebar -> confirmation dialog opens, cancel does NOT call bots.delete
+    const deleteSidebarBtn = await screen.findByRole('button', { name: 'Delete 测试助手' });
+    await user.click(deleteSidebarBtn);
+
+    const confirmDialog = await screen.findByTestId('delete-bot-confirm-dialog');
+    expect(confirmDialog).toHaveTextContent(
+      '删除该机器人将立即停止其正在运行的任务并删除关联会话，确定继续吗？',
+    );
+    await user.click(within(confirmDialog).getByTestId('cancel-delete-bot-btn'));
+    expect(calls.some((c) => c.method === 'bots.delete')).toBe(false);
+
+    // 3. Re-click delete and confirm -> bots.delete is invoked
+    await user.click(screen.getByRole('button', { name: 'Delete 测试助手' }));
+    const confirmDialog2 = await screen.findByTestId('delete-bot-confirm-dialog');
+    await user.click(within(confirmDialog2).getByTestId('confirm-delete-bot-btn'));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'bots.delete')).toBe(true);
+    });
+
+    // 4. Open Settings -> Tina 总管 -> enter out-of-range guardrail values -> inline error blocks RPC
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    const nav = await screen.findByTestId('settings-nav');
+    await user.click(within(nav).getByTestId('settings-tab-tina'));
+
+    const guardrailsSection = await screen.findByTestId('settings-guardrails-section');
+    const maxHopsInput = within(guardrailsSection).getByTestId('guardrail-max-hops-input');
+    const budgetInput = within(guardrailsSection).getByTestId('guardrail-token-budget-input');
+
+    fireEvent.change(maxHopsInput, { target: { value: '0' } });
+    fireEvent.change(budgetInput, { target: { value: '500' } });
+    await user.click(within(guardrailsSection).getByTestId('save-guardrails-btn'));
+
+    expect(await within(guardrailsSection).findByTestId('guardrail-max-hops-error')).toHaveTextContent(
+      '1 ~ 50',
+    );
+    expect(
+      await within(guardrailsSection).findByTestId('guardrail-token-budget-error'),
+    ).toHaveTextContent('1,000 ~ 10,000,000');
+    expect(calls.some((c) => c.method === 'settings.update')).toBe(false);
+
+    // Upper bound violation also blocked
+    fireEvent.change(maxHopsInput, { target: { value: '51' } });
+    fireEvent.change(budgetInput, { target: { value: '10000001' } });
+    await user.click(within(guardrailsSection).getByTestId('save-guardrails-btn'));
+    expect(await within(guardrailsSection).findByTestId('guardrail-max-hops-error')).toBeInTheDocument();
+    expect(await within(guardrailsSection).findByTestId('guardrail-token-budget-error')).toBeInTheDocument();
+    expect(calls.some((c) => c.method === 'settings.update')).toBe(false);
   });
 });

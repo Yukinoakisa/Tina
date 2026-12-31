@@ -2655,11 +2655,30 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const deleteBot = useCallback(
     async (botId: string) => {
+      const removedSessionIds = new Set(
+        sessionsRef.current.filter((s) => s.botId === botId).map((s) => s.id),
+      );
       await client.call('bots.delete', { botId });
       setBots((prev) => prev.filter((b) => b.id !== botId));
       const remaining = sessionsRef.current.filter((s) => s.botId !== botId);
       sessionsRef.current = remaining;
       setSessions((prev) => prev.filter((s) => s.botId !== botId));
+      if (removedSessionIds.size > 0) {
+        setStreamingBySessionId((prev) => {
+          const next = { ...prev };
+          for (const sid of removedSessionIds) {
+            delete next[sid];
+          }
+          return next;
+        });
+        setQueueBySessionId((prev) => {
+          const next = { ...prev };
+          for (const sid of removedSessionIds) {
+            delete next[sid];
+          }
+          return next;
+        });
+      }
 
       const activeStillExists = remaining.some(
         (s) => s.id === activeSessionIdRef.current,

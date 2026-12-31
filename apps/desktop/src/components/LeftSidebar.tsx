@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Bot } from '@tina/core';
 import { useTinaStore } from '../store/useTinaStore.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 
 interface LeftSidebarProps {
   onOpenBotEditor: (bot: Bot | null) => void;
@@ -34,6 +35,19 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
   } = useTinaStore();
 
   const [collapsedBots, setCollapsedBots] = useState<Record<string, boolean>>({});
+  const [pendingDeleteBot, setPendingDeleteBot] = useState<Bot | null>(null);
+  const [deletingBot, setDeletingBot] = useState(false);
+
+  const handleConfirmDeleteBot = async () => {
+    if (!pendingDeleteBot || deletingBot) return;
+    setDeletingBot(true);
+    try {
+      await deleteBot(pendingDeleteBot.id);
+      setPendingDeleteBot(null);
+    } finally {
+      setDeletingBot(false);
+    }
+  };
 
   const sortedBots = useMemo(() => {
     return [...bots].sort((a, b) => {
@@ -203,7 +217,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void deleteBot(bot.id)}
+                        onClick={() => setPendingDeleteBot(bot)}
                         title={`Delete ${bot.name}`}
                         aria-label={`Delete ${bot.name}`}
                         className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-danger transition-opacity"
@@ -338,6 +352,25 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
           <span className="tina-kbd">⌘,</span>
         </button>
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteBot !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deletingBot) {
+            setPendingDeleteBot(null);
+          }
+        }}
+        title={pendingDeleteBot ? `删除机器人 · ${pendingDeleteBot.name}` : '删除机器人'}
+        description="删除该机器人将立即停止其正在运行的任务并删除关联会话，确定继续吗？"
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        destructive
+        loading={deletingBot}
+        testId="delete-bot-confirm-dialog"
+        confirmTestId="confirm-delete-bot-btn"
+        cancelTestId="cancel-delete-bot-btn"
+        onConfirm={handleConfirmDeleteBot}
+      />
     </aside>
   );
 }

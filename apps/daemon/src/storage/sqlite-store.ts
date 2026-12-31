@@ -14,6 +14,10 @@ import {
   DEFAULT_BOT_HOP_TOKEN_BUDGET,
   DEFAULT_CHANNEL_DEBOUNCE_MS,
   filterRules,
+  GUARDRAIL_MAX_HOPS_MAX,
+  GUARDRAIL_MAX_HOPS_MIN,
+  GUARDRAIL_TOKEN_BUDGET_MAX,
+  GUARDRAIL_TOKEN_BUDGET_MIN,
   items,
   projects,
   resolveBotMemoryPaths,
@@ -300,17 +304,20 @@ export class TinaStore {
   getStoredGuardrailOverrides(): { maxHops?: number; tokenBudget?: number } {
     const rawMaxHops = this.getSetting('guardrails.max_hops');
     const rawTokenBudget = this.getSetting('guardrails.token_budget');
-    const parsedMaxHops = rawMaxHops !== null ? Number.parseInt(rawMaxHops, 10) : Number.NaN;
-    const parsedTokenBudget =
-      rawTokenBudget !== null ? Number.parseInt(rawTokenBudget, 10) : Number.NaN;
+    const parsedMaxHops = parseStoredGuardrailInt(
+      rawMaxHops,
+      GUARDRAIL_MAX_HOPS_MIN,
+      GUARDRAIL_MAX_HOPS_MAX,
+    );
+    const parsedTokenBudget = parseStoredGuardrailInt(
+      rawTokenBudget,
+      GUARDRAIL_TOKEN_BUDGET_MIN,
+      GUARDRAIL_TOKEN_BUDGET_MAX,
+    );
 
     return {
-      ...(Number.isFinite(parsedMaxHops) && parsedMaxHops >= 1
-        ? { maxHops: parsedMaxHops }
-        : {}),
-      ...(Number.isFinite(parsedTokenBudget) && parsedTokenBudget >= 1000
-        ? { tokenBudget: parsedTokenBudget }
-        : {}),
+      ...(parsedMaxHops !== null ? { maxHops: parsedMaxHops } : {}),
+      ...(parsedTokenBudget !== null ? { tokenBudget: parsedTokenBudget } : {}),
     };
   }
 
@@ -327,14 +334,43 @@ export class TinaStore {
   updateGlobalSettings(input: {
     guardrails?: Partial<GlobalGuardrailSettings>;
   }): GlobalSettings {
-    if (input.guardrails) {
-      if (input.guardrails.maxHops !== undefined) {
-        const safeMaxHops = Math.max(1, Math.round(input.guardrails.maxHops));
-        this.setSetting('guardrails.max_hops', String(safeMaxHops));
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TinaError('VALIDATION_ERROR', 'Invalid settings update payload');
+    }
+
+    if (input.guardrails !== undefined) {
+      if (
+        input.guardrails === null ||
+        typeof input.guardrails !== 'object' ||
+        Array.isArray(input.guardrails)
+      ) {
+        throw new TinaError('VALIDATION_ERROR', 'guardrails must be an object');
       }
-      if (input.guardrails.tokenBudget !== undefined) {
-        const safeTokenBudget = Math.max(1000, Math.round(input.guardrails.tokenBudget));
-        this.setSetting('guardrails.token_budget', String(safeTokenBudget));
+
+      const nextMaxHops =
+        input.guardrails.maxHops !== undefined
+          ? validateGuardrailInt(
+              input.guardrails.maxHops,
+              'maxHops',
+              GUARDRAIL_MAX_HOPS_MIN,
+              GUARDRAIL_MAX_HOPS_MAX,
+            )
+          : undefined;
+      const nextTokenBudget =
+        input.guardrails.tokenBudget !== undefined
+          ? validateGuardrailInt(
+              input.guardrails.tokenBudget,
+              'tokenBudget',
+              GUARDRAIL_TOKEN_BUDGET_MIN,
+              GUARDRAIL_TOKEN_BUDGET_MAX,
+            )
+          : undefined;
+
+      if (nextMaxHops !== undefined) {
+        this.setSetting('guardrails.max_hops', String(nextMaxHops));
+      }
+      if (nextTokenBudget !== undefined) {
+        this.setSetting('guardrails.token_budget', String(nextTokenBudget));
       }
     }
     return this.getGlobalSettings();
@@ -1790,6 +1826,42 @@ export class TinaStore {
 }
 
 const BOT_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function validateGuardrailInt(
+  value: unknown,
+  fieldName: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new TinaError(
+      'VALIDATION_ERROR',
+      `Invalid ${fieldName}: expected integer between ${min} and ${max}`,
+    );
+  }
+  return value;
+}
+
+function parseStoredGuardrailInt(
+  raw: string | null,
+  min: number,
+  max: number,
+): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return null;
+  }
+  return parsed;
+}
 
 function validateBotName(name: unknown): string {
   if (typeof name !== 'string' || name.trim().length === 0) {

@@ -20,6 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  GUARDRAIL_MAX_HOPS_MAX,
+  GUARDRAIL_MAX_HOPS_MIN,
+  GUARDRAIL_TOKEN_BUDGET_MAX,
+  GUARDRAIL_TOKEN_BUDGET_MIN,
   TINA_SYSTEM_BOT_ID,
   type Channel,
   type ChannelType,
@@ -113,6 +117,10 @@ export function SettingsModal() {
   // Global cross-bot guardrails state (unified across all bots)
   const [guardrailMaxHops, setGuardrailMaxHops] = useState<string>('6');
   const [guardrailTokenBudget, setGuardrailTokenBudget] = useState<string>('120000');
+  const [guardrailErrors, setGuardrailErrors] = useState<{
+    maxHops?: string;
+    tokenBudget?: string;
+  }>({});
   const [savingGuardrails, setSavingGuardrails] = useState(false);
 
   // Channel form state
@@ -168,6 +176,7 @@ export function SettingsModal() {
     if (!settingsOpen) return;
     setGuardrailMaxHops(String(globalSettings.guardrails.maxHops));
     setGuardrailTokenBudget(String(globalSettings.guardrails.tokenBudget));
+    setGuardrailErrors({});
   }, [settingsOpen, globalSettings]);
 
   useEffect(() => {
@@ -239,22 +248,57 @@ export function SettingsModal() {
     }
   };
 
+  const parseStrictInteger = (raw: string, min: number, max: number): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      return null;
+    }
+    return value;
+  };
+
   const handleSaveGuardrails = async () => {
+    const parsedMaxHops = parseStrictInteger(
+      guardrailMaxHops,
+      GUARDRAIL_MAX_HOPS_MIN,
+      GUARDRAIL_MAX_HOPS_MAX,
+    );
+    const parsedTokenBudget = parseStrictInteger(
+      guardrailTokenBudget,
+      GUARDRAIL_TOKEN_BUDGET_MIN,
+      GUARDRAIL_TOKEN_BUDGET_MAX,
+    );
+
+    const nextErrors: { maxHops?: string; tokenBudget?: string } = {};
+    if (parsedMaxHops === null) {
+      nextErrors.maxHops = `请输入 ${GUARDRAIL_MAX_HOPS_MIN} ~ ${GUARDRAIL_MAX_HOPS_MAX} 之间的整数`;
+    }
+    if (parsedTokenBudget === null) {
+      nextErrors.tokenBudget = `请输入 ${GUARDRAIL_TOKEN_BUDGET_MIN.toLocaleString()} ~ ${GUARDRAIL_TOKEN_BUDGET_MAX.toLocaleString()} 之间的整数`;
+    }
+
+    if (nextErrors.maxHops || nextErrors.tokenBudget) {
+      setGuardrailErrors(nextErrors);
+      return;
+    }
+
+    setGuardrailErrors({});
     setSavingGuardrails(true);
     try {
-      const parsedMaxHops = Math.max(1, Number.parseInt(guardrailMaxHops, 10) || 6);
-      const parsedTokenBudget = Math.max(
-        1000,
-        Number.parseInt(guardrailTokenBudget, 10) || 120000,
-      );
       const updated = await updateGlobalSettings({
         guardrails: {
-          maxHops: parsedMaxHops,
-          tokenBudget: parsedTokenBudget,
+          maxHops: parsedMaxHops!,
+          tokenBudget: parsedTokenBudget!,
         },
       });
       setGuardrailMaxHops(String(updated.guardrails.maxHops));
       setGuardrailTokenBudget(String(updated.guardrails.tokenBudget));
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : '保存协作安全上限失败',
+        'error',
+      );
     } finally {
       setSavingGuardrails(false);
     }
@@ -676,34 +720,77 @@ export function SettingsModal() {
                     <div className="grid grid-cols-2 gap-3">
                       <label className="block space-y-1.5">
                         <span className="text-[12px] font-medium text-ink-secondary">
-                          机器人间最大转交次数
+                          机器人间最大转交次数（{GUARDRAIL_MAX_HOPS_MIN}–{GUARDRAIL_MAX_HOPS_MAX}）
                         </span>
                         <input
                           type="number"
-                          min={1}
+                          min={GUARDRAIL_MAX_HOPS_MIN}
+                          max={GUARDRAIL_MAX_HOPS_MAX}
                           step={1}
                           aria-label="机器人间最大转交次数"
+                          aria-invalid={Boolean(guardrailErrors.maxHops)}
                           data-testid="guardrail-max-hops-input"
                           value={guardrailMaxHops}
-                          onChange={(e) => setGuardrailMaxHops(e.target.value)}
-                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
+                          onChange={(e) => {
+                            setGuardrailMaxHops(e.target.value);
+                            if (guardrailErrors.maxHops) {
+                              setGuardrailErrors((prev) => ({ ...prev, maxHops: undefined }));
+                            }
+                          }}
+                          className={`w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 ${
+                            guardrailErrors.maxHops
+                              ? 'ring-1 ring-danger focus:ring-danger'
+                              : 'focus:ring-[var(--accent-ring)]'
+                          }`}
                         />
+                        {guardrailErrors.maxHops && (
+                          <div
+                            role="alert"
+                            data-testid="guardrail-max-hops-error"
+                            className="text-[11.5px] text-danger"
+                          >
+                            {guardrailErrors.maxHops}
+                          </div>
+                        )}
                       </label>
 
                       <label className="block space-y-1.5">
                         <span className="text-[12px] font-medium text-ink-secondary">
-                          单次任务 Token 预算上限
+                          单次任务 Token 预算上限（{GUARDRAIL_TOKEN_BUDGET_MIN.toLocaleString()}–{GUARDRAIL_TOKEN_BUDGET_MAX.toLocaleString()}）
                         </span>
                         <input
                           type="number"
-                          min={1000}
+                          min={GUARDRAIL_TOKEN_BUDGET_MIN}
+                          max={GUARDRAIL_TOKEN_BUDGET_MAX}
                           step={1000}
                           aria-label="单次任务 Token 预算上限"
+                          aria-invalid={Boolean(guardrailErrors.tokenBudget)}
                           data-testid="guardrail-token-budget-input"
                           value={guardrailTokenBudget}
-                          onChange={(e) => setGuardrailTokenBudget(e.target.value)}
-                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
+                          onChange={(e) => {
+                            setGuardrailTokenBudget(e.target.value);
+                            if (guardrailErrors.tokenBudget) {
+                              setGuardrailErrors((prev) => ({
+                                ...prev,
+                                tokenBudget: undefined,
+                              }));
+                            }
+                          }}
+                          className={`w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 ${
+                            guardrailErrors.tokenBudget
+                              ? 'ring-1 ring-danger focus:ring-danger'
+                              : 'focus:ring-[var(--accent-ring)]'
+                          }`}
                         />
+                        {guardrailErrors.tokenBudget && (
+                          <div
+                            role="alert"
+                            data-testid="guardrail-token-budget-error"
+                            className="text-[11.5px] text-danger"
+                          >
+                            {guardrailErrors.tokenBudget}
+                          </div>
+                        )}
                       </label>
                     </div>
 

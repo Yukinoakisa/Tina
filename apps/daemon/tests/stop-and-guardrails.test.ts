@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_BOT_HOP_MAX_DEPTH,
   DEFAULT_BOT_HOP_TOKEN_BUDGET,
+  JsonRpcErrorCode,
   TINA_SYSTEM_BOT_ID,
   type DaemonEventEnvelope,
   type HarnessAdapter,
@@ -681,6 +682,171 @@ setInterval(() => {
           (e.event.type === 'worker.status' && e.event.status === 'running'),
       );
       expect(forbiddenLate).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('atomically stops running worker subprocesses and clears FIFO queues when deleting a specialist Bot via bots.delete', async () => {
+    const dir = await makeTempDir();
+    const cfg = loadDaemonConfig({ TINA_HOME: dir, TINA_HTTP_PORT: '0' });
+    const subprocessAdapter = new MockHarnessAdapter({
+      id: 'mock',
+      spawnRealSubprocess: true,
+      subprocessHoldMs: 30_000,
+    });
+    const daemon = new TinaDaemon(cfg, {
+      harnesses: new Map<HarnessId, HarnessAdapter>([['mock', subprocessAdapter]]),
+    });
+
+    try {
+      const specialist = daemon.services.store.createBot({
+        name: '后台任务专家',
+        defaultHarnessId: 'mock',
+        defaultModelId: 'mock-fast',
+      });
+      const session = daemon.services.store.createSession({
+        botId: specialist.id,
+        kind: 'bot_main',
+        title: 'Specialist Run',
+        harnessId: 'mock',
+        modelId: 'mock-fast',
+      });
+
+      const events: DaemonEventEnvelope[] = [];
+      const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
+
+      const turnPromise = daemon.services.controlPlane.executeTurn({
+        session,
+        prompt: 'Long running specialist turn',
+        cwd: dir,
+      });
+
+      let runningPid: number | null = null;
+      await waitUntil(() => {
+        const workers = daemon.services.store.listWorkers({ sessionId: session.id });
+        if (workers[0]?.pid) {
+          runningPid = workers[0].pid;
+          return true;
+        }
+        return false;
+      });
+      expect(runningPid).not.toBeNull();
+      expect(isProcessAlive(runningPid!)).toBe(true);
+
+      // Enqueue a follow-up message while running so we verify queue cleanup on bot delete
+      const queuedRes = await daemon.services.controlPlane.sendMessage({
+        sessionId: session.id,
+        prompt: 'Queued follow-up message',
+        deliveryMode: 'queue',
+      });
+      expect(queuedRes.queued).toBe(true);
+      expect(daemon.services.controlPlane.listQueuedMessages(session.id).queue).toHaveLength(1);
+
+      // Delete the running bot via JSON-RPC bots.delete
+      const delRes = await daemon.router.dispatch({
+        jsonrpc: '2.0',
+        id: 'del-bot-1',
+        method: 'bots.delete',
+        params: { botId: specialist.id },
+      });
+      expect('result' in delRes && (delRes.result as { deleted: boolean }).deleted).toBe(true);
+
+      const turnResult = await turnPromise;
+      expect(turnResult.aborted).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 80));
+      unsub();
+
+      expect(isProcessAlive(runningPid!)).toBe(false);
+      expect(daemon.services.controlPlane.hasActiveRun(session.id)).toBe(false);
+      expect(daemon.services.store.getBot(specialist.id)).toBeNull();
+      expect(daemon.services.store.getSession(session.id)).toBeNull();
+      expect(
+        events.some(
+          (e) =>
+            e.event.type === 'session.queue_updated' &&
+            e.event.sessionId === session.id &&
+            e.event.queue.length === 0,
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.event.type === 'session.aborted' &&
+            e.event.sessionId === session.id &&
+            e.event.reason === 'bot_deleted',
+        ),
+      ).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('strictly validates settings.update guardrail integer bounds and never writes NaN or dirty values into SQLite', async () => {
+    const dir = await makeTempDir();
+    const cfg = loadDaemonConfig({ TINA_HOME: dir, TINA_HTTP_PORT: '0' });
+    const daemon = new TinaDaemon(cfg);
+
+    try {
+      // Seed valid baseline first
+      const okRes = await daemon.router.dispatch({
+        jsonrpc: '2.0',
+        id: 'ok-1',
+        method: 'settings.update',
+        params: { guardrails: { maxHops: 10, tokenBudget: 50_000 } },
+      });
+      expect('result' in okRes).toBe(true);
+
+      const invalidPayloads: Array<Record<string, unknown>> = [
+        { guardrails: { maxHops: 0 } },
+        { guardrails: { maxHops: -3 } },
+        { guardrails: { maxHops: 51 } },
+        { guardrails: { maxHops: 2.5 } },
+        { guardrails: { maxHops: 'NaN' } },
+        { guardrails: { maxHops: 'abc' } },
+        { guardrails: { maxHops: null } },
+        { guardrails: { maxHops: Number.NaN } },
+        { guardrails: { maxHops: Number.POSITIVE_INFINITY } },
+        { guardrails: { tokenBudget: 999 } },
+        { guardrails: { tokenBudget: 0 } },
+        { guardrails: { tokenBudget: -100 } },
+        { guardrails: { tokenBudget: 10_000_001 } },
+        { guardrails: { tokenBudget: 1234.56 } },
+        { guardrails: { tokenBudget: 'NaN' } },
+        { guardrails: { tokenBudget: null } },
+        // Partial invalid payload must not commit the valid half either
+        { guardrails: { maxHops: 12, tokenBudget: 'bad' } },
+      ];
+
+      for (const [idx, params] of invalidPayloads.entries()) {
+        const res = await daemon.router.dispatch({
+          jsonrpc: '2.0',
+          id: `bad-${idx}`,
+          method: 'settings.update',
+          params,
+        });
+        expect('error' in res).toBe(true);
+        if ('error' in res) {
+          expect(res.error.code).toBe(JsonRpcErrorCode.INVALID_PARAMS);
+        }
+      }
+
+      // SQLite must remain completely untouched at the last valid values
+      expect(daemon.services.store.getSetting('guardrails.max_hops')).toBe('10');
+      expect(daemon.services.store.getSetting('guardrails.token_budget')).toBe('50000');
+      expect(daemon.services.store.getGlobalSettings().guardrails).toEqual({
+        maxHops: 10,
+        tokenBudget: 50_000,
+      });
+
+      // Defensive parsing recovers cleanly if legacy dirty values exist in SQLite
+      daemon.services.store.setSetting('guardrails.max_hops', 'NaN');
+      daemon.services.store.setSetting('guardrails.token_budget', '-500');
+      expect(daemon.services.store.getGlobalSettings().guardrails).toEqual({
+        maxHops: DEFAULT_BOT_HOP_MAX_DEPTH,
+        tokenBudget: DEFAULT_BOT_HOP_TOKEN_BUDGET,
+      });
     } finally {
       await daemon.stop();
     }

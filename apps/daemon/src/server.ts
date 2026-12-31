@@ -161,7 +161,9 @@ export class TinaDaemon {
       })
       .register('bots.create', (params) => ({ bot: store.createBot(params) }))
       .register('bots.update', (params) => ({ bot: store.updateBot(params) }))
-      .register('bots.delete', (params) => ({ deleted: store.deleteBot(params.botId) }))
+      .register('bots.delete', async (params) => ({
+        deleted: await controlPlane.deleteBot(params.botId),
+      }))
       .register('bots.hop', (params) => controlPlane.hopBot(params))
 
       // Items

@@ -7,6 +7,7 @@ import {
   DEFAULT_HOME_ROLLOVER_MAX_TOKENS,
   DEFAULT_HOME_ROLLOVER_MAX_TURNS,
   TINA_SYSTEM_BOT_ID,
+  TINA_SYSTEM_BOT_SLUG,
   TinaError,
   type Approval,
   type ApprovalKind,
@@ -2352,6 +2353,54 @@ export class ControlPlane {
     }
     this.pendingHandoffs.delete(sessionId);
     return this.deps.store.deleteSession(sessionId);
+  }
+
+  /**
+   * Atomically stops all active worker subprocesses, clears pending FIFO queues,
+   * and cleans runtime locks for every session owned by `botId` before deleting
+   * the Bot record from SQLite.
+   */
+  async deleteBot(botId: string): Promise<boolean> {
+    const existing = this.deps.store.getBot(botId);
+    if (!existing) {
+      throw new TinaError('NOT_FOUND', `Bot not found: ${botId}`);
+    }
+    if (
+      existing.isSystem ||
+      existing.id === TINA_SYSTEM_BOT_ID ||
+      existing.slug === TINA_SYSTEM_BOT_SLUG
+    ) {
+      throw new TinaError(
+        'FORBIDDEN',
+        'Built-in coordinator Bot Tina cannot be deleted',
+      );
+    }
+
+    const ownedSessions = this.deps.store.listSessions({
+      botId,
+      includeArchived: true,
+    });
+    const sessionIds = new Set(ownedSessions.map((s) => s.id));
+
+    for (const [runningSessionId] of this.activeRuns) {
+      const sess = this.deps.store.getSession(runningSessionId);
+      if (sess?.botId === botId) {
+        sessionIds.add(runningSessionId);
+      }
+    }
+
+    for (const sessionId of sessionIds) {
+      this.clearSessionQueue(sessionId, true);
+      if (this.activeRuns.has(sessionId) || this.startingSessions.has(sessionId)) {
+        await this.stopSession(sessionId, 'bot_deleted', {
+          cancelKind: 'system',
+          waitForCompletion: true,
+        });
+      }
+      this.pendingHandoffs.delete(sessionId);
+    }
+
+    return this.deps.store.deleteBot(botId);
   }
 
   async stopSession(

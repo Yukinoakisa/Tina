@@ -14,6 +14,7 @@ import {
   resolveEffortForModelSwitch,
 } from '../lib/model-helpers.js';
 import { useTinaStore } from '../store/useTinaStore.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 
 interface BotEditorModalProps {
   open: boolean;
@@ -43,6 +44,8 @@ export function BotEditorModal({
   const [modelId, setModelId] = useState<string>('');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
   const [submitting, setSubmitting] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const selectableHarnesses = useMemo(() => {
     const list = harnesses.filter((h) => h.models.length > 0 || h.available);
@@ -159,10 +162,16 @@ export function BotEditorModal({
     }
   };
 
-  const handleDelete = async () => {
-    if (!editingBot || isSystem) return;
-    await deleteBot(editingBot.id);
-    onOpenChange(false);
+  const handleConfirmDelete = async () => {
+    if (!editingBot || isSystem || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteBot(editingBot.id);
+      setDeleteConfirmOpen(false);
+      onOpenChange(false);
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -288,7 +297,7 @@ export function BotEditorModal({
             {editingBot && !isSystem ? (
               <button
                 type="button"
-                onClick={() => void handleDelete()}
+                onClick={() => setDeleteConfirmOpen(true)}
                 className="inline-flex items-center gap-1 rounded-sm bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[12px] font-medium text-danger"
               >
                 <Trash2 size={14} strokeWidth={1.5} />
@@ -318,6 +327,24 @@ export function BotEditorModal({
           </div>
         </Dialog.Popup>
       </Dialog.Portal>
+      <ConfirmDialog
+        open={deleteConfirmOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deleting) {
+            setDeleteConfirmOpen(false);
+          }
+        }}
+        title={editingBot ? `删除机器人 · ${editingBot.name}` : '删除机器人'}
+        description="删除该机器人将立即停止其正在运行的任务并删除关联会话，确定继续吗？"
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        destructive
+        loading={deleting}
+        testId="delete-bot-confirm-dialog"
+        confirmTestId="confirm-delete-bot-btn"
+        cancelTestId="cancel-delete-bot-btn"
+        onConfirm={handleConfirmDelete}
+      />
     </Dialog.Root>
   );
 }
