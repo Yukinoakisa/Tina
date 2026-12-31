@@ -212,9 +212,18 @@ export class TinaDaemon {
       .register('sessions.create', async (params) => ({
         session: await controlPlane.createSession(params),
       }))
-      .register('sessions.update', (params) => ({
-        session: store.updateSession(params),
-      }))
+      .register('sessions.update', (params) => {
+        const session = store.updateSession(params);
+        eventBus.publish(
+          { type: 'session.updated', session },
+          {
+            sessionId: session.id,
+            itemId: session.itemId ?? undefined,
+            botId: session.botId,
+          },
+        );
+        return { session };
+      })
       .register('sessions.delete', async (params) => ({
         deleted: await controlPlane.deleteSession(params.sessionId),
       }))

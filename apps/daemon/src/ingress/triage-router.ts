@@ -350,6 +350,14 @@ export class TriageRouter {
         parentSessionId: null,
         forkFromTurnId: null,
       });
+      this.deps.eventBus.publish(
+        { type: 'session.created', session: itemSession },
+        {
+          sessionId: itemSession.id,
+          itemId: itemSession.itemId ?? undefined,
+          botId: itemSession.botId,
+        },
+      );
     }
 
     const replyDraft =
@@ -399,10 +407,18 @@ export class TriageRouter {
       aborted: false,
     });
 
-    this.deps.store.updateSession({
+    const updatedItemSession = this.deps.store.updateSession({
       sessionId: itemSession.id,
       lastActivityAt: new Date().toISOString(),
     });
+    this.deps.eventBus.publish(
+      { type: 'session.updated', session: updatedItemSession },
+      {
+        sessionId: updatedItemSession.id,
+        itemId: updatedItemSession.itemId ?? undefined,
+        botId: updatedItemSession.botId,
+      },
+    );
 
     this.deps.eventBus.publish(
       {

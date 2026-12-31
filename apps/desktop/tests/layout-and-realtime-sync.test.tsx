@@ -288,6 +288,50 @@ describe('Layout overflow guards and real-time bot/item refresh', () => {
       expect(within(sidebar).getByTestId('sidebar-bot-jayce')).toHaveTextContent('Jayce UI');
     });
 
+    // External session.created / session.updated / session.deleted under sub-bot
+    const dispatchedSess: Session = {
+      id: 'sess_ext_jayce_1',
+      botId: createdBot.id,
+      itemId: 'item_ext_1',
+      projectId: null,
+      kind: 'item_primary',
+      title: 'Jayce · Delegated Feature',
+      harnessId: 'mock',
+      modelId: 'mock-pro',
+      thinkingLevel: 'high',
+      worktreePath: null,
+      branchName: null,
+      jsonlPath: '/data/transcripts/sess_ext_jayce_1.jsonl',
+      parentSessionId: null,
+      forkFromTurnId: null,
+      externalSessionId: null,
+      status: 'streaming',
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+    };
+    emit({ type: 'session.created', session: dispatchedSess });
+    const jayceGroup = within(sidebar).getByTestId('sidebar-bot-jayce');
+    expect(await within(jayceGroup).findByText('Jayce · Delegated Feature')).toBeInTheDocument();
+    expect(within(jayceGroup).getByTitle('Generating')).toBeInTheDocument();
+
+    emit({
+      type: 'session.updated',
+      session: { ...dispatchedSess, title: 'Jayce · Feature Done', status: 'idle' },
+    });
+    expect(await within(jayceGroup).findByText('Jayce · Feature Done')).toBeInTheDocument();
+    expect(within(jayceGroup).queryByTitle('Generating')).not.toBeInTheDocument();
+
+    emit({
+      type: 'session.deleted',
+      sessionId: dispatchedSess.id,
+      botId: createdBot.id,
+      itemId: dispatchedSess.itemId,
+    });
+    await waitFor(() => {
+      expect(within(jayceGroup).queryByText('Jayce · Feature Done')).not.toBeInTheDocument();
+    });
+
     // External bots.delete event -> bot disappears from left sidebar
     emit({ type: 'bot.deleted', botId: createdBot.id });
     await waitFor(() => {

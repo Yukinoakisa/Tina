@@ -145,8 +145,8 @@ afterEach(async () => {
   }
 });
 
-describe('M3 Three-layer memory auto-injection, Item close archival + distillation, and Home rollover', () => {
-  it('auto-injects 3-layer memory into specialist sessions and closes Items with session archival, safe worktree cleanup, and deduplicated dated memory distillation', async () => {
+describe('M3 Three-layer memory auto-injection, Item close distillation without auto-archive, and no Home auto-rollover', () => {
+  it('auto-injects 3-layer memory into specialist sessions and closes Items with safe worktree cleanup & deduplicated memory distillation while keeping sessions idle (never auto-archived)', async () => {
     const rootDir = await makeTempDir();
     const dataDir = path.join(rootDir, 'data');
     const repoDir = path.join(rootDir, 'repo');
@@ -293,9 +293,8 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
       expect('result' in closeRes).toBe(true);
       if ('result' in closeRes) {
         expect(closeRes.result.item.status).toBe('done');
-        expect(closeRes.result.archivedSessions).toHaveLength(1);
-        expect(closeRes.result.archivedSessions[0]?.status).toBe('archived');
-        expect(closeRes.result.archivedSessions[0]?.archivedAt).toBeTruthy();
+        // Closing an Item NEVER auto-archives any Bot session
+        expect(closeRes.result.archivedSessions).toHaveLength(0);
 
         // Worktree directory removed, unmerged branch preserved
         expect(closeRes.result.worktreeCleanups).toHaveLength(1);
@@ -306,13 +305,38 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
         expect(closeRes.result.distillation.addedCount).toBeGreaterThanOrEqual(4);
       }
 
-      // Historical JSONL of archived specialist session is preserved & readable
+      // Specialist session remains idle (never archived) and still accepts follow-up turns
+      const sessAfterClose = await rpc<{ session: Session }>(
+        daemon.httpTransport.baseUrl,
+        'sessions.get',
+        { sessionId: specialistSession!.id },
+      );
+      expect('result' in sessAfterClose && sessAfterClose.result.session.status).toBe('idle');
+      expect('result' in sessAfterClose && sessAfterClose.result.session.archivedAt).toBeNull();
+      expect(events.some((e) => e.event.type === 'session.archived')).toBe(false);
+
+      // Historical JSONL of specialist session is preserved & readable
       const histRes = await rpc<{ activeTurns: unknown[] }>(
         daemon.httpTransport.baseUrl,
         'sessions.history',
         { sessionId: specialistSession!.id },
       );
       expect('result' in histRes && histRes.result.activeTurns.length).toBe(2);
+
+      // Follow-up question on the closed Item's session still succeeds
+      const followUpRes = await rpc<{ session: Session }>(
+        daemon.httpTransport.baseUrl,
+        'sessions.send',
+        {
+          sessionId: specialistSession!.id,
+          prompt: 'Follow-up review after item closure',
+          cwd: repoDir,
+        },
+      );
+      expect('result' in followUpRes).toBe(true);
+      if ('result' in followUpRes) {
+        expect(followUpRes.result.session.status).toBe('idle');
+      }
 
       // Verify date-prefixed distilled entries in Bot MEMORY.md and Project context.md
       const botMem = await rpc<{ content: string }>(
@@ -357,7 +381,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
     }
   }, 15_000);
 
-  it('auto-rolls over Tina Home session when maxTurns or maxTokens threshold is hit and supports manual sessions.rollover with active Items summary', async () => {
+  it('never auto-rolls over or auto-archives Tina Home session on long conversations, while retaining explicit manual sessions.rollover RPC', async () => {
     const rootDir = await makeTempDir('tina-m3-rollover-');
     const dataDir = path.join(rootDir, 'data');
 
@@ -367,7 +391,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
     });
 
     const cfg = loadDaemonConfig({ TINA_DATA_DIR: dataDir, TINA_HTTP_PORT: '0' });
-    // Configure tight thresholds (maxTurns: 2) to test deterministic automatic rollover
+    // Even with tight legacy thresholds configured, auto-rollover must stay disabled
     const daemon = new TinaDaemon(cfg, {
       harnesses: new Map<HarnessId, HarnessAdapter>([['mock', adapter]]),
       homeRollover: { maxTurns: 2, maxTokens: 50_000 },
@@ -436,77 +460,55 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
       const home1 = 'result' in homeRes ? homeRes.result.session : null;
       expect(home1).toBeTruthy();
 
-      // Turn 1: below maxTurns=2 -> no rollover yet
-      const send1 = await rpc<{ rollover?: SessionRolloverResult | null }>(
-        daemon.httpTransport.baseUrl,
-        'sessions.send',
-        { sessionId: home1!.id, prompt: 'Turn 1 check-in' },
-      );
-      expect('result' in send1 && send1.result.rollover).toBeNull();
-
-      // Turn 2: reaches maxTurns=2 -> automatic rollover!
-      const send2 = await rpc<{ rollover?: SessionRolloverResult | null }>(
-        daemon.httpTransport.baseUrl,
-        'sessions.send',
-        { sessionId: home1!.id, prompt: 'Turn 2 triggers rollover' },
-      );
-      expect('result' in send2).toBe(true);
-      const autoRollover = 'result' in send2 ? send2.result.rollover : null;
-      expect(autoRollover).toBeTruthy();
-      expect(autoRollover?.reason).toBe('max_turns');
-      expect(autoRollover?.archivedSession.id).toBe(home1!.id);
-      expect(autoRollover?.archivedSession.status).toBe('archived');
-      expect(autoRollover?.archivedSession.archivedAt).toBeTruthy();
-      expect(autoRollover?.newSession.id).not.toBe(home1!.id);
-      expect(autoRollover?.newSession.status).toBe('idle');
-      expect(autoRollover?.newSession.parentSessionId).toBe(home1!.id);
-      expect(autoRollover?.activeItemsIncluded).toBe(3);
-      expect(autoRollover?.handoffSummary).toContain('Approve deploy strategy');
-      expect(autoRollover?.handoffSummary).toContain('Implement telemetry sink');
-      expect(autoRollover?.handoffSummary).toContain('Wait for DNS propagation');
-      expect(autoRollover?.handoffSummary).not.toContain('Finished legacy task');
-
-      // New Home session JSONL has opening rollover_context entry
-      const newHist = await rpc<{ rawEvents?: TranscriptEntry[] }>(
-        daemon.httpTransport.baseUrl,
-        'sessions.history',
-        { sessionId: autoRollover!.newSession.id, includeRaw: true },
-      );
-      expect('result' in newHist).toBe(true);
-      if ('result' in newHist) {
-        const rolloverEntry = newHist.result.rawEvents?.find(
-          (e) => e.type === 'rollover_context',
+      // Turn 1, Turn 2, Turn 3: exceed legacy maxTurns=2 -> NEVER auto-rollover or auto-archive!
+      for (let i = 1; i <= 3; i += 1) {
+        const send = await rpc<{ session: Session; rollover?: SessionRolloverResult | null }>(
+          daemon.httpTransport.baseUrl,
+          'sessions.send',
+          { sessionId: home1!.id, prompt: `Turn ${i} long conversation check-in` },
         );
-        expect(rolloverEntry).toBeDefined();
+        expect('result' in send).toBe(true);
+        if ('result' in send) {
+          expect(send.result.rollover).toBeNull();
+          expect(send.result.session.id).toBe(home1!.id);
+          expect(send.result.session.status).toBe('idle');
+          expect(send.result.session.archivedAt).toBeNull();
+        }
       }
 
-      // Sending a message on the new Home session injects the handoff summary into systemPrompt
-      await rpc(daemon.httpTransport.baseUrl, 'sessions.send', {
-        sessionId: autoRollover!.newSession.id,
-        prompt: 'What is pending?',
-      });
-      const lastCallPrompt = adapter.calls.at(-1)?.systemPrompt ?? '';
-      expect(lastCallPrompt).toContain('Session Rollover Handoff Context');
-      expect(lastCallPrompt).toContain('Approve deploy strategy');
+      expect(events.some((e) => e.event.type === 'session.archived')).toBe(false);
+      expect(events.some((e) => e.event.type === 'session.rolled_over')).toBe(false);
 
-      // Manual rollover via sessions.rollover
+      // Explicit manual rollover RPC remains available when intentionally invoked
       const manualRes = await rpc<SessionRolloverResult>(
         daemon.httpTransport.baseUrl,
         'sessions.rollover',
-        { sessionId: autoRollover!.newSession.id, reason: 'manual' },
+        { sessionId: home1!.id, reason: 'manual' },
       );
       expect('result' in manualRes).toBe(true);
       if ('result' in manualRes) {
         expect(manualRes.result.reason).toBe('manual');
-        expect(manualRes.result.archivedSession.status).toBe('archived');
-        expect(manualRes.result.newSession.parentSessionId).toBe(
-          autoRollover!.newSession.id,
-        );
+        expect(manualRes.result.newSession.parentSessionId).toBe(home1!.id);
         expect(manualRes.result.activeItemsIncluded).toBe(3);
+        expect(manualRes.result.handoffSummary).toContain('Approve deploy strategy');
+        expect(manualRes.result.handoffSummary).not.toContain('Finished legacy task');
+
+        const newHist = await rpc<{ rawEvents?: TranscriptEntry[] }>(
+          daemon.httpTransport.baseUrl,
+          'sessions.history',
+          { sessionId: manualRes.result.newSession.id, includeRaw: true },
+        );
+        expect('result' in newHist).toBe(true);
+        if ('result' in newHist) {
+          const rolloverEntry = newHist.result.rawEvents?.find(
+            (e) => e.type === 'rollover_context',
+          );
+          expect(rolloverEntry).toBeDefined();
+        }
       }
 
       const rolloverEvents = events.filter((e) => e.event.type === 'session.rolled_over');
-      expect(rolloverEvents).toHaveLength(2);
+      expect(rolloverEvents).toHaveLength(1);
       expect('result' in itemInProgressRes).toBe(true);
     } finally {
       unsub();
@@ -514,7 +516,7 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
     }
   });
 
-  it('triggers auto-rollover on maxTokens threshold and links items.update(done) & workers.complete to archival and distillation', async () => {
+  it('never auto-archives on high token count, items.update(done), or workers.complete(closeItem), while still distilling memory', async () => {
     const rootDir = await makeTempDir('tina-m3-tokens-');
     const dataDir = path.join(rootDir, 'data');
 
@@ -532,8 +534,11 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
     await daemon.start();
     activeAuthToken = daemon.authToken;
 
+    const events: DaemonEventEnvelope[] = [];
+    const unsub = daemon.services.eventBus.subscribe((env) => events.push(env));
+
     try {
-      // 1. maxTokens auto-rollover on first turn (600 + 500 = 1100 >= 1000)
+      // 1. High token turn (600 + 500 = 1100 >= 1000) does NOT auto-rollover or auto-archive
       const homeRes = await rpc<{ session: Session }>(
         daemon.httpTransport.baseUrl,
         'sessions.create',
@@ -546,18 +551,19 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
         },
       );
       const home = 'result' in homeRes ? homeRes.result.session : null;
-      const sendRes = await rpc<{ rollover?: SessionRolloverResult | null }>(
+      const sendRes = await rpc<{ session: Session; rollover?: SessionRolloverResult | null }>(
         daemon.httpTransport.baseUrl,
         'sessions.send',
         { sessionId: home!.id, prompt: 'Heavy context turn' },
       );
       expect('result' in sendRes).toBe(true);
       if ('result' in sendRes) {
-        expect(sendRes.result.rollover?.reason).toBe('max_tokens');
-        expect(sendRes.result.rollover?.archivedSession.status).toBe('archived');
+        expect(sendRes.result.rollover).toBeNull();
+        expect(sendRes.result.session.status).toBe('idle');
+        expect(sendRes.result.session.archivedAt).toBeNull();
       }
 
-      // 2. items.update -> done triggers child session archival & memory distillation
+      // 2. items.update -> done triggers memory distillation while keeping session idle (NOT archived)
       const itemRes = await rpc<{ item: { id: string; version: number } }>(
         daemon.httpTransport.baseUrl,
         'items.create',
@@ -589,7 +595,8 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
         'sessions.get',
         { sessionId: itemSess!.id },
       );
-      expect('result' in sessAfter && sessAfter.result.session.status).toBe('archived');
+      expect('result' in sessAfter && sessAfter.result.session.status).toBe('idle');
+      expect('result' in sessAfter && sessAfter.result.session.archivedAt).toBeNull();
 
       const tinaMem = await rpc<{ content: string }>(
         daemon.httpTransport.baseUrl,
@@ -600,14 +607,17 @@ describe('M3 Three-layer memory auto-injection, Item close archival + distillati
         'Keep token budget guardrails enforced',
       );
 
-      // 3. workers.complete works cleanly
-      const wrkRes = await rpc<{ worker: { status: string } }>(
+      // 3. workers.complete with closeItem: true also never archives the session
+      const wrkRes = await rpc<{ worker: { status: string }; itemClose: ItemCloseResult | null }>(
         daemon.httpTransport.baseUrl,
         'workers.complete',
-        { workerId: workerId!, exitCode: 0 },
+        { workerId: workerId!, exitCode: 0, closeItem: true },
       );
       expect('result' in wrkRes && wrkRes.result.worker.status).toBe('completed');
+      expect('result' in wrkRes && wrkRes.result.itemClose?.archivedSessions).toEqual([]);
+      expect(events.some((e) => e.event.type === 'session.archived')).toBe(false);
     } finally {
+      unsub();
       await daemon.stop();
     }
   });

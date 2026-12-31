@@ -1366,6 +1366,67 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           );
         }
         switch (ev.type) {
+          case 'session.created': {
+            setSessions((prev) => {
+              const next = prev.some((s) => s.id === ev.session.id)
+                ? prev.map((s) => (s.id === ev.session.id ? ev.session : s))
+                : [ev.session, ...prev];
+              sessionsRef.current = next;
+              return next;
+            });
+            break;
+          }
+
+          case 'session.updated': {
+            setSessions((prev) => {
+              const next = prev.some((s) => s.id === ev.session.id)
+                ? prev.map((s) => (s.id === ev.session.id ? ev.session : s))
+                : [ev.session, ...prev];
+              sessionsRef.current = next;
+              return next;
+            });
+            break;
+          }
+
+          case 'session.deleted': {
+            const deletedId = ev.sessionId;
+            const remaining = sessionsRef.current.filter((s) => s.id !== deletedId);
+            sessionsRef.current = remaining;
+            setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+            setStreamingBySessionId((prev) => {
+              if (!(deletedId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[deletedId];
+              return copy;
+            });
+            setTurnsBySessionId((prev) => {
+              if (!(deletedId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[deletedId];
+              return copy;
+            });
+            setQueueBySessionId((prev) => {
+              if (!(deletedId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[deletedId];
+              return copy;
+            });
+            if (activeSessionIdRef.current === deletedId) {
+              const fallback =
+                (ev.botId
+                  ? findLatestActiveSessionForBot(remaining, ev.botId)
+                  : null) ??
+                findLatestActiveSessionForBot(remaining, TINA_SYSTEM_BOT_ID) ??
+                remaining.find(
+                  (s) => s.status !== 'archived' && s.kind !== 'item_primary',
+                ) ??
+                null;
+              activeSessionIdRef.current = fallback?.id ?? null;
+              setActiveSessionId(fallback?.id ?? null);
+            }
+            break;
+          }
+
           case 'session.delta': {
             if (
               cancelledTurnIdsRef.current.has(ev.turnId) ||

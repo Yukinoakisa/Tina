@@ -258,6 +258,9 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
 
     const SSE_EVENT_TYPES = [
       'daemon.heartbeat',
+      'session.created',
+      'session.updated',
+      'session.deleted',
       'session.delta',
       'session.reasoning',
       'session.tool_call',

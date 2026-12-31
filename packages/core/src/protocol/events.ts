@@ -28,6 +28,20 @@ export type DaemonEvent =
       uptimeMs: number;
     }
   | {
+      type: 'session.created';
+      session: Session;
+    }
+  | {
+      type: 'session.updated';
+      session: Session;
+    }
+  | {
+      type: 'session.deleted';
+      sessionId: string;
+      botId?: string;
+      itemId?: string | null;
+    }
+  | {
       type: 'session.delta';
       sessionId: string;
       turnId: string;

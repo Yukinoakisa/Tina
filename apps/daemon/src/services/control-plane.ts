@@ -6,8 +6,6 @@ import {
   buildTinaSystemPrompt,
   DEFAULT_BOT_HOP_MAX_DEPTH,
   DEFAULT_BOT_HOP_TOKEN_BUDGET,
-  DEFAULT_HOME_ROLLOVER_MAX_TOKENS,
-  DEFAULT_HOME_ROLLOVER_MAX_TURNS,
   TINA_SYSTEM_BOT_ID,
   TINA_SYSTEM_BOT_SLUG,
   TinaError,
@@ -447,6 +445,47 @@ export class ControlPlane {
 
   constructor(private readonly deps: ControlPlaneDeps) {}
 
+  private publishSessionCreated(session: Session): void {
+    this.deps.eventBus.publish(
+      { type: 'session.created', session },
+      {
+        sessionId: session.id,
+        itemId: session.itemId ?? undefined,
+        botId: session.botId,
+      },
+    );
+  }
+
+  private publishSessionUpdated(session: Session): void {
+    this.deps.eventBus.publish(
+      { type: 'session.updated', session },
+      {
+        sessionId: session.id,
+        itemId: session.itemId ?? undefined,
+        botId: session.botId,
+      },
+    );
+  }
+
+  private publishSessionDeleted(
+    sessionId: string,
+    meta?: { botId?: string; itemId?: string | null },
+  ): void {
+    this.deps.eventBus.publish(
+      {
+        type: 'session.deleted',
+        sessionId,
+        ...(meta?.botId ? { botId: meta.botId } : {}),
+        ...(meta?.itemId !== undefined ? { itemId: meta.itemId } : {}),
+      },
+      {
+        sessionId,
+        itemId: meta?.itemId ?? undefined,
+        botId: meta?.botId,
+      },
+    );
+  }
+
   hasHarness(harnessId: HarnessId): boolean {
     return this.deps.harnesses.has(harnessId);
   }
@@ -768,6 +807,8 @@ export class ControlPlane {
       forkFromTurnId: null,
     });
 
+    this.publishSessionCreated(session);
+
     if (input.createWorktree && !session.worktreePath) {
       const createdWt = await this.createWorktree({
         repoPath: input.repoPath ?? undefined,
@@ -962,13 +1003,15 @@ export class ControlPlane {
         });
         nextModelId = resolved.modelId;
       }
-      return this.deps.store.updateSession({
+      const updated = this.deps.store.updateSession({
         sessionId: session.id,
         harnessId: overrides.harnessId ?? session.harnessId,
         modelId: nextModelId,
         thinkingLevel: overrides.thinkingLevel ?? session.thinkingLevel,
         ...(harnessChanged ? { externalSessionId: null } : {}),
       });
+      this.publishSessionUpdated(updated);
+      return updated;
     }
     return session;
   }
@@ -1068,10 +1111,7 @@ export class ControlPlane {
     }
 
     const hasPendingQueued = this.getQueueSnapshot(session.id).length > 0;
-    let rollover: SessionRolloverResult | null = null;
-    if (!turn.aborted && !hasPendingQueued) {
-      rollover = await this.maybeAutoRolloverHomeSession(session.id);
-    }
+    const rollover: SessionRolloverResult | null = null;
 
     // Auto-consume FIFO queue ONLY after a normal completion (never after manual stop or interrupt-now).
     if (!turn.aborted && !this.interruptingSessions.has(session.id) && hasPendingQueued) {
@@ -1370,6 +1410,7 @@ export class ControlPlane {
         parentSessionId: null,
         forkFromTurnId: null,
       });
+      this.publishSessionCreated(targetSession);
     }
 
     await this.deps.transcripts.append(targetSession.id, {
@@ -1445,10 +1486,11 @@ export class ControlPlane {
       ...(input.diffSummary !== undefined ? { diffSummary: input.diffSummary } : {}),
     });
 
-    this.deps.store.updateSession({
+    const updatedTargetSession = this.deps.store.updateSession({
       sessionId: targetSession.id,
       lastActivityAt: new Date().toISOString(),
     });
+    this.publishSessionUpdated(updatedTargetSession);
 
     this.deps.eventBus.publish(
       {
@@ -1541,6 +1583,7 @@ export class ControlPlane {
         parentSessionId: null,
         forkFromTurnId: null,
       });
+      this.publishSessionCreated(baseSession);
     }
 
     let session = baseSession;
@@ -1566,6 +1609,7 @@ export class ControlPlane {
         thinkingLevel: input.thinkingLevel ?? session.thinkingLevel,
         ...(harnessChanged ? { externalSessionId: null } : {}),
       });
+      this.publishSessionUpdated(session);
     }
 
     if (input.createWorktree && !session.worktreePath) {
@@ -1659,11 +1703,12 @@ export class ControlPlane {
       status: 'running',
     });
 
-    this.deps.store.updateSession({
+    const streamingSession = this.deps.store.updateSession({
       sessionId: session.id,
       status: 'streaming',
       lastActivityAt: new Date().toISOString(),
     });
+    this.publishSessionUpdated(streamingSession);
 
     const controller = new AbortController();
     let resolveCompletion!: () => void;
@@ -1818,11 +1863,12 @@ export class ControlPlane {
           });
         }
         if (this.deps.store.getSession(session.id)) {
-          this.deps.store.updateSession({
+          const abortedSess = this.deps.store.updateSession({
             sessionId: session.id,
             status: 'aborted',
             lastActivityAt: finishedAt,
           });
+          this.publishSessionUpdated(abortedSess);
           await this.deps.transcripts.append(session.id, {
             id: makeId('evt'),
             sessionId: session.id,
@@ -1868,11 +1914,12 @@ export class ControlPlane {
           });
         }
         if (this.deps.store.getSession(session.id)) {
-          this.deps.store.updateSession({
+          const failedIdleSess = this.deps.store.updateSession({
             sessionId: session.id,
             status: 'idle',
             lastActivityAt: finishedAt,
           });
+          this.publishSessionUpdated(failedIdleSess);
           await this.deps.transcripts.append(session.id, {
             id: makeId('evt'),
             sessionId: session.id,
@@ -2293,12 +2340,13 @@ export class ControlPlane {
             durationMs,
           });
         }
-        this.deps.store.updateSession({
+        const abortedAfterRunSess = this.deps.store.updateSession({
           sessionId: session.id,
           status: 'aborted',
           externalSessionId,
           lastActivityAt: finishedAt,
         });
+        this.publishSessionUpdated(abortedAfterRunSess);
 
         await this.deps.transcripts.append(session.id, {
           id: makeId('evt'),
@@ -2326,12 +2374,13 @@ export class ControlPlane {
           durationMs,
           errorMessage,
         });
-        this.deps.store.updateSession({
+        const erroredIdleSess = this.deps.store.updateSession({
           sessionId: session.id,
           status: 'idle',
           externalSessionId,
           lastActivityAt: finishedAt,
         });
+        this.publishSessionUpdated(erroredIdleSess);
         await this.deps.transcripts.append(session.id, {
           id: makeId('evt'),
           sessionId: session.id,
@@ -2388,12 +2437,13 @@ export class ControlPlane {
           durationMs,
           exitCode: 0,
         });
-        this.deps.store.updateSession({
+        const completedIdleSess = this.deps.store.updateSession({
           sessionId: session.id,
           status: 'idle',
           externalSessionId,
           lastActivityAt: finishedAt,
         });
+        this.publishSessionUpdated(completedIdleSess);
 
         await this.deps.transcripts.append(session.id, {
           id: makeId('evt'),
@@ -2500,6 +2550,7 @@ export class ControlPlane {
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
+    const existing = this.deps.store.getSession(sessionId);
     this.clearSessionQueue(sessionId, true);
     if (this.activeRuns.has(sessionId) || this.startingSessions.has(sessionId)) {
       await this.stopSession(sessionId, 'session_deleted', {
@@ -2508,7 +2559,14 @@ export class ControlPlane {
       });
     }
     this.pendingHandoffs.delete(sessionId);
-    return this.deps.store.deleteSession(sessionId);
+    const deleted = this.deps.store.deleteSession(sessionId);
+    if (deleted) {
+      this.publishSessionDeleted(sessionId, {
+        botId: existing?.botId,
+        itemId: existing?.itemId ?? null,
+      });
+    }
+    return deleted;
   }
 
   /**
@@ -2611,11 +2669,12 @@ export class ControlPlane {
             });
           }
           if (session) {
-            this.deps.store.updateSession({
+            const stoppedSess = this.deps.store.updateSession({
               sessionId,
               status: 'aborted',
               lastActivityAt: now,
             });
+            this.publishSessionUpdated(stoppedSess);
             await this.deps.transcripts.append(sessionId, {
               id: makeId('evt'),
               sessionId,
@@ -3029,6 +3088,7 @@ export class ControlPlane {
       itemId: childSession.itemId,
     });
 
+    this.publishSessionCreated(childSession);
     this.deps.eventBus.publish(
       {
         type: 'session.forked',
@@ -3261,6 +3321,7 @@ export class ControlPlane {
         repoPath: worktree.repoPath,
         baseRef: worktree.baseRef,
       });
+      this.publishSessionUpdated(session);
     }
 
     if (worker) {
@@ -3446,7 +3507,7 @@ export class ControlPlane {
   }
 
   // ---------------------------------------------------------------------------
-  // Item Close Lifecycle (Archive Child Sessions + Safe Worktree Cleanup + Memory Distillation)
+  // Item Close Lifecycle (Safe Worktree Cleanup + Memory Distillation; Never Auto-Archive Sessions)
   // ---------------------------------------------------------------------------
 
   async closeItem(input: {
@@ -3485,6 +3546,7 @@ export class ControlPlane {
       includeArchived: true,
     });
 
+    // Closing an Item never auto-archives any Bot session: sessions remain idle and reusable.
     const archivedSessions: Session[] = [];
     const seenWorktrees = new Set<string>();
     const worktreeCleanups: WorktreeCleanupResult[] = [];
@@ -3496,31 +3558,14 @@ export class ControlPlane {
         await this.stopSession(sess.id, `item_${targetStatus}`, { cancelKind: 'system' });
       }
 
-      if (sess.status !== 'archived') {
-        const archived = this.deps.store.updateSession({
-          sessionId: sess.id,
-          status: 'archived',
-          archivedAt: now,
+      const latestSess = this.deps.store.getSession(sess.id) ?? sess;
+      if (latestSess.status !== 'idle' && latestSess.status !== 'archived') {
+        const idleSess = this.deps.store.updateSession({
+          sessionId: latestSess.id,
+          status: 'idle',
           lastActivityAt: now,
         });
-        await this.deps.transcripts.append(sess.id, {
-          id: makeId('evt'),
-          sessionId: sess.id,
-          timestamp: now,
-          type: 'system_note',
-          level: 'info',
-          message: `Session archived on Item ${updatedItem.id} closure (${targetStatus})`,
-        });
-        this.deps.eventBus.publish(
-          {
-            type: 'session.archived',
-            session: archived,
-            itemId: updatedItem.id,
-            reason: `item_${targetStatus}`,
-          },
-          { sessionId: archived.id, itemId: updatedItem.id, botId: archived.botId },
-        );
-        archivedSessions.push(archived);
+        this.publishSessionUpdated(idleSess);
       }
 
       if (
@@ -3673,40 +3718,8 @@ export class ControlPlane {
   }
 
   // ---------------------------------------------------------------------------
-  // Tina Home Session Auto-Rollover & Manual Rollover (`sessions.rollover`)
+  // Explicit Manual Session Rollover (`sessions.rollover` — never auto-triggered)
   // ---------------------------------------------------------------------------
-
-  private async maybeAutoRolloverHomeSession(
-    sessionId: string,
-  ): Promise<SessionRolloverResult | null> {
-    const session = this.deps.store.getSession(sessionId);
-    if (
-      !session ||
-      session.botId !== TINA_SYSTEM_BOT_ID ||
-      session.kind !== 'bot_main' ||
-      session.status === 'archived'
-    ) {
-      return null;
-    }
-
-    const maxTurns =
-      this.deps.homeRolloverMaxTurns ?? DEFAULT_HOME_ROLLOVER_MAX_TURNS;
-    const maxTokens =
-      this.deps.homeRolloverMaxTokens ?? DEFAULT_HOME_ROLLOVER_MAX_TOKENS;
-
-    const activeTurns = await this.deps.transcripts.readActiveTurns(session.id);
-    const completedTurns = activeTurns.filter((t) => t.role === 'assistant').length;
-    if (completedTurns >= maxTurns) {
-      return this.rolloverSession({ sessionId: session.id, reason: 'max_turns' });
-    }
-
-    const usage = this.deps.store.getUsageSummary({ sessionId: session.id });
-    if (usage.totalTokens >= maxTokens) {
-      return this.rolloverSession({ sessionId: session.id, reason: 'max_tokens' });
-    }
-
-    return null;
-  }
 
   async rolloverSession(input?: {
     sessionId?: string;

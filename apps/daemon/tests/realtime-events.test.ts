@@ -4,9 +4,11 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   JSONRPC_VERSION,
+  TINA_SYSTEM_BOT_ID,
   type Bot,
   type DaemonEventEnvelope,
   type Item,
+  type Session,
 } from '@tina/core';
 import { loadDaemonConfig } from '../src/config.js';
 import { MockHarnessAdapter } from '../src/harness/adapters.js';
@@ -167,6 +169,89 @@ describe('Real-time event broadcasts for bots.* and items.* mutations', () => {
       expect(itemDeleted?.event.type === 'item.deleted' && itemDeleted.event.itemId).toBe(
         itemId,
       );
+
+      // 8. Full session realtime lifecycle: create, update, dispatch, hop, delete
+      const specialistRes = await rpcCall<{ bot: Bot }>(baseUrl, token, 'bots.create', {
+        name: 'Realtime Worker',
+        description: 'Handles delegated sessions',
+      });
+      const workerBotId = specialistRes.bot.id;
+
+      const createdSessRes = await rpcCall<{ session: Session }>(
+        baseUrl,
+        token,
+        'sessions.create',
+        {
+          botId: workerBotId,
+          title: 'Realtime Direct Session',
+          harnessId: 'mock',
+        },
+      );
+      const directSessionId = createdSessRes.session.id;
+
+      const updatedSessRes = await rpcCall<{ session: Session }>(
+        baseUrl,
+        token,
+        'sessions.update',
+        {
+          sessionId: directSessionId,
+          title: 'Realtime Direct Session v2',
+        },
+      );
+      expect(updatedSessRes.session.title).toBe('Realtime Direct Session v2');
+
+      const hopItemRes = await rpcCall<{ item: Item }>(baseUrl, token, 'items.create', {
+        title: 'Delegated realtime task',
+      });
+      const tinaMainRes = await rpcCall<{ session: Session }>(
+        baseUrl,
+        token,
+        'sessions.create',
+        {
+          botId: TINA_SYSTEM_BOT_ID,
+          title: 'Tina · Main',
+          harnessId: 'mock',
+        },
+      );
+      const hopRes = await rpcCall<{ targetSession?: Session }>(
+        baseUrl,
+        token,
+        'bots.hop',
+        {
+          itemId: hopItemRes.item.id,
+          fromBotId: TINA_SYSTEM_BOT_ID,
+          toBotId: workerBotId,
+          fromSessionId: tinaMainRes.session.id,
+          reason: 'Delegate to specialist',
+          execute: false,
+        },
+      );
+      expect(hopRes.targetSession?.botId).toBe(workerBotId);
+
+      const delSessRes = await rpcCall<{ deleted: boolean }>(
+        baseUrl,
+        token,
+        'sessions.delete',
+        { sessionId: directSessionId },
+      );
+      expect(delSessRes.deleted).toBe(true);
+
+      const sessCreatedIds = received
+        .filter((e) => e.event.type === 'session.created')
+        .map((e) => (e.event.type === 'session.created' ? e.event.session.id : ''));
+      expect(sessCreatedIds).toContain(directSessionId);
+      expect(sessCreatedIds).toContain(hopRes.targetSession!.id);
+
+      const sessUpdatedTitles = received
+        .filter((e) => e.event.type === 'session.updated')
+        .map((e) => (e.event.type === 'session.updated' ? e.event.session.title : ''));
+      expect(sessUpdatedTitles).toContain('Realtime Direct Session v2');
+
+      const sessDeleted = received.find(
+        (e) =>
+          e.event.type === 'session.deleted' && e.event.sessionId === directSessionId,
+      );
+      expect(sessDeleted).toBeDefined();
     } finally {
       unsub();
       await daemon.stop();
