@@ -104,6 +104,7 @@ export interface CrossEngineHandoffContext {
   worktreePath: string | null;
   branchName: string | null;
   gitStatusSummary: string | null;
+  gitDiffStat: string | null;
   recentTurns: TranscriptTurnSummary[];
   memory: MemoryInjectionBundle;
   generatedAt: IsoTimestamp;
@@ -115,6 +116,7 @@ export interface HarnessRunInput {
   botId: string;
   itemId: string | null;
   prompt: string;
+  systemPrompt?: string;
   modelId: string;
   thinkingLevel: ThinkingLevel;
   cwd: string;
@@ -136,7 +138,7 @@ export interface HarnessRunHandle {
 
 /**
  * Unified abstraction implemented by every local CLI harness adapter
- * (`agy`, `dsh`, `claude`, `codex`, and community plugins).
+ * (`agy`, `dsh`, `claude`, `codex`, and test/community adapters).
  */
 export interface HarnessAdapter {
   readonly id: HarnessId;
@@ -156,4 +158,40 @@ export interface HarnessAdapter {
 
   /** Optional custom formatter for cross-engine handoff prompts. */
   buildHandoffPrompt?(context: CrossEngineHandoffContext): string;
+}
+
+/**
+ * Default formatter turning a CrossEngineHandoffContext into a compact,
+ * high-signal handoff block prepended to the first turn on the new harness.
+ */
+export function formatCrossEngineHandoffPrompt(
+  context: CrossEngineHandoffContext,
+): string {
+  const sections: string[] = [
+    `<tina_handoff from="${context.previousHarnessId}" to="${context.targetHarnessId}" session="${context.sessionId}">`,
+    'You are seamlessly continuing an existing Tina ADE session switched from another engine.',
+  ];
+
+  if (context.worktreePath || context.branchName || context.gitStatusSummary || context.gitDiffStat) {
+    const gitLines: string[] = ['## Workspace State'];
+    if (context.worktreePath) gitLines.push(`- Worktree: ${context.worktreePath}`);
+    if (context.branchName) gitLines.push(`- Branch: ${context.branchName}`);
+    if (context.gitStatusSummary) {
+      gitLines.push(`- git status --short:\n\`\`\`\n${context.gitStatusSummary}\n\`\`\``);
+    }
+    if (context.gitDiffStat) {
+      gitLines.push(`- git diff --stat:\n\`\`\`\n${context.gitDiffStat}\n\`\`\``);
+    }
+    sections.push(gitLines.join('\n'));
+  }
+
+  if (context.recentTurns.length > 0) {
+    const turnLines = context.recentTurns.map(
+      (turn) => `- [${turn.turnId}][${turn.role}] ${turn.content}`,
+    );
+    sections.push(`## Active Conversation History\n${turnLines.join('\n')}`);
+  }
+
+  sections.push('</tina_handoff>');
+  return sections.join('\n\n');
 }

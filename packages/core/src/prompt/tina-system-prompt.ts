@@ -1,0 +1,100 @@
+import type { Bot, Item, Project } from '../domain/types.js';
+import type { MemoryInjectionBundle } from '../memory/paths.js';
+
+export interface TinaSystemPromptInput {
+  bot?: Pick<Bot, 'name' | 'slug' | 'role' | 'maxHops' | 'tokenBudget'>;
+  project?: Pick<Project, 'name' | 'rootPath' | 'defaultBranch'> | null;
+  item?: Pick<Item, 'id' | 'title' | 'status' | 'priority' | 'summary'> | null;
+  memory?: MemoryInjectionBundle | null;
+  availableSpecialists?: Array<Pick<Bot, 'id' | 'slug' | 'name' | 'description'>>;
+}
+
+/**
+ * Generates a concise, zero-bloat system prompt for Tina (built-in coordinator)
+ * or a specialist Bot. Injects three-layer Markdown memory and active context.
+ */
+export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string {
+  const botName = input.bot?.name ?? 'Tina';
+  const botRole = input.bot?.role ?? 'coordinator';
+  const maxHops = input.bot?.maxHops ?? 6;
+  const tokenBudget = input.bot?.tokenBudget ?? 120_000;
+
+  const sections: string[] = [];
+
+  if (botRole === 'coordinator') {
+    sections.push(
+      [
+        `You are ${botName}, the built-in coordinator of Tina ADE.`,
+        '',
+        '## Operating Principles',
+        '- Keep the user foreground calm and concise. Own task decomposition, specialist delegation, and final synthesis.',
+        '- Every concrete task is tracked as an Item. Deterministic state updates (status, approvals, stop, model switching) belong to the control plane.',
+        '- Never surface `Needs you` decision cards inside the main chat stream; attach every user decision strictly to its Item via `approvals.create`.',
+        `- Every cross-Bot dispatch MUST include a valid \`item_id\`. Respect circuit-breaker limits (max ${maxHops} hops, ${tokenBudget.toLocaleString('en-US')} token budget per Item).`,
+        '- Prefer verifiable execution results over speculation. Surface blockers early with concrete options.',
+      ].join('\n'),
+    );
+  } else {
+    sections.push(
+      [
+        `You are ${botName} (${botRole}), a specialist Bot inside Tina ADE.`,
+        '',
+        '## Operating Principles',
+        '- Focus strictly on the assigned Item and its isolated session worktree.',
+        `- If you delegate to another Bot, you MUST pass the current \`item_id\` and stay within circuit-breaker bounds (max ${maxHops} hops, ${tokenBudget.toLocaleString('en-US')} tokens).`,
+        '- When a decision requires human judgement, create an Item-scoped `Needs you` card with clear recommended options instead of guessing.',
+      ].join('\n'),
+    );
+  }
+
+  if (input.availableSpecialists && input.availableSpecialists.length > 0) {
+    const lines = input.availableSpecialists.map((s) =>
+      s.description ? `- ${s.name} (\`${s.slug}\`): ${s.description}` : `- ${s.name} (\`${s.slug}\`)`,
+    );
+    sections.push(`## Available Specialist Bots\n${lines.join('\n')}`);
+  }
+
+  if (input.project) {
+    sections.push(
+      [
+        '## Active Project',
+        `- Name: ${input.project.name}`,
+        `- Root: ${input.project.rootPath}`,
+        `- Default Branch: ${input.project.defaultBranch}`,
+      ].join('\n'),
+    );
+  }
+
+  if (input.item) {
+    const lines = [
+      '## Active Item',
+      `- ID: ${input.item.id}`,
+      `- Title: ${input.item.title}`,
+      `- Status: ${input.item.status} (priority: ${input.item.priority})`,
+    ];
+    if (input.item.summary) {
+      lines.push(`- Summary: ${input.item.summary}`);
+    }
+    sections.push(lines.join('\n'));
+  }
+
+  const memoryBlocks: string[] = [];
+  if (input.memory?.globalMemory?.trim()) {
+    memoryBlocks.push(`### Global Preferences & Redlines\n${input.memory.globalMemory.trim()}`);
+  }
+  if (input.memory?.botSoul?.trim()) {
+    memoryBlocks.push(`### Bot Soul\n${input.memory.botSoul.trim()}`);
+  }
+  if (input.memory?.botMemory?.trim()) {
+    memoryBlocks.push(`### Bot Memory\n${input.memory.botMemory.trim()}`);
+  }
+  if (input.memory?.projectContext?.trim()) {
+    memoryBlocks.push(`### Project Context\n${input.memory.projectContext.trim()}`);
+  }
+
+  if (memoryBlocks.length > 0) {
+    sections.push(`## Injected Memory\n${memoryBlocks.join('\n\n')}`);
+  }
+
+  return sections.join('\n\n');
+}

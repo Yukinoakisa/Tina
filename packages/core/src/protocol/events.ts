@@ -54,15 +54,37 @@ export type DaemonEvent =
       type: 'session.aborted';
       sessionId: string;
       turnId?: string;
+      workerId?: string;
       reason: string;
     }
   | {
       type: 'session.model_switched';
       session: Session;
-      previousHarnessId: HarnessId | null;
       previousModelId: string | null;
       thinkingLevel: ThinkingLevel;
+    }
+  | {
+      type: 'session.harness_switched';
+      session: Session;
+      previousHarnessId: HarnessId | null;
+      targetHarnessId: HarnessId;
       handoffTriggered: boolean;
+    }
+  | {
+      type: 'session.rewound';
+      sessionId: string;
+      targetTurnId: string;
+      activeTurnCount: number;
+    }
+  | {
+      type: 'session.forked';
+      parentSessionId: string;
+      childSession: Session;
+      fromTurnId: string;
+    }
+  | {
+      type: 'item.created';
+      item: Item;
     }
   | {
       type: 'item.updated';
@@ -81,6 +103,10 @@ export type DaemonEvent =
     }
   | {
       type: 'approval.resolved';
+      approval: Approval;
+    }
+  | {
+      type: 'approval.cancelled';
       approval: Approval;
     }
   | {

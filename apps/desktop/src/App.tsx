@@ -191,7 +191,7 @@ export function App() {
               onClick={() =>
                 setPreviewTarget({
                   kind: 'url',
-                  url: 'https://github.com/Ayu-fe/Tina',
+                  url: 'https://github.com/Yukinoakisa/Tina',
                   title: 'GitHub Repository',
                 })
               }

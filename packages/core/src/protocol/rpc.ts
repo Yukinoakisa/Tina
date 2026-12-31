@@ -1,22 +1,32 @@
 import type {
   Approval,
+  ApprovalKind,
+  ApprovalOption,
+  ApprovalSelectionMode,
   Bot,
+  BotHop,
   Channel,
+  ChannelType,
   CronJob,
   FilterRule,
+  FilterRuleAction,
   HarnessId,
   Item,
   ItemPriority,
   ItemStatus,
-  PreviewTarget,
   Project,
   Session,
   ThinkingLevel,
   UsageLedgerEntry,
+  Worker,
 } from '../domain/types.js';
-import type { HarnessDescriptor, HarnessModelDescriptor } from '../harness/adapter.js';
+import type {
+  CrossEngineHandoffContext,
+  HarnessDescriptor,
+  HarnessModelDescriptor,
+} from '../harness/adapter.js';
 import type { MemoryLayer } from '../memory/paths.js';
-import type { TranscriptEntry } from '../transcript/jsonl.js';
+import type { TranscriptEntry, TranscriptTurnSummary } from '../transcript/jsonl.js';
 
 export const JSONRPC_VERSION = '2.0' as const;
 
@@ -35,6 +45,7 @@ export const JsonRpcErrorCode = {
   HARNESS_UNAVAILABLE: -32004,
   APPROVAL_ALREADY_RESOLVED: -32005,
   SESSION_BUSY: -32006,
+  FORBIDDEN: -32007,
 } as const;
 
 export type JsonRpcErrorCodeValue =
@@ -82,7 +93,21 @@ export interface DaemonInfoResult {
   startedAt: string;
   socketPath: string;
   httpUrl: string;
+  wsUrl: string;
   dbPath: string;
+}
+
+export interface SessionTurnResult {
+  turnId: string;
+  workerId: string;
+  text: string;
+  reasoning?: string | null;
+  aborted: boolean;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+  };
 }
 
 export interface RpcMethodMap {
@@ -94,48 +119,125 @@ export interface RpcMethodMap {
     params: Record<string, never> | undefined;
     result: DaemonInfoResult;
   };
-  'project.list': {
+
+  // Projects
+  'projects.list': {
     params: Record<string, never> | undefined;
     result: { projects: Project[] };
   };
-  'project.create': {
-    params: { name: string; rootPath: string; defaultBranch?: string };
+  'projects.get': {
+    params: { projectId: string };
     result: { project: Project };
   };
-  'bot.list': {
+  'projects.create': {
+    params: {
+      name: string;
+      rootPath: string;
+      defaultBranch?: string;
+      gitRemote?: string | null;
+    };
+    result: { project: Project };
+  };
+  'projects.update': {
+    params: {
+      projectId: string;
+      name?: string;
+      defaultBranch?: string;
+      gitRemote?: string | null;
+    };
+    result: { project: Project };
+  };
+  'projects.delete': {
+    params: { projectId: string };
+    result: { deleted: boolean };
+  };
+
+  // Bots
+  'bots.list': {
     params: Record<string, never> | undefined;
     result: { bots: Bot[] };
   };
-  'bot.create': {
+  'bots.get': {
+    params: { botId: string };
+    result: { bot: Bot };
+  };
+  'bots.create': {
     params: {
       slug: string;
       name: string;
       role?: Bot['role'];
-      description?: string;
-      defaultHarnessId?: HarnessId;
-      defaultModelId?: string;
+      description?: string | null;
+      avatar?: string | null;
+      defaultHarnessId?: HarnessId | null;
+      defaultModelId?: string | null;
+      defaultThinkingLevel?: ThinkingLevel;
+      maxHops?: number;
+      tokenBudget?: number;
     };
     result: { bot: Bot };
   };
-  'item.list': {
+  'bots.update': {
+    params: {
+      botId: string;
+      name?: string;
+      description?: string | null;
+      defaultHarnessId?: HarnessId | null;
+      defaultModelId?: string | null;
+      defaultThinkingLevel?: ThinkingLevel;
+      maxHops?: number;
+      tokenBudget?: number;
+    };
+    result: { bot: Bot };
+  };
+  'bots.delete': {
+    params: { botId: string };
+    result: { deleted: boolean };
+  };
+  'bots.hop': {
+    params: {
+      itemId: string;
+      fromBotId: string;
+      toBotId: string;
+      fromSessionId: string;
+      reason: string;
+      prompt?: string;
+      execute?: boolean;
+      maxHops?: number;
+      tokenBudget?: number;
+      tokensHint?: number;
+    };
+    result: {
+      tripped: boolean;
+      hop: BotHop;
+      approval?: Approval;
+      targetSession?: Session;
+      turn?: SessionTurnResult;
+    };
+  };
+
+  // Items
+  'items.list': {
     params: { projectId?: string; status?: ItemStatus } | undefined;
     result: { items: Item[] };
   };
-  'item.get': {
+  'items.get': {
     params: { itemId: string };
     result: { item: Item; approvals: Approval[] };
   };
-  'item.create': {
+  'items.create': {
     params: {
       title: string;
-      summary?: string;
-      projectId?: string;
-      ownerBotId: string;
+      summary?: string | null;
+      projectId?: string | null;
+      ownerBotId?: string;
+      assigneeBotId?: string | null;
       priority?: ItemPriority;
+      sourceChannel?: string | null;
+      sourceRef?: string | null;
     };
     result: { item: Item };
   };
-  'item.update': {
+  'items.update': {
     params: {
       itemId: string;
       expectedVersion: number;
@@ -147,64 +249,175 @@ export interface RpcMethodMap {
     };
     result: { item: Item };
   };
-  'session.list': {
-    params: { botId?: string; itemId?: string } | undefined;
-    result: { sessions: Session[] };
+  'items.delete': {
+    params: { itemId: string };
+    result: { deleted: boolean };
   };
-  'session.resolve': {
-    params: { botId: string; itemId: string; projectId?: string };
-    result: { session: Session; created: boolean };
-  };
-  'session.send': {
+
+  // Sessions & Workers
+  'sessions.dispatch': {
     params: {
-      sessionId: string;
-      content: string;
+      botId: string;
+      itemId: string;
+      projectId?: string | null;
+      prompt?: string;
+      execute?: boolean;
       harnessId?: HarnessId;
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
-      attachments?: Array<{ path: string; mimeType?: string }>;
+      cwd?: string;
     };
-    result: { turnId: string; workerId: string };
+    result: {
+      session: Session;
+      created: boolean;
+      turn?: SessionTurnResult;
+    };
   };
-  'session.stop': {
+  'sessions.list': {
+    params: { botId?: string; itemId?: string } | undefined;
+    result: { sessions: Session[] };
+  };
+  'sessions.get': {
     params: { sessionId: string };
-    result: { stopped: boolean; workerIds: string[] };
+    result: { session: Session };
   };
-  'session.switchModel': {
+  'sessions.history': {
+    params: { sessionId: string; includeRaw?: boolean };
+    result: {
+      sessionId: string;
+      activeTurns: TranscriptTurnSummary[];
+      rawEvents?: TranscriptEntry[];
+    };
+  };
+  'sessions.rewind': {
+    params: { sessionId: string; toTurnId: string; reason?: string };
+    result: {
+      sessionId: string;
+      targetTurnId: string;
+      activeTurns: TranscriptTurnSummary[];
+    };
+  };
+  'sessions.fork': {
+    params: { sessionId: string; fromTurnId: string; title?: string };
+    result: { session: Session; copiedTurnCount: number };
+  };
+  'sessions.switchModel': {
     params: {
       sessionId: string;
-      harnessId: HarnessId;
       modelId: string;
       thinkingLevel?: ThinkingLevel;
     };
-    result: { session: Session; requiresHandoff: boolean };
-  };
-  'session.fork': {
-    params: { sessionId: string; fromTurnId: string; title?: string };
     result: { session: Session };
   };
-  'session.rewind': {
-    params: { sessionId: string; toTurnId: string; reason?: string };
-    result: { sessionId: string; activeTurnCount: number };
+  'sessions.switchHarness': {
+    params: {
+      sessionId: string;
+      harnessId: HarnessId;
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+    };
+    result: {
+      session: Session;
+      handoffContext: CrossEngineHandoffContext;
+    };
   };
-  'session.readTranscript': {
-    params: { sessionId: string; includeRewound?: boolean };
-    result: { entries: TranscriptEntry[] };
+  'sessions.stop': {
+    params: { sessionId: string; reason?: string };
+    result: { stopped: boolean; workerIds: string[] };
   };
-  'approval.list': {
+  'workers.list': {
+    params: { sessionId?: string; status?: Worker['status'] } | undefined;
+    result: { workers: Worker[] };
+  };
+  'workers.stop': {
+    params: { workerId: string; reason?: string };
+    result: { stopped: boolean; worker: Worker | null };
+  };
+
+  // Approvals (Needs you)
+  'approvals.create': {
+    params: {
+      itemId: string;
+      sessionId?: string | null;
+      botId?: string;
+      kind?: ApprovalKind;
+      title: string;
+      prompt: string;
+      options: ApprovalOption[];
+      recommendedOptionId?: string | null;
+      selectionMode?: ApprovalSelectionMode;
+      metadata?: Record<string, unknown> | null;
+    };
+    result: { approval: Approval; item: Item };
+  };
+  'approvals.list': {
     params: { itemId?: string; status?: Approval['status'] } | undefined;
     result: { approvals: Approval[] };
   };
-  'approval.resolve': {
+  'approvals.resolve': {
     params: {
       approvalId: string;
-      decision: 'approved' | 'rejected';
       selectedOptionId?: string;
-      userNote?: string;
+      selectedOptionIds?: string[];
+      userNote?: string | null;
+      nextItemStatus?: ItemStatus;
     };
+    result: { approval: Approval; item: Item };
+  };
+  'approvals.cancel': {
+    params: { approvalId: string; reason?: string };
     result: { approval: Approval };
   };
-  'harness.discover': {
+
+  // Three-layer Markdown Memory
+  'memory.read': {
+    params: {
+      layer: MemoryLayer;
+      botSlug?: string;
+      projectId?: string;
+      projectRoot?: string;
+    };
+    result: { path: string; content: string; exists: boolean };
+  };
+  'memory.assemble': {
+    params: {
+      botSlug?: string;
+      projectId?: string;
+      projectRoot?: string;
+    };
+    result: {
+      context: string;
+      layers: {
+        globalMemory: string | null;
+        botSoul: string | null;
+        botMemory: string | null;
+        projectContext: string | null;
+      };
+    };
+  };
+  'memory.remember': {
+    params: {
+      layer: Exclude<MemoryLayer, 'bot_soul'>;
+      text: string;
+      botSlug?: string;
+      projectId?: string;
+      projectRoot?: string;
+    };
+    result: { added: boolean; path: string; entry: string };
+  };
+  'memory.forget': {
+    params: {
+      layer: Exclude<MemoryLayer, 'bot_soul'>;
+      query: string;
+      botSlug?: string;
+      projectId?: string;
+      projectRoot?: string;
+    };
+    result: { removedCount: number; path: string };
+  };
+
+  // Harness discovery & models
+  'harness.scan': {
     params: { forceRescan?: boolean } | undefined;
     result: { harnesses: HarnessDescriptor[] };
   };
@@ -212,41 +425,111 @@ export interface RpcMethodMap {
     params: { harnessId?: HarnessId } | undefined;
     result: { models: HarnessModelDescriptor[] };
   };
-  'memory.read': {
-    params: { layer: MemoryLayer; botSlug?: string; projectId?: string };
-    result: { path: string; content: string; exists: boolean };
-  };
-  'memory.write': {
-    params: {
-      layer: MemoryLayer;
-      botSlug?: string;
-      projectId?: string;
-      content: string;
-    };
-    result: { path: string; bytesWritten: number };
-  };
-  'channel.list': {
+
+  // Channels, Filter Rules, Cron Jobs, Usage
+  'channels.list': {
     params: Record<string, never> | undefined;
-    result: { channels: Channel[]; filterRules: FilterRule[] };
+    result: { channels: Channel[] };
   };
-  'cron.list': {
+  'channels.create': {
+    params: {
+      name: string;
+      type: ChannelType;
+      enabled?: boolean;
+      configJson?: string;
+      debounceMs?: number;
+    };
+    result: { channel: Channel };
+  };
+  'channels.update': {
+    params: {
+      channelId: string;
+      name?: string;
+      enabled?: boolean;
+      configJson?: string;
+      debounceMs?: number;
+      status?: Channel['status'];
+      lastError?: string | null;
+    };
+    result: { channel: Channel };
+  };
+  'channels.delete': {
+    params: { channelId: string };
+    result: { deleted: boolean };
+  };
+  'filterRules.list': {
+    params: { channelId?: string } | undefined;
+    result: { filterRules: FilterRule[] };
+  };
+  'filterRules.create': {
+    params: {
+      channelId: string;
+      name: string;
+      priority?: number;
+      enabled?: boolean;
+      matchPattern?: string | null;
+      senderAllowlistJson?: string | null;
+      chatAllowlistJson?: string | null;
+      action?: FilterRuleAction;
+      targetBotId?: string | null;
+    };
+    result: { filterRule: FilterRule };
+  };
+  'filterRules.update': {
+    params: {
+      filterRuleId: string;
+      name?: string;
+      priority?: number;
+      enabled?: boolean;
+      matchPattern?: string | null;
+      action?: FilterRuleAction;
+      targetBotId?: string | null;
+    };
+    result: { filterRule: FilterRule };
+  };
+  'filterRules.delete': {
+    params: { filterRuleId: string };
+    result: { deleted: boolean };
+  };
+  'cronJobs.list': {
     params: Record<string, never> | undefined;
     result: { jobs: CronJob[] };
   };
-  'preview.resolve': {
-    params: { target: PreviewTarget };
-    result: {
-      target: PreviewTarget;
-      content?: string;
-      mimeType?: string;
-      diffStats?: { additions: number; deletions: number; filesChanged: number };
+  'cronJobs.create': {
+    params: {
+      name: string;
+      scheduleExpr: string;
+      timezone?: string;
+      botId?: string;
+      projectId?: string | null;
+      promptTemplate: string;
+      enabled?: boolean;
     };
+    result: { job: CronJob };
+  };
+  'cronJobs.update': {
+    params: {
+      cronJobId: string;
+      name?: string;
+      scheduleExpr?: string;
+      timezone?: string;
+      promptTemplate?: string;
+      enabled?: boolean;
+    };
+    result: { job: CronJob };
+  };
+  'cronJobs.delete': {
+    params: { cronJobId: string };
+    result: { deleted: boolean };
   };
   'usage.summary': {
-    params: { itemId?: string; botId?: string; since?: string } | undefined;
+    params:
+      | { sessionId?: string; itemId?: string; botId?: string; since?: string }
+      | undefined;
     result: {
       totalInputTokens: number;
       totalOutputTokens: number;
+      totalTokens: number;
       totalCostUsd: number;
       entries: UsageLedgerEntry[];
     };

@@ -26,7 +26,7 @@ export function loadDaemonConfig(
     }),
   );
   const parsedPort = Number.parseInt(env['TINA_HTTP_PORT'] ?? '4210', 10);
-  const httpPort = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 4210;
+  const httpPort = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 4210;
 
   const rawLevel = env['TINA_LOG_LEVEL'];
   const logLevel: LogLevel =

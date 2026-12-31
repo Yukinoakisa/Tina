@@ -5,6 +5,12 @@ import type {
   HarnessId,
 } from '@tina/core';
 import type { DaemonConfig } from '../config.js';
+import { createDefaultHarnessAdapters } from '../harness/adapters.js';
+import type { HarnessScanOptions } from '../harness/discovery.js';
+import { MemoryStore } from '../storage/memory-store.js';
+import { TinaStore } from '../storage/sqlite-store.js';
+import { TranscriptStore } from '../storage/transcript-store.js';
+import { ControlPlane } from './control-plane.js';
 
 export type EventSubscriber = (envelope: DaemonEventEnvelope) => void;
 
@@ -61,30 +67,54 @@ export class DaemonEventBus {
   }
 }
 
-/**
- * Service registry contract prepared for Milestone 2 daemon services:
- * - SQLite WAL store & optimistic locking
- * - Deterministic (bot_id, item_id) session router
- * - Local CLI Harness registry (agy, dsh, claude, codex)
- * - Three-layer Markdown memory service
- * - Cross-bot hop circuit breaker
- * - Generic inbound channel gateway (Feishu official WS + Webhook)
- * - Built-in cron scheduler
- */
 export interface DaemonServiceContainer {
   readonly config: DaemonConfig;
+  readonly store: TinaStore;
+  readonly transcripts: TranscriptStore;
+  readonly memory: MemoryStore;
   readonly eventBus: DaemonEventBus;
   readonly harnesses: Map<HarnessId, HarnessAdapter>;
+  readonly controlPlane: ControlPlane;
   readonly startedAt: string;
+}
+
+export interface ServiceContainerOptions {
+  harnesses?: Map<HarnessId, HarnessAdapter>;
+  scanOptions?: HarnessScanOptions;
 }
 
 export function createServiceContainer(
   config: DaemonConfig,
+  options?: ServiceContainerOptions,
 ): DaemonServiceContainer {
+  const store = new TinaStore({
+    dbPath: config.dbPath,
+    dataDir: config.dataDir,
+    transcriptsDir: config.transcriptsDir,
+  });
+  const transcripts = new TranscriptStore(config.transcriptsDir);
+  const memory = new MemoryStore(config.dataDir);
+  const eventBus = new DaemonEventBus();
+  const harnesses =
+    options?.harnesses ?? createDefaultHarnessAdapters(options?.scanOptions);
+
+  const controlPlane = new ControlPlane({
+    store,
+    transcripts,
+    memory,
+    eventBus,
+    harnesses,
+    scanOptions: options?.scanOptions,
+  });
+
   return {
     config,
-    eventBus: new DaemonEventBus(),
-    harnesses: new Map<HarnessId, HarnessAdapter>(),
+    store,
+    transcripts,
+    memory,
+    eventBus,
+    harnesses,
+    controlPlane,
     startedAt: new Date().toISOString(),
   };
 }

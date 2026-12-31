@@ -1,30 +1,39 @@
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { createRpcError, JsonRpcErrorCode } from '@tina/core';
 import type { RpcRouter } from '../rpc/router.js';
 import type { DaemonEventBus } from '../services/registry.js';
 
 /**
- * Local HTTP JSON-RPC + SSE event stream transport (ready for WebSocket &
- * future remote Relay upgrades).
+ * Local HTTP JSON-RPC + SSE + WebSocket transport.
  *
  * Endpoints:
- * - GET  /health               Health check
- * - POST /rpc                  JSON-RPC 2.0 invocation
- * - GET  /events               Server-Sent Events real-time stream
- * - POST /webhooks/:channelId  Inbound generic webhook ingress (M2)
+ * - GET  /health   Health check
+ * - POST /rpc      JSON-RPC 2.0 invocation
+ * - GET  /events   Server-Sent Events real-time stream (with Last-Event-ID replay)
+ * - WS   /ws       WebSocket real-time event stream + bidirectional JSON-RPC
  */
 export class HttpTransport {
   private server: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private boundPort: number;
 
   constructor(
     private readonly host: string,
     private readonly port: number,
     private readonly router: RpcRouter,
     private readonly eventBus: DaemonEventBus,
-  ) {}
+  ) {
+    this.boundPort = port;
+  }
 
   get baseUrl(): string {
-    return `http://${this.host}:${this.port}`;
+    return `http://${this.host}:${this.boundPort}`;
+  }
+
+  get wsUrl(): string {
+    return `ws://${this.host}:${this.boundPort}/ws`;
   }
 
   async start(): Promise<void> {
@@ -32,23 +41,89 @@ export class HttpTransport {
       void this.handleRequest(req, res);
     });
 
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+      this.handleWsConnection(ws, req);
+    });
+
+    server.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url ?? '/', this.baseUrl);
+      if (url.pathname === '/ws') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      } else {
+        socket.destroy();
+      }
+    });
+
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(this.port, this.host, () => {
         server.off('error', reject);
+        const addr = server.address() as AddressInfo | null;
+        if (addr && typeof addr.port === 'number') {
+          this.boundPort = addr.port;
+        }
         resolve();
       });
     });
 
     this.server = server;
+    this.wss = wss;
   }
 
   async stop(): Promise<void> {
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        client.terminate();
+      }
+      this.wss.close();
+      this.wss = null;
+    }
+
     if (!this.server) return;
     const active = this.server;
     this.server = null;
     await new Promise<void>((resolve) => {
       active.close(() => resolve());
+    });
+  }
+
+  private handleWsConnection(ws: WebSocket, req: http.IncomingMessage): void {
+    const url = new URL(req.url ?? '/ws', this.baseUrl);
+    const afterSeqParam = url.searchParams.get('afterSeq');
+    const parsedAfter = afterSeqParam ? Number.parseInt(afterSeqParam, 10) : Number.NaN;
+    const afterSeq = Number.isFinite(parsedAfter) ? parsedAfter : undefined;
+
+    const unsubscribe = this.eventBus.subscribe((envelope) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ kind: 'event', envelope }));
+      }
+    }, afterSeq);
+
+    ws.on('message', (data) => {
+      void (async () => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(data.toString('utf8'));
+        } catch {
+          ws.send(
+            JSON.stringify(
+              createRpcError(null, JsonRpcErrorCode.PARSE_ERROR, 'Invalid JSON'),
+            ),
+          );
+          return;
+        }
+        const response = await this.router.dispatch(parsed);
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(response));
+        }
+      })();
+    });
+
+    ws.on('close', () => {
+      unsubscribe();
     });
   }
 
@@ -92,6 +167,7 @@ export class HttpTransport {
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
       });
+      res.write(': connected\n\n');
 
       const lastEventIdHeader = req.headers['last-event-id'];
       const parsedLastId =

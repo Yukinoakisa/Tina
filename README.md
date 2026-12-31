@@ -107,4 +107,4 @@ pnpm dev:desktop
 
 ## License
 
-MIT © [Ayu-fe](LICENSE)
+MIT © [Yukinoakisa](LICENSE)

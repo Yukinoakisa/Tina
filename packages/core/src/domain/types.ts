@@ -15,11 +15,36 @@ export type ThemeMode = 'light' | 'dark';
 export type AccentPalette = 'slate' | 'terracotta';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
-export type HarnessId = 'agy' | 'dsh' | 'claude' | 'codex' | (string & {});
+export type HarnessId = 'agy' | 'dsh' | 'claude' | 'codex' | 'mock' | (string & {});
 
-export const DEFAULT_BOT_HOP_MAX_DEPTH = 4;
+export const TINA_SYSTEM_BOT_ID = 'bot_tina';
+export const TINA_SYSTEM_BOT_SLUG = 'tina';
+
+export const DEFAULT_BOT_HOP_MAX_DEPTH = 6;
 export const DEFAULT_BOT_HOP_TOKEN_BUDGET = 120_000;
 export const DEFAULT_CHANNEL_DEBOUNCE_MS = 5_000;
+
+export type TinaErrorCode =
+  | 'CONFLICT'
+  | 'NOT_FOUND'
+  | 'FORBIDDEN'
+  | 'VALIDATION_ERROR'
+  | 'CIRCUIT_BREAKER_TRIPPED'
+  | 'HARNESS_UNAVAILABLE'
+  | 'SESSION_BUSY'
+  | 'INTERNAL_ERROR';
+
+export class TinaError extends Error {
+  readonly code: TinaErrorCode;
+  readonly details?: unknown;
+
+  constructor(code: TinaErrorCode, message: string, details?: unknown) {
+    super(message);
+    this.name = 'TinaError';
+    this.code = code;
+    this.details = details;
+  }
+}
 
 export interface Project {
   id: string;
@@ -132,6 +157,7 @@ export interface Worker {
   status: WorkerStatus;
   startedAt: IsoTimestamp;
   finishedAt: IsoTimestamp | null;
+  durationMs: number | null;
   exitCode: number | null;
   errorMessage: string | null;
 }
@@ -153,6 +179,7 @@ export interface BotHop {
   fromSessionId: string;
   toSessionId: string | null;
   hopDepth: number;
+  tokensUsed: number;
   cumulativeTokens: number;
   reason: string;
   status: BotHopStatus;
@@ -167,12 +194,9 @@ export type ApprovalKind =
   | 'external_action'
   | 'conflict';
 
-export type ApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'expired'
-  | 'cancelled';
+export type ApprovalStatus = 'pending' | 'resolved' | 'cancelled';
+
+export type ApprovalSelectionMode = 'single' | 'multi';
 
 export interface ApprovalOption {
   id: string;
@@ -191,7 +215,10 @@ export interface Approval {
   title: string;
   prompt: string;
   options: ApprovalOption[];
+  recommendedOptionId: string | null;
+  selectionMode: ApprovalSelectionMode;
   selectedOptionId: string | null;
+  selectedOptionIds: string[];
   userNote: string | null;
   status: ApprovalStatus;
   metadata: Record<string, unknown> | null;

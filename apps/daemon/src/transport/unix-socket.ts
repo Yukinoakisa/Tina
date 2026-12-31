@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import { createRpcError, JsonRpcErrorCode } from '@tina/core';
+import { createRpcError, createRpcSuccess, JsonRpcErrorCode } from '@tina/core';
 import type { RpcRouter } from '../rpc/router.js';
+import type { DaemonEventBus } from '../services/registry.js';
 
 /**
  * Local Unix Domain Socket JSON-RPC transport (NDJSON framed).
- * Primary low-latency IPC channel between Electron main process and Daemon.
+ * Supports both request/response RPC and `events.subscribe` streaming pushes.
  */
 export class UnixSocketTransport {
   private server: net.Server | null = null;
@@ -14,6 +15,7 @@ export class UnixSocketTransport {
   constructor(
     private readonly socketPath: string,
     private readonly router: RpcRouter,
+    private readonly eventBus: DaemonEventBus,
   ) {}
 
   async start(): Promise<void> {
@@ -22,6 +24,7 @@ export class UnixSocketTransport {
 
     const server = net.createServer((socket) => {
       let buffer = '';
+      let unsubscribe: (() => void) | null = null;
       socket.setEncoding('utf8');
 
       socket.on('data', (chunk: string) => {
@@ -31,10 +34,18 @@ export class UnixSocketTransport {
           const line = buffer.slice(0, newlineIdx).trim();
           buffer = buffer.slice(newlineIdx + 1);
           if (line.length > 0) {
-            void this.handleLine(socket, line);
+            void this.handleLine(socket, line, (fn) => {
+              unsubscribe?.();
+              unsubscribe = fn;
+            });
           }
           newlineIdx = buffer.indexOf('\n');
         }
+      });
+
+      socket.on('close', () => {
+        unsubscribe?.();
+        unsubscribe = null;
       });
     });
 
@@ -59,7 +70,11 @@ export class UnixSocketTransport {
     await fs.rm(this.socketPath, { force: true });
   }
 
-  private async handleLine(socket: net.Socket, line: string): Promise<void> {
+  private async handleLine(
+    socket: net.Socket,
+    line: string,
+    setUnsubscribe: (fn: () => void) => void,
+  ): Promise<void> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -70,6 +85,24 @@ export class UnixSocketTransport {
         'Invalid JSON payload',
       );
       socket.write(`${JSON.stringify(err)}\n`);
+      return;
+    }
+
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      (parsed as Record<string, unknown>)['method'] === 'events.subscribe'
+    ) {
+      const req = parsed as { id?: string | number | null; params?: { afterSeq?: number } };
+      const unsub = this.eventBus.subscribe((envelope) => {
+        if (!socket.destroyed) {
+          socket.write(`${JSON.stringify({ kind: 'event', envelope })}\n`);
+        }
+      }, req.params?.afterSeq);
+      setUnsubscribe(unsub);
+      if (!socket.destroyed) {
+        socket.write(`${JSON.stringify(createRpcSuccess(req.id ?? null, { subscribed: true }))}\n`);
+      }
       return;
     }
 

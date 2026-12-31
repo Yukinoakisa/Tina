@@ -1,9 +1,10 @@
 import { getTableConfig } from 'drizzle-orm/sqlite-core';
 import { describe, expect, it } from 'vitest';
 import {
-  SQLITE_PRAGMAS,
+  buildTinaSystemPrompt,
   createRpcError,
   createRpcSuccess,
+  formatCrossEngineHandoffPrompt,
   JsonRpcErrorCode,
   parseTranscriptJsonl,
   reconstructActiveTurns,
@@ -12,13 +13,16 @@ import {
   resolveProjectMemoryPaths,
   schema,
   serializeTranscriptEntry,
+  SQLITE_DDL_STATEMENTS,
+  SQLITE_PRAGMAS,
   type TranscriptEntry,
 } from '../src/index.js';
 
 describe('@tina/core schema & primitives', () => {
-  it('defines all 11 core SQLite tables with expected invariants', () => {
+  it('defines all 11 core SQLite tables, DDL statements, and key invariants', () => {
     expect(Object.keys(schema)).toHaveLength(11);
     expect(SQLITE_PRAGMAS).toContain('PRAGMA journal_mode = WAL;');
+    expect(SQLITE_DDL_STATEMENTS.length).toBeGreaterThanOrEqual(20);
 
     const itemsConfig = getTableConfig(schema.items);
     const itemColumnNames = itemsConfig.columns.map((c) => c.name);
@@ -69,7 +73,7 @@ describe('@tina/core schema & primitives', () => {
         turnId: 't1',
         content: 'First answer',
         harnessId: 'claude',
-        modelId: 'claude-opus-4',
+        modelId: 'claude-opus-4-1',
         thinkingLevel: 'medium',
       },
       {
@@ -119,5 +123,84 @@ describe('@tina/core schema & primitives', () => {
       'Version mismatch',
     );
     expect(err.error.code).toBe(-32002);
+  });
+
+  it('generates concise Tina coordinator system prompt with 3-layer memory and context', () => {
+    const prompt = buildTinaSystemPrompt({
+      bot: {
+        name: 'Tina',
+        slug: 'tina',
+        role: 'coordinator',
+        maxHops: 6,
+        tokenBudget: 120_000,
+      },
+      project: {
+        name: 'tina-ade',
+        rootPath: '/tmp/tina-ade',
+        defaultBranch: 'main',
+      },
+      item: {
+        id: 'item_42',
+        title: 'Build SQLite WAL store',
+        status: 'in_progress',
+        priority: 'high',
+        summary: 'Implement 11 tables with optimistic locks',
+      },
+      availableSpecialists: [
+        {
+          id: 'bot_builder',
+          slug: 'builder',
+          name: 'Builder',
+          description: 'TypeScript backend engineer',
+        },
+      ],
+      memory: {
+        globalMemory: '- [2026-12-31] Always run pnpm typecheck before commit.',
+        botSoul: 'Calm, concise coordinator.',
+        botMemory: '- [2026-12-31] Keep Needs you cards scoped to Items.',
+        projectContext: 'Monorepo using pnpm workspace and Drizzle ORM.',
+      },
+    });
+
+    expect(prompt).toContain('You are Tina, the built-in coordinator of Tina ADE.');
+    expect(prompt).toContain('`item_id`');
+    expect(prompt).toContain('Needs you');
+    expect(prompt).toContain('item_42');
+    expect(prompt).toContain('Always run pnpm typecheck before commit.');
+    expect(prompt).toContain('Calm, concise coordinator.');
+    expect(prompt).toContain('Monorepo using pnpm workspace and Drizzle ORM.');
+    expect(prompt).toContain('Builder (`builder`)');
+  });
+
+  it('formats cross-engine handoff prompts with git state and turns', () => {
+    const text = formatCrossEngineHandoffPrompt({
+      sessionId: 'sess_1',
+      previousHarnessId: 'agy',
+      targetHarnessId: 'codex',
+      worktreePath: '/tmp/worktree-1',
+      branchName: 'feat/control-plane',
+      gitStatusSummary: 'M src/server.ts',
+      gitDiffStat: 'src/server.ts | 10 +++++++---',
+      recentTurns: [
+        {
+          turnId: 't1',
+          role: 'user',
+          content: 'Add optimistic lock check',
+          timestamp: '2026-12-31T00:00:00.000Z',
+        },
+      ],
+      memory: {
+        globalMemory: null,
+        botSoul: null,
+        botMemory: null,
+        projectContext: null,
+      },
+      generatedAt: '2026-12-31T00:01:00.000Z',
+    });
+
+    expect(text).toContain('<tina_handoff from="agy" to="codex" session="sess_1">');
+    expect(text).toContain('feat/control-plane');
+    expect(text).toContain('M src/server.ts');
+    expect(text).toContain('Add optimistic lock check');
   });
 });
