@@ -1,6 +1,9 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { TinaError } from '@tina/core';
 import type { DaemonConfig } from './config.js';
 import { RpcRouter } from './rpc/router.js';
+import { readPreviewDiff, readPreviewFile } from './services/preview.js';
 import {
   createServiceContainer,
   type DaemonServiceContainer,
@@ -35,6 +38,11 @@ export class TinaDaemon {
       config.httpPort,
       this.router,
       this.services.eventBus,
+      () => ({
+        version: DAEMON_VERSION,
+        socketPath: this.config.socketPath,
+        startedAt: this.services.startedAt,
+      }),
     );
   }
 
@@ -112,6 +120,16 @@ export class TinaDaemon {
       }))
 
       // Sessions & Workers
+      .register('sessions.create', async (params) => ({
+        session: await controlPlane.createSession(params),
+      }))
+      .register('sessions.update', (params) => ({
+        session: store.updateSession(params),
+      }))
+      .register('sessions.delete', (params) => ({
+        deleted: store.deleteSession(params.sessionId),
+      }))
+      .register('sessions.send', (params) => controlPlane.sendMessage(params))
       .register('sessions.dispatch', (params) => controlPlane.dispatchSession(params))
       .register('sessions.list', (params) => ({
         sessions: store.listSessions(params),
@@ -176,6 +194,13 @@ export class TinaDaemon {
           projectRoot: params.projectRoot,
         }),
       )
+      .register('memory.write', (params) =>
+        memory.write(params.layer, params.content, {
+          botSlug: params.botSlug,
+          projectId: params.projectId,
+          projectRoot: params.projectRoot,
+        }),
+      )
       .register('memory.assemble', (params) => memory.assembleContext(params))
       .register('memory.remember', (params) => memory.remember(params))
       .register('memory.forget', (params) => memory.forget(params))
@@ -221,16 +246,58 @@ export class TinaDaemon {
       .register('cronJobs.delete', (params) => ({
         deleted: store.deleteCronJob(params.cronJobId),
       }))
-      .register('usage.summary', (params) => store.getUsageSummary(params));
+      .register('usage.summary', (params) => store.getUsageSummary(params))
+
+      // Preview Split Pane (safe read-only file & diff readers)
+      .register('preview.readFile', (params) => readPreviewFile(params))
+      .register('preview.readDiff', (params) => {
+        let resolvedWorktree = params.worktreePath;
+        if (!resolvedWorktree && params.sessionId) {
+          const session = store.getSession(params.sessionId);
+          if (!session) {
+            throw new TinaError('NOT_FOUND', `Session not found: ${params.sessionId}`);
+          }
+          const project = session.projectId
+            ? store.getProject(session.projectId)
+            : null;
+          resolvedWorktree = session.worktreePath ?? project?.rootPath ?? process.cwd();
+        }
+        return readPreviewDiff({
+          worktreePath: resolvedWorktree ?? process.cwd(),
+          commitSha: params.commitSha,
+          filePath: params.filePath,
+        });
+      });
   }
 
   async start(): Promise<void> {
     await this.unixTransport.start();
     await this.httpTransport.start();
+
+    await fs.mkdir(path.dirname(this.config.runtimeInfoPath), { recursive: true });
+    await fs.writeFile(
+      this.config.runtimeInfoPath,
+      JSON.stringify(
+        {
+          name: '@tina/daemon',
+          version: DAEMON_VERSION,
+          pid: process.pid,
+          startedAt: this.services.startedAt,
+          httpUrl: this.httpTransport.baseUrl,
+          wsUrl: this.httpTransport.wsUrl,
+          socketPath: this.config.socketPath,
+          dataDir: this.config.dataDir,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
   }
 
   async stop(): Promise<void> {
     await Promise.all([this.unixTransport.stop(), this.httpTransport.stop()]);
+    await fs.rm(this.config.runtimeInfoPath, { force: true }).catch(() => undefined);
     this.services.store.close();
   }
 }

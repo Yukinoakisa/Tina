@@ -6,7 +6,11 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TINA_SYSTEM_BOT_ID, type HarnessAdapter, type HarnessId } from '@tina/core';
 import { MockHarnessAdapter } from '../src/harness/adapters.js';
-import { scanLocalHarnesses } from '../src/harness/discovery.js';
+import {
+  MACOS_DSH_APP_BINARY,
+  parseDshDumpConfigModels,
+  scanLocalHarnesses,
+} from '../src/harness/discovery.js';
 import { buildCrossEngineHandoffContext } from '../src/harness/handoff.js';
 import { ControlPlane } from '../src/services/control-plane.js';
 import { DaemonEventBus } from '../src/services/registry.js';
@@ -73,6 +77,95 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
     expect(dsh?.available).toBe(false);
     expect(dsh?.binaryPath).toBeNull();
     expect(claude?.available).toBe(false);
+  });
+
+  it('discovers dsh from PATH first and falls back to macOS app bundle path with model parsing', async () => {
+    const dir = await makeTempDir();
+    const pathBinDir = path.join(dir, 'path-bin');
+    const emptyPathDir = path.join(dir, 'empty-bin');
+    const fakeMacAppDir = path.join(
+      dir,
+      'DeepSeek Harness.app',
+      'Contents',
+      'Resources',
+      'runtime',
+      'cli',
+      'bin',
+    );
+    await fs.mkdir(pathBinDir, { recursive: true });
+    await fs.mkdir(emptyPathDir, { recursive: true });
+    await fs.mkdir(fakeMacAppDir, { recursive: true });
+
+    const dshScript = [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then echo "0.3.0-test"; exit 0; fi',
+      'if [ "$1" = "--profile" ] && [ "$2" = "headless" ] && [ "$3" = "--dump-config" ]; then',
+      '  cat <<EOF',
+      '- id: agent-default-model',
+      '  config:',
+      '    model: deepseek-reasoner',
+      '- id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      sample-provider:',
+      '        models:',
+      '          - compat:',
+      '              supportsReasoningEffort: true',
+      '            contextWindow: 128000',
+      '            id: deepseek-reasoner',
+      '            name: DeepSeek Reasoner',
+      '          - compat:',
+      '              supportsReasoningEffort: false',
+      '            contextWindow: 64000',
+      '            id: deepseek-chat',
+      '            name: DeepSeek Chat',
+      'EOF',
+      '  exit 0',
+      'fi',
+    ].join('\n');
+
+    const pathDsh = path.join(pathBinDir, 'dsh');
+    const appDsh = path.join(fakeMacAppDir, 'dsh');
+    await fs.writeFile(pathDsh, dshScript, { mode: 0o755 });
+    await fs.writeFile(appDsh, dshScript, { mode: 0o755 });
+
+    // 1. PATH hit takes priority over fallback path
+    const pathScan = await scanLocalHarnesses({
+      searchPaths: [pathBinDir],
+      fallbackBinaryPaths: { dsh: [appDsh] },
+    });
+    const dshFromPath = pathScan.find((r) => r.id === 'dsh');
+    expect(dshFromPath?.available).toBe(true);
+    expect(dshFromPath?.binaryPath).toBe(pathDsh);
+    expect(dshFromPath?.version).toBe('0.3.0-test');
+    expect(dshFromPath?.models.map((m) => m.id)).toEqual([
+      'deepseek-reasoner',
+      'deepseek-chat',
+    ]);
+
+    // 2. When PATH misses, macOS standard app bundle fallback is used
+    const fallbackScan = await scanLocalHarnesses({
+      searchPaths: [emptyPathDir],
+      fallbackBinaryPaths: { dsh: [appDsh] },
+    });
+    const dshFromFallback = fallbackScan.find((r) => r.id === 'dsh');
+    expect(dshFromFallback?.available).toBe(true);
+    expect(dshFromFallback?.binaryPath).toBe(appDsh);
+    expect(dshFromFallback?.version).toBe('0.3.0-test');
+    expect(dshFromFallback?.models).toHaveLength(2);
+    expect(dshFromFallback?.models[0]?.contextWindow).toBe(128000);
+    expect(dshFromFallback?.models[1]?.supportsThinking).toBe(false);
+
+    // Verify canonical macOS app path constant
+    expect(MACOS_DSH_APP_BINARY).toBe(
+      '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+    );
+
+    // Direct parser test with default-only fallback
+    const defaultOnly = parseDshDumpConfigModels(
+      '- id: agent-default-model\n  config:\n    model: custom-default\n',
+    );
+    expect(defaultOnly.map((m) => m.id)).toEqual(['custom-default']);
   });
 
   it('supports in-session hot model switching and lossless cross-engine handoff with Git worktree snapshot', async () => {

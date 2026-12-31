@@ -14,6 +14,17 @@ import type { DaemonEventBus } from '../services/registry.js';
  * - GET  /events   Server-Sent Events real-time stream (with Last-Event-ID replay)
  * - WS   /ws       WebSocket real-time event stream + bidirectional JSON-RPC
  */
+export interface HttpHealthPayload {
+  ok: true;
+  service: 'tina-daemon';
+  version?: string;
+  pid: number;
+  httpUrl: string;
+  wsUrl: string;
+  socketPath?: string;
+  startedAt?: string;
+}
+
 export class HttpTransport {
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -24,6 +35,7 @@ export class HttpTransport {
     private readonly port: number,
     private readonly router: RpcRouter,
     private readonly eventBus: DaemonEventBus,
+    private readonly getHealthMeta?: () => Partial<HttpHealthPayload>,
   ) {
     this.boundPort = port;
   }
@@ -132,10 +144,32 @@ export class HttpTransport {
     res: http.ServerResponse,
   ): Promise<void> {
     const url = new URL(req.url ?? '/', this.baseUrl);
+    const corsHeaders: Record<string, string> = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
+      'access-control-allow-headers': 'content-type, last-event-id',
+    };
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
 
     if (req.method === 'GET' && url.pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: true, service: 'tina-daemon' }));
+      const payload: HttpHealthPayload = {
+        ok: true,
+        service: 'tina-daemon',
+        pid: process.pid,
+        httpUrl: this.baseUrl,
+        wsUrl: this.wsUrl,
+        ...(this.getHealthMeta?.() ?? {}),
+      };
+      res.writeHead(200, {
+        ...corsHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify(payload));
       return;
     }
 
@@ -150,19 +184,26 @@ export class HttpTransport {
           JsonRpcErrorCode.PARSE_ERROR,
           'Invalid JSON body',
         );
-        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(400, {
+          ...corsHeaders,
+          'content-type': 'application/json; charset=utf-8',
+        });
         res.end(JSON.stringify(err));
         return;
       }
 
       const rpcResponse = await this.router.dispatch(parsed);
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(200, {
+        ...corsHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
       res.end(JSON.stringify(rpcResponse));
       return;
     }
 
     if (req.method === 'GET' && url.pathname === '/events') {
       res.writeHead(200, {
+        ...corsHeaders,
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
@@ -188,7 +229,10 @@ export class HttpTransport {
       return;
     }
 
-    res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+    res.writeHead(404, {
+      ...corsHeaders,
+      'content-type': 'application/json; charset=utf-8',
+    });
     res.end(JSON.stringify({ error: 'Not Found' }));
   }
 }

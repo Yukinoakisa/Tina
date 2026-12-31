@@ -12,10 +12,17 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export const MACOS_DSH_APP_BINARY =
+  '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh';
+
 export interface HarnessScanOptions {
   searchPaths?: string[];
   env?: NodeJS.ProcessEnv;
   probeTimeoutMs?: number;
+  /** Optional injectable fallback binary paths per harness (used for macOS app bundles and unit tests). */
+  fallbackBinaryPaths?: Partial<Record<HarnessId, string[]>>;
+  /** Optional platform override for deterministic unit testing. */
+  platform?: NodeJS.Platform;
 }
 
 interface BuiltinHarnessSpec {
@@ -171,19 +178,53 @@ export function resolveSearchPaths(options?: HarnessScanOptions): string[] {
 export async function findExecutable(
   binaryName: string,
   searchPaths: readonly string[],
+  fallbackPaths: readonly string[] = [],
 ): Promise<string | null> {
   for (const dir of searchPaths) {
     const candidate = path.join(dir, binaryName);
-    try {
-      const stat = await fs.stat(candidate);
-      if (!stat.isFile()) continue;
-      await fs.access(candidate, fs.constants.X_OK);
+    if (await isExecutableFile(candidate)) {
       return candidate;
-    } catch {
-      // Continue searching remaining directories.
+    }
+  }
+  for (const candidate of fallbackPaths) {
+    if (await isExecutableFile(candidate)) {
+      return candidate;
     }
   }
   return null;
+}
+
+async function isExecutableFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile()) return false;
+    await fs.access(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveFallbackBinaryPaths(
+  harnessId: HarnessId,
+  options?: HarnessScanOptions,
+): string[] {
+  const custom = options?.fallbackBinaryPaths?.[harnessId];
+  if (custom) {
+    return [...custom];
+  }
+
+  // Keep explicit searchPaths scans hermetic unless fallbackBinaryPaths is also provided.
+  if (options?.searchPaths) {
+    return [];
+  }
+
+  const platform = options?.platform ?? process.platform;
+  if (harnessId === 'dsh' && platform === 'darwin') {
+    return [MACOS_DSH_APP_BINARY];
+  }
+
+  return [];
 }
 
 export async function probeBinaryVersion(
@@ -250,6 +291,160 @@ export function parseAgyModelsOutput(raw: string): HarnessModelDescriptor[] {
   return models;
 }
 
+export async function probeDshModels(
+  binaryPath: string,
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+): Promise<HarnessModelDescriptor[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      binaryPath,
+      ['--profile', 'headless', '--dump-config'],
+      {
+        timeout: options?.timeoutMs ?? 8000,
+        env: buildCleanChildEnv(options?.env),
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    return parseDshDumpConfigModels(stdout);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parses read-only YAML output from `dsh --profile headless --dump-config`
+ * to extract declared provider models and default agent model without touching
+ * any user configuration files.
+ */
+export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] {
+  const cleaned = stripAnsiAndCr(raw);
+  const lines = cleaned.split('\n');
+
+  const discovered = new Map<string, HarnessModelDescriptor>();
+  let inModelsIndent: number | null = null;
+  let itemIndent: number | null = null;
+  let current: {
+    id?: string;
+    name?: string;
+    contextWindow?: number;
+    supportsThinking?: boolean;
+  } | null = null;
+
+  const flushCurrent = (): void => {
+    if (!current?.id) return;
+    if (!discovered.has(current.id)) {
+      discovered.set(current.id, {
+        id: current.id,
+        harnessId: 'dsh',
+        displayName: current.name ? `${current.name} (${current.id})` : current.id,
+        ...(current.contextWindow ? { contextWindow: current.contextWindow } : {}),
+        supportsThinking: current.supportsThinking ?? true,
+        defaultThinkingLevel: 'medium',
+      });
+    }
+    current = null;
+  };
+
+  let inDefaultModelSection = false;
+  let defaultModelId: string | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = line.length - line.trimStart().length;
+
+    if (trimmed === '- id: agent-default-model') {
+      flushCurrent();
+      inModelsIndent = null;
+      itemIndent = null;
+      inDefaultModelSection = true;
+      continue;
+    }
+
+    if (inDefaultModelSection) {
+      if (indent === 0 && trimmed.startsWith('- id:')) {
+        inDefaultModelSection = false;
+      } else {
+        const modelMatch = /^model:\s*['"]?([a-zA-Z0-9._:/-]+)['"]?$/.exec(trimmed);
+        if (modelMatch?.[1]) {
+          defaultModelId = modelMatch[1];
+        }
+      }
+    }
+
+    if (inModelsIndent !== null) {
+      if (indent <= inModelsIndent) {
+        flushCurrent();
+        inModelsIndent = null;
+        itemIndent = null;
+      } else if (trimmed.startsWith('- ') && (itemIndent === null || indent === itemIndent)) {
+        flushCurrent();
+        itemIndent = indent;
+        current = {};
+        const rest = trimmed.slice(2).trim();
+        applyDshModelField(rest, current);
+        continue;
+      } else if (current) {
+        applyDshModelField(trimmed, current);
+        continue;
+      }
+    }
+
+    if (/^models:\s*$/.test(trimmed)) {
+      inModelsIndent = indent;
+      itemIndent = null;
+      current = null;
+    }
+  }
+
+  flushCurrent();
+
+  if (defaultModelId && !discovered.has(defaultModelId)) {
+    discovered.set(defaultModelId, {
+      id: defaultModelId,
+      harnessId: 'dsh',
+      displayName: defaultModelId,
+      supportsThinking: true,
+      defaultThinkingLevel: 'medium',
+    });
+  }
+
+  return Array.from(discovered.values());
+}
+
+function applyDshModelField(
+  line: string,
+  target: {
+    id?: string;
+    name?: string;
+    contextWindow?: number;
+    supportsThinking?: boolean;
+  },
+): void {
+  const idMatch = /^id:\s*['"]?([a-zA-Z0-9._:/-]+)['"]?$/.exec(line);
+  if (idMatch?.[1]) {
+    target.id = idMatch[1];
+    return;
+  }
+  const nameMatch = /^name:\s*['"]?(.+?)['"]?$/.exec(line);
+  if (nameMatch?.[1]) {
+    target.name = nameMatch[1].trim();
+    return;
+  }
+  const ctxMatch = /^contextWindow:\s*(\d+)$/.exec(line);
+  if (ctxMatch?.[1]) {
+    const parsed = Number.parseInt(ctxMatch[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      target.contextWindow = parsed;
+    }
+    return;
+  }
+  const thinkingMatch = /^supportsReasoningEffort:\s*(true|false)$/i.exec(line);
+  if (thinkingMatch?.[1]) {
+    target.supportsThinking = thinkingMatch[1].toLowerCase() === 'true';
+  }
+}
+
 export async function scanSingleHarness(
   harnessId: HarnessId,
   options?: HarnessScanOptions,
@@ -278,7 +473,8 @@ export async function scanSingleHarness(
   }
 
   const searchPaths = resolveSearchPaths(options);
-  const binaryPath = await findExecutable(spec.binaryName, searchPaths);
+  const fallbackPaths = resolveFallbackBinaryPaths(spec.id, options);
+  const binaryPath = await findExecutable(spec.binaryName, searchPaths, fallbackPaths);
   if (!binaryPath) {
     return {
       id: spec.id,
@@ -300,6 +496,14 @@ export async function scanSingleHarness(
   let models: HarnessModelDescriptor[] = spec.defaultModels;
   if (spec.id === 'agy') {
     const discovered = await probeAgyModels(binaryPath, {
+      env: options?.env,
+      timeoutMs: options?.probeTimeoutMs,
+    });
+    if (discovered.length > 0) {
+      models = discovered;
+    }
+  } else if (spec.id === 'dsh') {
+    const discovered = await probeDshModels(binaryPath, {
       env: options?.env,
       timeoutMs: options?.probeTimeoutMs,
     });

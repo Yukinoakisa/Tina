@@ -1,0 +1,235 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const DEFAULT_DAEMON_HOST = '127.0.0.1';
+export const DEFAULT_DAEMON_PORT = 17420;
+
+export interface DaemonEndpointInfo {
+  httpUrl: string;
+  wsUrl: string;
+  socketPath: string | null;
+  pid: number | null;
+  version: string | null;
+  spawned: boolean;
+  healthy: boolean;
+}
+
+export interface DaemonHealthResponse {
+  ok: boolean;
+  service?: string;
+  version?: string;
+  pid?: number;
+  httpUrl?: string;
+  wsUrl?: string;
+  socketPath?: string;
+  startedAt?: string;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: { method?: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
+
+export type SpawnLike = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => Pick<ChildProcess, 'pid' | 'unref'>;
+
+export interface DaemonManagerOptions {
+  httpHost?: string;
+  httpPort?: number;
+  dataDir?: string;
+  socketPath?: string;
+  daemonEntryPath?: string;
+  nodeExecutable?: string;
+  startupTimeoutMs?: number;
+  pollIntervalMs?: number;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: FetchLike;
+  spawnImpl?: SpawnLike;
+  sleepImpl?: (ms: number) => Promise<void>;
+  fileExistsImpl?: (filePath: string) => boolean;
+}
+
+/**
+ * Manages discovery and detached background startup of `@tina/daemon`.
+ *
+ * Closing the Electron window NEVER terminates the managed daemon so active
+ * agent sessions and real-time streams continue uninterrupted and reattach when
+ * the user reopens the window.
+ */
+export class DaemonManager {
+  private readonly host: string;
+  private readonly port: number;
+  private readonly dataDir: string;
+  private readonly socketPath: string;
+  private readonly daemonEntryPath: string;
+  private readonly nodeExecutable: string;
+  private readonly startupTimeoutMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly fetchImpl: FetchLike;
+  private readonly spawnImpl: SpawnLike;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly fileExistsImpl: (filePath: string) => boolean;
+
+  private lastEndpoint: DaemonEndpointInfo | null = null;
+  private spawnedPid: number | null = null;
+
+  constructor(options: DaemonManagerOptions = {}) {
+    const env = options.env ?? process.env;
+    this.env = env;
+    this.host = options.httpHost ?? env['TINA_HTTP_HOST'] ?? DEFAULT_DAEMON_HOST;
+
+    const parsedPort = Number.parseInt(
+      env['TINA_HTTP_PORT'] ?? String(DEFAULT_DAEMON_PORT),
+      10,
+    );
+    this.port =
+      options.httpPort ??
+      (Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : DEFAULT_DAEMON_PORT);
+
+    this.dataDir = path.resolve(
+      options.dataDir ??
+        env['TINA_DATA_DIR'] ??
+        env['TINA_HOME'] ??
+        path.join(os.homedir(), '.tina'),
+    );
+    this.socketPath =
+      options.socketPath ??
+      env['TINA_SOCKET_PATH'] ??
+      path.join(this.dataDir, 'run', 'daemon.sock');
+
+    this.daemonEntryPath =
+      options.daemonEntryPath ??
+      path.resolve(process.cwd(), 'apps', 'daemon', 'dist', 'index.js');
+    this.nodeExecutable = options.nodeExecutable ?? process.execPath;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+    this.pollIntervalMs = options.pollIntervalMs ?? 150;
+    this.fetchImpl =
+      options.fetchImpl ??
+      ((url, init) => fetch(url, init) as Promise<{ ok: boolean; json(): Promise<unknown> }>);
+    this.spawnImpl =
+      options.spawnImpl ??
+      ((cmd, args, opts) => spawn(cmd, args, opts));
+    this.sleepImpl =
+      options.sleepImpl ??
+      ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.fileExistsImpl = options.fileExistsImpl ?? ((p) => fs.existsSync(p));
+  }
+
+  get baseUrl(): string {
+    return `http://${this.host}:${this.port}`;
+  }
+
+  get wsUrl(): string {
+    return `ws://${this.host}:${this.port}/ws`;
+  }
+
+  get currentEndpoint(): DaemonEndpointInfo {
+    return (
+      this.lastEndpoint ?? {
+        httpUrl: this.baseUrl,
+        wsUrl: this.wsUrl,
+        socketPath: this.socketPath,
+        pid: this.spawnedPid,
+        version: null,
+        spawned: this.spawnedPid !== null,
+        healthy: false,
+      }
+    );
+  }
+
+  async probeHealth(timeoutMs = 1500): Promise<DaemonHealthResponse | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as DaemonHealthResponse;
+      if (!body || body.ok !== true || body.service !== 'tina-daemon') {
+        return null;
+      }
+      return body;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async ensureRunning(): Promise<DaemonEndpointInfo> {
+    const existing = await this.probeHealth();
+    if (existing) {
+      this.lastEndpoint = {
+        httpUrl: existing.httpUrl ?? this.baseUrl,
+        wsUrl: existing.wsUrl ?? this.wsUrl,
+        socketPath: existing.socketPath ?? this.socketPath,
+        pid: existing.pid ?? null,
+        version: existing.version ?? null,
+        spawned: false,
+        healthy: true,
+      };
+      return this.lastEndpoint;
+    }
+
+    if (!this.fileExistsImpl(this.daemonEntryPath)) {
+      throw new Error(
+        `Daemon entry script not found at ${this.daemonEntryPath}. Run pnpm --filter @tina/daemon build first.`,
+      );
+    }
+
+    const child = this.spawnImpl(this.nodeExecutable, [this.daemonEntryPath], {
+      detached: true,
+      stdio: 'ignore',
+      env: {
+        ...this.env,
+        TINA_DATA_DIR: this.dataDir,
+        TINA_SOCKET_PATH: this.socketPath,
+        TINA_HTTP_HOST: this.host,
+        TINA_HTTP_PORT: String(this.port),
+      },
+    });
+    child.unref();
+    this.spawnedPid = child.pid ?? null;
+
+    const deadline = Date.now() + this.startupTimeoutMs;
+    while (Date.now() <= deadline) {
+      const health = await this.probeHealth();
+      if (health) {
+        this.lastEndpoint = {
+          httpUrl: health.httpUrl ?? this.baseUrl,
+          wsUrl: health.wsUrl ?? this.wsUrl,
+          socketPath: health.socketPath ?? this.socketPath,
+          pid: health.pid ?? this.spawnedPid,
+          version: health.version ?? null,
+          spawned: true,
+          healthy: true,
+        };
+        return this.lastEndpoint;
+      }
+      await this.sleepImpl(this.pollIntervalMs);
+    }
+
+    throw new Error(
+      `Timed out waiting for Tina daemon at ${this.baseUrl}/health after ${this.startupTimeoutMs}ms`,
+    );
+  }
+
+  /**
+   * Called when UI windows close. Intentionally keeps the detached background
+   * daemon running so active workers and sessions survive window closure.
+   */
+  onAllWindowsClosed(): { daemonKeptAlive: true; pid: number | null } {
+    return {
+      daemonKeptAlive: true,
+      pid: this.lastEndpoint?.pid ?? this.spawnedPid,
+    };
+  }
+}

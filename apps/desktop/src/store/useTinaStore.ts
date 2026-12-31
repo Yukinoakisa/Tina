@@ -1,0 +1,1277 @@
+import {
+  createContext,
+  createElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  TINA_SYSTEM_BOT_ID,
+  type AccentPalette,
+  type Approval,
+  type Bot,
+  type Channel,
+  type ChannelType,
+  type CronJob,
+  type DaemonEventEnvelope,
+  type FilterRule,
+  type FilterRuleAction,
+  type HarnessDescriptor,
+  type HarnessId,
+  type Item,
+  type ItemPriority,
+  type ItemStatus,
+  type MemoryLayer,
+  type PreviewDiffResult,
+  type PreviewFileResult,
+  type PreviewTarget,
+  type Project,
+  type Session,
+  type ThemeMode,
+  type ThinkingLevel,
+  type TranscriptTurnSummary,
+  type UsageLedgerEntry,
+} from '@tina/core';
+import {
+  TinaDaemonClient,
+  type ConnectionState,
+  type TinaDaemonClientLike,
+} from '../lib/daemon-client.js';
+
+const THEME_STORAGE_KEY = 'tina.theme';
+const ACCENT_STORAGE_KEY = 'tina.accent';
+
+export interface StreamingToolCall {
+  toolCallId: string;
+  toolName: string;
+  ok?: boolean;
+  outputSummary?: string;
+}
+
+export interface StreamingBuffer {
+  turnId: string;
+  text: string;
+  reasoning: string;
+  toolCalls: StreamingToolCall[];
+  active: boolean;
+}
+
+export interface PreviewTab {
+  id: string;
+  title: string;
+  target: PreviewTarget;
+  inlinePatch?: string;
+}
+
+export interface ToastNotice {
+  id: string;
+  level: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+}
+
+export interface UsageSummaryData {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  entries: UsageLedgerEntry[];
+}
+
+export interface TinaStoreValue {
+  // Appearance
+  theme: ThemeMode;
+  accent: AccentPalette;
+  setTheme: (theme: ThemeMode) => void;
+  setAccent: (accent: AccentPalette) => void;
+
+  // Connection & Status
+  connectionState: ConnectionState;
+  daemonHttpUrl: string;
+  loading: boolean;
+  toast: ToastNotice | null;
+  notify: (message: string, level?: ToastNotice['level']) => void;
+  clearToast: () => void;
+
+  // Domain State
+  projects: Project[];
+  bots: Bot[];
+  sessions: Session[];
+  items: Item[];
+  approvals: Approval[];
+  harnesses: HarnessDescriptor[];
+  usageSummary: UsageSummaryData;
+  cronJobs: CronJob[];
+  channels: Channel[];
+  filterRules: FilterRule[];
+
+  // Active Navigation
+  activeSessionId: string | null;
+  activeSession: Session | null;
+  activeBot: Bot | null;
+  selectedItemId: string | null;
+  selectedItem: Item | null;
+  projectFilterId: string | null;
+  sidebarCollapsed: boolean;
+  settingsOpen: boolean;
+  settingsTab: SettingsTabId;
+  commandPaletteOpen: boolean;
+
+  setActiveSessionId: (sessionId: string | null) => void;
+  setSelectedItemId: (itemId: string | null) => void;
+  setProjectFilterId: (projectId: string | null) => void;
+  setSidebarCollapsed: (collapsed: boolean | ((prev: boolean) => boolean)) => void;
+  openSettings: (tab?: SettingsTabId) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTabId) => void;
+  setCommandPaletteOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+
+  // Transcripts & Streaming
+  turnsBySessionId: Record<string, TranscriptTurnSummary[]>;
+  streamingBySessionId: Record<string, StreamingBuffer>;
+  loadSessionHistory: (sessionId: string) => Promise<void>;
+
+  // Preview Split Pane (multi-tab)
+  previewTabs: PreviewTab[];
+  activePreviewTabId: string | null;
+  openPreview: (target: PreviewTarget, inlinePatch?: string) => void;
+  selectPreviewTab: (tabId: string) => void;
+  closePreviewTab: (tabId: string) => void;
+  closeAllPreviews: () => void;
+  readPreviewFile: (path: string, baseDir?: string) => Promise<PreviewFileResult>;
+  readPreviewDiff: (params: {
+    sessionId?: string;
+    worktreePath?: string;
+    commitSha?: string;
+    filePath?: string;
+  }) => Promise<PreviewDiffResult>;
+
+  // RPC Actions
+  refreshAll: () => Promise<void>;
+  refreshUsageAndAutomation: () => Promise<void>;
+  createSession: (botId: string, title?: string) => Promise<Session>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  sendMessage: (params: {
+    sessionId: string;
+    prompt: string;
+    linkedItemId?: string | null;
+    attachments?: Array<{ path: string; mimeType?: string }>;
+    harnessId?: HarnessId;
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+  }) => Promise<void>;
+  sendItemMessage: (itemId: string, prompt: string) => Promise<void>;
+  stopSession: (sessionId: string) => Promise<void>;
+  forkSession: (sessionId: string, fromTurnId: string) => Promise<Session>;
+  rewindSession: (sessionId: string, toTurnId: string) => Promise<void>;
+  switchSessionModel: (
+    sessionId: string,
+    modelId: string,
+    thinkingLevel?: ThinkingLevel,
+  ) => Promise<void>;
+  switchSessionHarness: (
+    sessionId: string,
+    harnessId: HarnessId,
+    modelId?: string,
+    thinkingLevel?: ThinkingLevel,
+  ) => Promise<void>;
+
+  createBot: (params: {
+    slug: string;
+    name: string;
+    description?: string;
+    defaultHarnessId?: HarnessId | null;
+    defaultModelId?: string | null;
+    defaultThinkingLevel?: ThinkingLevel;
+    maxHops?: number;
+    tokenBudget?: number;
+  }) => Promise<Bot>;
+  updateBot: (params: {
+    botId: string;
+    name?: string;
+    description?: string | null;
+    defaultHarnessId?: HarnessId | null;
+    defaultModelId?: string | null;
+    defaultThinkingLevel?: ThinkingLevel;
+    maxHops?: number;
+    tokenBudget?: number;
+  }) => Promise<Bot>;
+  deleteBot: (botId: string) => Promise<void>;
+
+  createItem: (params: {
+    title: string;
+    summary?: string;
+    projectId?: string | null;
+    priority?: ItemPriority;
+  }) => Promise<Item>;
+  updateItemStatus: (item: Item, status: ItemStatus) => Promise<Item>;
+  resolveApproval: (params: {
+    approvalId: string;
+    selectedOptionId: string;
+    userNote?: string;
+  }) => Promise<void>;
+
+  scanHarnesses: (forceRescan?: boolean) => Promise<HarnessDescriptor[]>;
+
+  readMemory: (params: {
+    layer: MemoryLayer;
+    botSlug?: string;
+    projectId?: string;
+    projectRoot?: string;
+  }) => Promise<{ path: string; content: string; exists: boolean }>;
+  writeMemory: (params: {
+    layer: MemoryLayer;
+    content: string;
+    botSlug?: string;
+    projectId?: string;
+    projectRoot?: string;
+  }) => Promise<void>;
+  rememberRedline: (params: {
+    layer: Exclude<MemoryLayer, 'bot_soul'>;
+    text: string;
+    botSlug?: string;
+    projectId?: string;
+    projectRoot?: string;
+  }) => Promise<void>;
+  forgetMemory: (params: {
+    layer: Exclude<MemoryLayer, 'bot_soul'>;
+    query: string;
+    botSlug?: string;
+    projectId?: string;
+    projectRoot?: string;
+  }) => Promise<number>;
+
+  createCronJob: (params: {
+    name: string;
+    scheduleExpr: string;
+    botId?: string;
+    promptTemplate: string;
+    enabled?: boolean;
+  }) => Promise<void>;
+  toggleCronJob: (job: CronJob) => Promise<void>;
+  deleteCronJob: (cronJobId: string) => Promise<void>;
+
+  createChannel: (params: {
+    name: string;
+    type: ChannelType;
+    enabled?: boolean;
+    configJson?: string;
+    debounceMs?: number;
+  }) => Promise<void>;
+  toggleChannel: (channel: Channel) => Promise<void>;
+  deleteChannel: (channelId: string) => Promise<void>;
+  createFilterRule: (params: {
+    channelId: string;
+    name: string;
+    matchPattern?: string;
+    action: FilterRuleAction;
+    targetBotId?: string | null;
+  }) => Promise<void>;
+  deleteFilterRule: (filterRuleId: string) => Promise<void>;
+}
+
+export type SettingsTabId =
+  | 'appearance'
+  | 'harnesses'
+  | 'memory'
+  | 'usage'
+  | 'automation';
+
+const TinaStoreContext = createContext<TinaStoreValue | null>(null);
+
+function readStoredTheme(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+function readStoredAccent(): AccentPalette {
+  try {
+    const raw = window.localStorage.getItem(ACCENT_STORAGE_KEY);
+    return raw === 'terracotta' ? 'terracotta' : 'slate';
+  } catch {
+    return 'slate';
+  }
+}
+
+function previewTabKey(target: PreviewTarget): string {
+  switch (target.kind) {
+    case 'diff':
+      return `diff:${target.sessionId}:${target.scope}:${target.commitSha ?? target.turnId ?? target.filePath ?? 'worktree'}`;
+    case 'file':
+      return `file:${target.path}`;
+    case 'url':
+      return `url:${target.url}`;
+  }
+}
+
+export interface TinaStoreProviderProps {
+  client?: TinaDaemonClientLike;
+  children: ReactNode;
+}
+
+export function TinaStoreProvider({ client: providedClient, children }: TinaStoreProviderProps) {
+  const clientRef = useRef<TinaDaemonClientLike>(providedClient ?? new TinaDaemonClient());
+  const client = clientRef.current;
+
+  const [theme, setThemeState] = useState<ThemeMode>(readStoredTheme);
+  const [accent, setAccentState] = useState<AccentPalette>(readStoredAccent);
+  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
+  const [daemonHttpUrl, setDaemonHttpUrl] = useState<string>(client.httpUrl);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [toast, setToast] = useState<ToastNotice | null>(null);
+
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [bots, setBots] = useState<Bot[]>([]);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [harnesses, setHarnesses] = useState<HarnessDescriptor[]>([]);
+  const [usageSummary, setUsageSummary] = useState<UsageSummaryData>({
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalTokens: 0,
+    totalCostUsd: 0,
+    entries: [],
+  });
+  const [cronJobs, setCronJobs] = useState<CronJob[]>([]);
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [filterRules, setFilterRules] = useState<FilterRule[]>([]);
+
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [projectFilterId, setProjectFilterId] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('appearance');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+
+  const [turnsBySessionId, setTurnsBySessionId] = useState<
+    Record<string, TranscriptTurnSummary[]>
+  >({});
+  const [streamingBySessionId, setStreamingBySessionId] = useState<
+    Record<string, StreamingBuffer>
+  >({});
+
+  const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
+  const [activePreviewTabId, setActivePreviewTabId] = useState<string | null>(null);
+
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const notify = useCallback((message: string, level: ToastNotice['level'] = 'info') => {
+    const id = `toast_${Date.now()}`;
+    setToast({ id, level, message });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, 3600);
+  }, []);
+
+  const clearToast = useCallback(() => setToast(null), []);
+
+  const setTheme = useCallback((next: ThemeMode) => {
+    setThemeState(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  }, []);
+
+  const setAccent = useCallback((next: AccentPalette) => {
+    setAccentState(next);
+    try {
+      window.localStorage.setItem(ACCENT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage failures.
+    }
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', theme === 'dark');
+    root.dataset['theme'] = theme;
+    root.dataset['accent'] = accent;
+  }, [theme, accent]);
+
+  const loadSessionHistory = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await client.call('sessions.history', { sessionId });
+        setTurnsBySessionId((prev) => ({
+          ...prev,
+          [sessionId]: res.activeTurns,
+        }));
+      } catch {
+        // Session may have just been created or deleted.
+      }
+    },
+    [client],
+  );
+
+  const refreshUsageAndAutomation = useCallback(async () => {
+    try {
+      const [usageRes, cronRes, chanRes, ruleRes] = await Promise.all([
+        client.call('usage.summary'),
+        client.call('cronJobs.list'),
+        client.call('channels.list'),
+        client.call('filterRules.list'),
+      ]);
+      setUsageSummary(usageRes);
+      setCronJobs(cronRes.jobs);
+      setChannels(chanRes.channels);
+      setFilterRules(ruleRes.filterRules);
+    } catch {
+      // Non-fatal during disconnected mode.
+    }
+  }, [client]);
+
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const ep = await client.init();
+      setDaemonHttpUrl(ep.httpUrl);
+
+      const [
+        projectsRes,
+        botsRes,
+        sessionsRes,
+        itemsRes,
+        approvalsRes,
+        harnessesRes,
+      ] = await Promise.all([
+        client.call('projects.list'),
+        client.call('bots.list'),
+        client.call('sessions.list'),
+        client.call('items.list'),
+        client.call('approvals.list'),
+        client.call('harness.scan', { forceRescan: false }),
+      ]);
+
+      setProjects(projectsRes.projects);
+      setBots(botsRes.bots);
+      setItems(itemsRes.items);
+      setApprovals(approvalsRes.approvals);
+      setHarnesses(harnessesRes.harnesses);
+
+      let nextSessions = sessionsRes.sessions;
+      // Ensure Tina always has a primary workspace chat session ready on first boot.
+      const hasMainSession = nextSessions.some(
+        (s) => s.botId === TINA_SYSTEM_BOT_ID && s.kind !== 'item_primary',
+      );
+      if (!hasMainSession) {
+        const availableHarness =
+          harnessesRes.harnesses.find((h) => h.available)?.id ?? 'mock';
+        const defaultModel =
+          harnessesRes.harnesses.find((h) => h.id === availableHarness)?.models[0]?.id ??
+          'default';
+        const created = await client.call('sessions.create', {
+          botId: TINA_SYSTEM_BOT_ID,
+          kind: 'bot_main',
+          title: 'Tina · Main',
+          harnessId: availableHarness,
+          modelId: defaultModel,
+        });
+        nextSessions = [created.session, ...nextSessions];
+      }
+
+      setSessions(nextSessions);
+      setActiveSessionId((curr) => {
+        if (curr && nextSessions.some((s) => s.id === curr)) return curr;
+        const preferred =
+          nextSessions.find((s) => s.botId === TINA_SYSTEM_BOT_ID && s.kind !== 'item_primary') ??
+          nextSessions[0];
+        return preferred?.id ?? null;
+      });
+
+      await refreshUsageAndAutomation();
+    } catch (err) {
+      notify(
+        err instanceof Error ? `Daemon unreachable: ${err.message}` : 'Failed to connect to Daemon',
+        'warning',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [client, notify, refreshUsageAndAutomation]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  // Load history whenever active main session changes
+  useEffect(() => {
+    if (activeSessionId) {
+      void loadSessionHistory(activeSessionId);
+    }
+  }, [activeSessionId, loadSessionHistory]);
+
+  // Load history for selected Item's primary session
+  useEffect(() => {
+    if (!selectedItemId) return;
+    const itemSession = sessions.find(
+      (s) => s.itemId === selectedItemId && s.kind === 'item_primary',
+    );
+    if (itemSession) {
+      void loadSessionHistory(itemSession.id);
+    }
+  }, [selectedItemId, sessions, loadSessionHistory]);
+
+  // Real-time event stream (WS with SSE fallback & auto-reconnect)
+  useEffect(() => {
+    const unsubscribe = client.subscribeEvents(
+      (envelope: DaemonEventEnvelope) => {
+        const ev = envelope.event;
+        switch (ev.type) {
+          case 'session.delta':
+            setStreamingBySessionId((prev) => {
+              const curr = prev[ev.sessionId];
+              const sameTurn = curr?.turnId === ev.turnId;
+              return {
+                ...prev,
+                [ev.sessionId]: {
+                  turnId: ev.turnId,
+                  text: (sameTurn ? curr.text : '') + ev.text,
+                  reasoning: sameTurn ? curr.reasoning : '',
+                  toolCalls: sameTurn ? curr.toolCalls : [],
+                  active: true,
+                },
+              };
+            });
+            break;
+
+          case 'session.reasoning':
+            setStreamingBySessionId((prev) => {
+              const curr = prev[ev.sessionId];
+              const sameTurn = curr?.turnId === ev.turnId;
+              return {
+                ...prev,
+                [ev.sessionId]: {
+                  turnId: ev.turnId,
+                  text: sameTurn ? curr.text : '',
+                  reasoning: (sameTurn ? curr.reasoning : '') + ev.text,
+                  toolCalls: sameTurn ? curr.toolCalls : [],
+                  active: true,
+                },
+              };
+            });
+            break;
+
+          case 'session.tool_call':
+            setStreamingBySessionId((prev) => {
+              const curr = prev[ev.sessionId] ?? {
+                turnId: ev.turnId,
+                text: '',
+                reasoning: '',
+                toolCalls: [],
+                active: true,
+              };
+              return {
+                ...prev,
+                [ev.sessionId]: {
+                  ...curr,
+                  turnId: ev.turnId,
+                  active: true,
+                  toolCalls: [
+                    ...curr.toolCalls,
+                    { toolCallId: ev.toolCallId, toolName: ev.toolName },
+                  ],
+                },
+              };
+            });
+            break;
+
+          case 'session.tool_result':
+            setStreamingBySessionId((prev) => {
+              const curr = prev[ev.sessionId];
+              if (!curr) return prev;
+              return {
+                ...prev,
+                [ev.sessionId]: {
+                  ...curr,
+                  toolCalls: curr.toolCalls.map((tc) =>
+                    tc.toolCallId === ev.toolCallId
+                      ? { ...tc, ok: ev.ok, outputSummary: ev.outputSummary }
+                      : tc,
+                  ),
+                },
+              };
+            });
+            break;
+
+          case 'session.turn_completed':
+          case 'session.aborted':
+            setStreamingBySessionId((prev) => {
+              const copy = { ...prev };
+              delete copy[ev.sessionId];
+              return copy;
+            });
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === ev.sessionId
+                  ? { ...s, status: ev.type === 'session.aborted' ? 'aborted' : 'idle' }
+                  : s,
+              ),
+            );
+            void loadSessionHistory(ev.sessionId);
+            void refreshUsageAndAutomation();
+            break;
+
+          case 'session.model_switched':
+          case 'session.harness_switched':
+            setSessions((prev) =>
+              prev.map((s) => (s.id === ev.session.id ? ev.session : s)),
+            );
+            break;
+
+          case 'session.rewound':
+            void loadSessionHistory(ev.sessionId);
+            break;
+
+          case 'session.forked':
+            setSessions((prev) =>
+              prev.some((s) => s.id === ev.childSession.id)
+                ? prev
+                : [ev.childSession, ...prev],
+            );
+            break;
+
+          case 'item.created':
+            setItems((prev) =>
+              prev.some((i) => i.id === ev.item.id) ? prev : [ev.item, ...prev],
+            );
+            break;
+
+          case 'item.updated':
+            setItems((prev) =>
+              prev.map((i) => (i.id === ev.item.id ? ev.item : i)),
+            );
+            break;
+
+          case 'item.message_synced':
+            void client.call('sessions.list').then((res) => setSessions(res.sessions));
+            void loadSessionHistory(ev.targetSessionId);
+            break;
+
+          case 'approval.created':
+            setApprovals((prev) =>
+              prev.some((a) => a.id === ev.approval.id) ? prev : [ev.approval, ...prev],
+            );
+            break;
+
+          case 'approval.resolved':
+          case 'approval.cancelled':
+            setApprovals((prev) =>
+              prev.map((a) => (a.id === ev.approval.id ? ev.approval : a)),
+            );
+            break;
+
+          case 'bot_hop.tripped':
+            setApprovals((prev) =>
+              prev.some((a) => a.id === ev.approval.id) ? prev : [ev.approval, ...prev],
+            );
+            notify(`Circuit breaker tripped: ${ev.approval.title}`, 'warning');
+            break;
+
+          case 'worker.status':
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === ev.sessionId
+                  ? {
+                      ...s,
+                      status:
+                        ev.status === 'running'
+                          ? 'streaming'
+                          : ev.status === 'cancelled'
+                            ? 'aborted'
+                            : 'idle',
+                    }
+                  : s,
+              ),
+            );
+            break;
+
+          default:
+            break;
+        }
+      },
+      (state) => setConnectionState(state),
+    );
+
+    return unsubscribe;
+  }, [client, loadSessionHistory, notify, refreshUsageAndAutomation]);
+
+  // Preview Split Pane operations
+  const openPreview = useCallback((target: PreviewTarget, inlinePatch?: string) => {
+    const id = previewTabKey(target);
+    const title =
+      target.title ??
+      (target.kind === 'diff'
+        ? target.filePath ?? 'Working tree diff'
+        : target.kind === 'file'
+          ? target.path.split('/').pop() ?? target.path
+          : target.url);
+
+    setPreviewTabs((prev) => {
+      const exists = prev.find((t) => t.id === id);
+      if (exists) {
+        return prev.map((t) =>
+          t.id === id ? { ...t, target, title, ...(inlinePatch ? { inlinePatch } : {}) } : t,
+        );
+      }
+      return [...prev, { id, title, target, inlinePatch }];
+    });
+    setActivePreviewTabId(id);
+  }, []);
+
+  const selectPreviewTab = useCallback((tabId: string) => {
+    setActivePreviewTabId(tabId);
+  }, []);
+
+  const closePreviewTab = useCallback((tabId: string) => {
+    setPreviewTabs((prev) => {
+      const next = prev.filter((t) => t.id !== tabId);
+      setActivePreviewTabId((curr) => {
+        if (curr !== tabId) return curr;
+        return next[next.length - 1]?.id ?? null;
+      });
+      return next;
+    });
+  }, []);
+
+  const closeAllPreviews = useCallback(() => {
+    setPreviewTabs([]);
+    setActivePreviewTabId(null);
+  }, []);
+
+  const openSettings = useCallback((tab: SettingsTabId = 'appearance') => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  // RPC Actions
+  const createSession = useCallback(
+    async (botId: string, title?: string): Promise<Session> => {
+      const bot = bots.find((b) => b.id === botId);
+      const fallbackHarness =
+        bot?.defaultHarnessId ?? harnesses.find((h) => h.available)?.id ?? 'mock';
+      const fallbackModel =
+        bot?.defaultModelId ??
+        harnesses.find((h) => h.id === fallbackHarness)?.models[0]?.id ??
+        'default';
+      const res = await client.call('sessions.create', {
+        botId,
+        kind: 'bot_main',
+        title: title ?? `${bot?.name ?? 'Bot'} · New session`,
+        harnessId: fallbackHarness,
+        modelId: fallbackModel,
+      });
+      setSessions((prev) => [res.session, ...prev]);
+      setActiveSessionId(res.session.id);
+      setTurnsBySessionId((prev) => ({ ...prev, [res.session.id]: [] }));
+      return res.session;
+    },
+    [bots, client, harnesses],
+  );
+
+  const deleteSession = useCallback(
+    async (sessionId: string): Promise<void> => {
+      await client.call('sessions.delete', { sessionId });
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== sessionId);
+        setActiveSessionId((curr) =>
+          curr === sessionId ? next[0]?.id ?? null : curr,
+        );
+        return next;
+      });
+    },
+    [client],
+  );
+
+  const sendMessage = useCallback(
+    async (params: {
+      sessionId: string;
+      prompt: string;
+      linkedItemId?: string | null;
+      attachments?: Array<{ path: string; mimeType?: string }>;
+      harnessId?: HarnessId;
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+    }) => {
+      const optimisticId = `pending_${Date.now()}`;
+      setTurnsBySessionId((prev) => ({
+        ...prev,
+        [params.sessionId]: [
+          ...(prev[params.sessionId] ?? []),
+          {
+            turnId: optimisticId,
+            role: 'user',
+            content: params.prompt,
+            timestamp: new Date().toISOString(),
+            attachments: params.attachments,
+          },
+        ],
+      }));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === params.sessionId ? { ...s, status: 'streaming' } : s)),
+      );
+
+      try {
+        const res = await client.call('sessions.send', params);
+        setSessions((prev) =>
+          prev.map((s) => (s.id === res.session.id ? res.session : s)),
+        );
+        await loadSessionHistory(params.sessionId);
+        if (res.syncedSessionId) {
+          const allSessions = await client.call('sessions.list');
+          setSessions(allSessions.sessions);
+          await loadSessionHistory(res.syncedSessionId);
+        }
+      } catch (err) {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === params.sessionId ? { ...s, status: 'idle' } : s)),
+        );
+        await loadSessionHistory(params.sessionId);
+        notify(
+          err instanceof Error ? err.message : 'Failed to send message',
+          'error',
+        );
+      }
+    },
+    [client, loadSessionHistory, notify],
+  );
+
+  const sendItemMessage = useCallback(
+    async (itemId: string, prompt: string) => {
+      const existing = sessions.find(
+        (s) => s.itemId === itemId && s.kind === 'item_primary',
+      );
+      const fallbackHarness =
+        existing?.harnessId ??
+        harnesses.find((h) => h.available)?.id ??
+        'mock';
+      const fallbackModel =
+        existing?.modelId ??
+        harnesses.find((h) => h.id === fallbackHarness)?.models[0]?.id ??
+        'default';
+
+      try {
+        const res = await client.call('sessions.dispatch', {
+          botId: TINA_SYSTEM_BOT_ID,
+          itemId,
+          prompt,
+          harnessId: fallbackHarness,
+          modelId: fallbackModel,
+        });
+        setSessions((prev) => {
+          const exists = prev.some((s) => s.id === res.session.id);
+          return exists
+            ? prev.map((s) => (s.id === res.session.id ? res.session : s))
+            : [res.session, ...prev];
+        });
+        await loadSessionHistory(res.session.id);
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to send Item message',
+          'error',
+        );
+      }
+    },
+    [client, harnesses, loadSessionHistory, notify, sessions],
+  );
+
+  const stopSession = useCallback(
+    async (sessionId: string) => {
+      await client.call('sessions.stop', { sessionId, reason: 'user_stop' });
+      setStreamingBySessionId((prev) => {
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+      await loadSessionHistory(sessionId);
+      notify('Generation stopped', 'info');
+    },
+    [client, loadSessionHistory, notify],
+  );
+
+  const forkSession = useCallback(
+    async (sessionId: string, fromTurnId: string): Promise<Session> => {
+      const res = await client.call('sessions.fork', { sessionId, fromTurnId });
+      setSessions((prev) =>
+        prev.some((s) => s.id === res.session.id) ? prev : [res.session, ...prev],
+      );
+      setActiveSessionId(res.session.id);
+      await loadSessionHistory(res.session.id);
+      notify('Forked into new session', 'success');
+      return res.session;
+    },
+    [client, loadSessionHistory, notify],
+  );
+
+  const rewindSession = useCallback(
+    async (sessionId: string, toTurnId: string) => {
+      const res = await client.call('sessions.rewind', {
+        sessionId,
+        toTurnId,
+        reason: 'user_rewind',
+      });
+      setTurnsBySessionId((prev) => ({
+        ...prev,
+        [sessionId]: res.activeTurns,
+      }));
+      notify('Rewound session to selected turn', 'info');
+    },
+    [client, notify],
+  );
+
+  const switchSessionModel = useCallback(
+    async (sessionId: string, modelId: string, thinkingLevel?: ThinkingLevel) => {
+      const res = await client.call('sessions.switchModel', {
+        sessionId,
+        modelId,
+        thinkingLevel,
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === res.session.id ? res.session : s)),
+      );
+    },
+    [client],
+  );
+
+  const switchSessionHarness = useCallback(
+    async (
+      sessionId: string,
+      harnessId: HarnessId,
+      modelId?: string,
+      thinkingLevel?: ThinkingLevel,
+    ) => {
+      const res = await client.call('sessions.switchHarness', {
+        sessionId,
+        harnessId,
+        modelId,
+        thinkingLevel,
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === res.session.id ? res.session : s)),
+      );
+      notify(`Switched harness to ${harnessId}`, 'info');
+    },
+    [client, notify],
+  );
+
+  const createBot = useCallback(
+    async (params: Parameters<TinaStoreValue['createBot']>[0]) => {
+      const res = await client.call('bots.create', params);
+      setBots((prev) => [...prev, res.bot]);
+      notify(`Created Bot ${res.bot.name}`, 'success');
+      return res.bot;
+    },
+    [client, notify],
+  );
+
+  const updateBot = useCallback(
+    async (params: Parameters<TinaStoreValue['updateBot']>[0]) => {
+      const res = await client.call('bots.update', params);
+      setBots((prev) => prev.map((b) => (b.id === res.bot.id ? res.bot : b)));
+      notify(`Updated Bot ${res.bot.name}`, 'success');
+      return res.bot;
+    },
+    [client, notify],
+  );
+
+  const deleteBot = useCallback(
+    async (botId: string) => {
+      await client.call('bots.delete', { botId });
+      setBots((prev) => prev.filter((b) => b.id !== botId));
+      notify('Deleted Bot', 'info');
+    },
+    [client, notify],
+  );
+
+  const createItem = useCallback(
+    async (params: Parameters<TinaStoreValue['createItem']>[0]) => {
+      const res = await client.call('items.create', params);
+      setItems((prev) =>
+        prev.some((i) => i.id === res.item.id) ? prev : [res.item, ...prev],
+      );
+      return res.item;
+    },
+    [client],
+  );
+
+  const updateItemStatus = useCallback(
+    async (item: Item, status: ItemStatus) => {
+      const res = await client.call('items.update', {
+        itemId: item.id,
+        expectedVersion: item.version,
+        status,
+      });
+      setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+      return res.item;
+    },
+    [client],
+  );
+
+  const resolveApproval = useCallback(
+    async (params: {
+      approvalId: string;
+      selectedOptionId: string;
+      userNote?: string;
+    }) => {
+      const res = await client.call('approvals.resolve', params);
+      setApprovals((prev) =>
+        prev.map((a) => (a.id === res.approval.id ? res.approval : a)),
+      );
+      setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+      notify('Decision recorded', 'success');
+    },
+    [client, notify],
+  );
+
+  const scanHarnesses = useCallback(
+    async (forceRescan = true) => {
+      const res = await client.call('harness.scan', { forceRescan });
+      setHarnesses(res.harnesses);
+      return res.harnesses;
+    },
+    [client],
+  );
+
+  const readMemory = useCallback(
+    (params: Parameters<TinaStoreValue['readMemory']>[0]) =>
+      client.call('memory.read', params),
+    [client],
+  );
+
+  const writeMemory = useCallback(
+    async (params: Parameters<TinaStoreValue['writeMemory']>[0]) => {
+      await client.call('memory.write', params);
+      notify('Memory saved', 'success');
+    },
+    [client, notify],
+  );
+
+  const rememberRedline = useCallback(
+    async (params: Parameters<TinaStoreValue['rememberRedline']>[0]) => {
+      const res = await client.call('memory.remember', params);
+      notify(res.added ? 'Saved to memory redlines' : 'Already in memory', 'success');
+    },
+    [client, notify],
+  );
+
+  const forgetMemory = useCallback(
+    async (params: Parameters<TinaStoreValue['forgetMemory']>[0]) => {
+      const res = await client.call('memory.forget', params);
+      notify(`Removed ${res.removedCount} matching memory entries`, 'info');
+      return res.removedCount;
+    },
+    [client, notify],
+  );
+
+  const createCronJob = useCallback(
+    async (params: Parameters<TinaStoreValue['createCronJob']>[0]) => {
+      const res = await client.call('cronJobs.create', params);
+      setCronJobs((prev) => [res.job, ...prev]);
+      notify(`Added cron job ${res.job.name}`, 'success');
+    },
+    [client, notify],
+  );
+
+  const toggleCronJob = useCallback(
+    async (job: CronJob) => {
+      const res = await client.call('cronJobs.update', {
+        cronJobId: job.id,
+        enabled: !job.enabled,
+      });
+      setCronJobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
+    },
+    [client],
+  );
+
+  const deleteCronJob = useCallback(
+    async (cronJobId: string) => {
+      await client.call('cronJobs.delete', { cronJobId });
+      setCronJobs((prev) => prev.filter((j) => j.id !== cronJobId));
+    },
+    [client],
+  );
+
+  const createChannel = useCallback(
+    async (params: Parameters<TinaStoreValue['createChannel']>[0]) => {
+      const res = await client.call('channels.create', params);
+      setChannels((prev) => [res.channel, ...prev]);
+      notify(`Added channel ${res.channel.name}`, 'success');
+    },
+    [client, notify],
+  );
+
+  const toggleChannel = useCallback(
+    async (channel: Channel) => {
+      const res = await client.call('channels.update', {
+        channelId: channel.id,
+        enabled: !channel.enabled,
+      });
+      setChannels((prev) =>
+        prev.map((c) => (c.id === res.channel.id ? res.channel : c)),
+      );
+    },
+    [client],
+  );
+
+  const deleteChannel = useCallback(
+    async (channelId: string) => {
+      await client.call('channels.delete', { channelId });
+      setChannels((prev) => prev.filter((c) => c.id !== channelId));
+      setFilterRules((prev) => prev.filter((r) => r.channelId !== channelId));
+    },
+    [client],
+  );
+
+  const createFilterRule = useCallback(
+    async (params: Parameters<TinaStoreValue['createFilterRule']>[0]) => {
+      const res = await client.call('filterRules.create', params);
+      setFilterRules((prev) => [...prev, res.filterRule]);
+    },
+    [client],
+  );
+
+  const deleteFilterRule = useCallback(
+    async (filterRuleId: string) => {
+      await client.call('filterRules.delete', { filterRuleId });
+      setFilterRules((prev) => prev.filter((r) => r.id !== filterRuleId));
+    },
+    [client],
+  );
+
+  const readPreviewFile = useCallback(
+    (path: string, baseDir?: string) =>
+      client.call('preview.readFile', { path, baseDir }),
+    [client],
+  );
+
+  const readPreviewDiff = useCallback(
+    (params: {
+      sessionId?: string;
+      worktreePath?: string;
+      commitSha?: string;
+      filePath?: string;
+    }) => client.call('preview.readDiff', params),
+    [client],
+  );
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId],
+  );
+
+  const activeBot = useMemo(
+    () =>
+      bots.find((b) => b.id === (activeSession?.botId ?? TINA_SYSTEM_BOT_ID)) ??
+      bots[0] ??
+      null,
+    [bots, activeSession],
+  );
+
+  const selectedItem = useMemo(
+    () => items.find((i) => i.id === selectedItemId) ?? null,
+    [items, selectedItemId],
+  );
+
+  const value: TinaStoreValue = {
+    theme,
+    accent,
+    setTheme,
+    setAccent,
+    connectionState,
+    daemonHttpUrl,
+    loading,
+    toast,
+    notify,
+    clearToast,
+    projects,
+    bots,
+    sessions,
+    items,
+    approvals,
+    harnesses,
+    usageSummary,
+    cronJobs,
+    channels,
+    filterRules,
+    activeSessionId,
+    activeSession,
+    activeBot,
+    selectedItemId,
+    selectedItem,
+    projectFilterId,
+    sidebarCollapsed,
+    settingsOpen,
+    settingsTab,
+    commandPaletteOpen,
+    setActiveSessionId,
+    setSelectedItemId,
+    setProjectFilterId,
+    setSidebarCollapsed,
+    openSettings,
+    setSettingsOpen,
+    setSettingsTab,
+    setCommandPaletteOpen,
+    turnsBySessionId,
+    streamingBySessionId,
+    loadSessionHistory,
+    previewTabs,
+    activePreviewTabId,
+    openPreview,
+    selectPreviewTab,
+    closePreviewTab,
+    closeAllPreviews,
+    readPreviewFile,
+    readPreviewDiff,
+    refreshAll,
+    refreshUsageAndAutomation,
+    createSession,
+    deleteSession,
+    sendMessage,
+    sendItemMessage,
+    stopSession,
+    forkSession,
+    rewindSession,
+    switchSessionModel,
+    switchSessionHarness,
+    createBot,
+    updateBot,
+    deleteBot,
+    createItem,
+    updateItemStatus,
+    resolveApproval,
+    scanHarnesses,
+    readMemory,
+    writeMemory,
+    rememberRedline,
+    forgetMemory,
+    createCronJob,
+    toggleCronJob,
+    deleteCronJob,
+    createChannel,
+    toggleChannel,
+    deleteChannel,
+    createFilterRule,
+    deleteFilterRule,
+  };
+
+  return createElement(TinaStoreContext.Provider, { value }, children);
+}
+
+export function useTinaStore(): TinaStoreValue {
+  const ctx = useContext(TinaStoreContext);
+  if (!ctx) {
+    throw new Error('useTinaStore must be used inside TinaStoreProvider');
+  }
+  return ctx;
+}

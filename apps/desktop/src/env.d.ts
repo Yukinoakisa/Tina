@@ -4,14 +4,37 @@ import type {
   JsonRpcResponse,
 } from '@tina/core';
 
+export interface TinaDaemonEndpoint {
+  httpUrl: string;
+  wsUrl: string;
+  socketPath: string | null;
+  pid: number | null;
+  version: string | null;
+  spawned: boolean;
+  healthy: boolean;
+}
+
+export interface TinaHealthStatus {
+  healthy: boolean;
+  httpUrl: string;
+  wsUrl: string;
+  pid: number | null;
+  version: string | null;
+}
+
 export interface TinaDesktopBridge {
   readonly platform: NodeJS.Platform;
+  getDaemonEndpoint(): Promise<TinaDaemonEndpoint>;
+  checkDaemonHealth(): Promise<TinaHealthStatus>;
+  openExternal(url: string): Promise<boolean>;
+  windowControl(action: 'minimize' | 'maximize' | 'close'): Promise<boolean>;
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
 }
 
 declare global {
   interface Window {
+    tina?: TinaDesktopBridge;
     tinaDesktop?: TinaDesktopBridge;
   }
 }

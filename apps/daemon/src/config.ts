@@ -4,9 +4,12 @@ import { resolveTinaDataDir } from '@tina/core';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
+export const DEFAULT_DAEMON_HTTP_PORT = 17420;
+
 export interface DaemonConfig {
   dataDir: string;
   socketPath: string;
+  runtimeInfoPath: string;
   httpHost: string;
   httpPort: number;
   dbPath: string;
@@ -21,12 +24,18 @@ export function loadDaemonConfig(
 ): DaemonConfig {
   const dataDir = path.resolve(
     resolveTinaDataDir({
-      overrideDir: env['TINA_HOME'],
+      overrideDir: env['TINA_DATA_DIR'] || env['TINA_HOME'],
       homeDir: os.homedir(),
     }),
   );
-  const parsedPort = Number.parseInt(env['TINA_HTTP_PORT'] ?? '4210', 10);
-  const httpPort = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 4210;
+  const parsedPort = Number.parseInt(
+    env['TINA_HTTP_PORT'] ?? String(DEFAULT_DAEMON_HTTP_PORT),
+    10,
+  );
+  const httpPort =
+    Number.isFinite(parsedPort) && parsedPort >= 0
+      ? parsedPort
+      : DEFAULT_DAEMON_HTTP_PORT;
 
   const rawLevel = env['TINA_LOG_LEVEL'];
   const logLevel: LogLevel =
@@ -40,6 +49,7 @@ export function loadDaemonConfig(
   return {
     dataDir,
     socketPath: env['TINA_SOCKET_PATH'] || path.join(dataDir, 'run', 'daemon.sock'),
+    runtimeInfoPath: path.join(dataDir, 'run', 'daemon.json'),
     httpHost: env['TINA_HTTP_HOST'] || '127.0.0.1',
     httpPort,
     dbPath: env['TINA_DB_PATH'] || path.join(dataDir, 'state', 'tina.db'),

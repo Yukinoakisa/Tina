@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "streamdown/styles.css";
 
 @custom-variant dark (&:is(.dark, .dark *));
 
@@ -7,18 +8,18 @@
    - Default theme: Warm Paper (light)
    - Toggle `.dark`: Graphite (dark)
    - Accent palettes: Slate Blue (default) | Terracotta (`[data-accent="terracotta"]`)
-   - Visual philosophy: Quiet engineering workbench; hierarchy via surface
-     tonal planes, whitespace, and rare inset hairlines — never wireframe grids.
+   - Borderless commercial aesthetic: hierarchy driven by tonal surface planes,
+     whitespace, ambient elevation, and rare 16px-inset hairlines.
    ========================================================================== */
 
 :root {
   color-scheme: light;
 
   /* Layout geometry */
-  --titlebar-h: 38px;
+  --titlebar-h: 40px;
   --sidebar-w: 240px;
-  --right-items-w: 320px;
-  --preview-pane-w: 520px;
+  --right-items-w: 324px;
+  --preview-pane-w: 500px;
   --chat-max-w: 720px;
 
   /* Surfaces (Warm Paper — light default) */
@@ -26,22 +27,23 @@
   --bg-canvas: #faf9f6;
   --bg-right: #f4f3ef;
   --bg-surface: #ffffff;
-  --bg-surface-soft: rgba(24, 24, 27, 0.032);
+  --bg-surface-soft: rgba(24, 24, 27, 0.036);
   --bg-elevated: #ffffff;
-  --bg-hover: rgba(0, 0, 0, 0.045);
-  --bg-active: rgba(0, 0, 0, 0.075);
+  --bg-hover: rgba(24, 24, 27, 0.045);
+  --bg-active: rgba(24, 24, 27, 0.075);
+  --bg-kbd: rgba(24, 24, 27, 0.055);
   --bg-bubble-ai: #ffffff;
-  --bg-bubble-user: #eae8e2;
+  --bg-bubble-user: #ebe9e2;
 
   /* Text */
   --text-primary: #18181b;
   --text-secondary: #52525b;
-  --text-muted: #8e8e98;
+  --text-muted: #8a8a95;
 
-  /* Restrained hairlines & borders */
-  --border-subtle: rgba(0, 0, 0, 0.065);
-  --border-default: rgba(0, 0, 0, 0.1);
-  --border-strong: rgba(0, 0, 0, 0.22);
+  /* Whisper-soft hairlines (used only for rare inset dividers & subtle focus) */
+  --border-subtle: rgba(24, 24, 27, 0.065);
+  --border-default: rgba(24, 24, 27, 0.095);
+  --border-strong: rgba(24, 24, 27, 0.2);
 
   /* Actions & Accent (default: Slate Blue) */
   --action-primary-bg: #18181b;
@@ -50,7 +52,7 @@
   --accent-soft: rgba(37, 99, 235, 0.1);
   --accent-ring: rgba(37, 99, 235, 0.26);
 
-  /* Semantic Status (used sparingly in Items board & Diff stats) */
+  /* Semantic Status (used sparingly in Items & Diff stats) */
   --status-running: #2563eb;
   --status-running-soft: rgba(37, 99, 235, 0.1);
   --status-needs-you: #d97706;
@@ -70,8 +72,10 @@
 
   /* Ambient Elevation */
   --shadow-card: 0 1px 4px rgba(24, 24, 27, 0.045), 0 4px 12px rgba(24, 24, 27, 0.03);
-  --shadow-composer: 0 2px 12px rgba(0, 0, 0, 0.05);
-  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.09);
+  --shadow-composer: 0 6px 24px rgba(24, 24, 27, 0.065), 0 1px 3px rgba(24, 24, 27, 0.04);
+  --shadow-composer-focus: 0 10px 30px rgba(24, 24, 27, 0.09), 0 0 0 1.5px var(--accent-ring);
+  --shadow-popover: 0 14px 40px rgba(24, 24, 27, 0.12), 0 2px 8px rgba(24, 24, 27, 0.05);
+  --scrim: rgba(24, 24, 27, 0.24);
 }
 
 :root[data-accent="terracotta"] {
@@ -88,10 +92,11 @@
   --bg-canvas: #161618;
   --bg-right: #131316;
   --bg-surface: #1d1d20;
-  --bg-surface-soft: rgba(255, 255, 255, 0.038);
+  --bg-surface-soft: rgba(255, 255, 255, 0.04);
   --bg-elevated: #242428;
   --bg-hover: rgba(255, 255, 255, 0.055);
   --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-kbd: rgba(255, 255, 255, 0.065);
   --bg-bubble-ai: rgba(255, 255, 255, 0.045);
   --bg-bubble-user: #25252c;
 
@@ -100,10 +105,10 @@
   --text-secondary: #a1a1aa;
   --text-muted: #6e6e77;
 
-  /* Restrained hairlines & borders */
-  --border-subtle: rgba(255, 255, 255, 0.065);
-  --border-default: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.2);
+  /* Whisper-soft hairlines */
+  --border-subtle: rgba(255, 255, 255, 0.058);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
 
   /* Actions & Accent (default: Slate Blue) */
   --action-primary-bg: #f4f4f5;
@@ -132,8 +137,10 @@
 
   /* Ambient Elevation (with subtle 1px top sheen) */
   --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 2px 10px rgba(0, 0, 0, 0.18);
-  --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 16px rgba(0, 0, 0, 0.28);
-  --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 30px rgba(0, 0, 0, 0.45);
+  --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 28px rgba(0, 0, 0, 0.32);
+  --shadow-composer-focus: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 34px rgba(0, 0, 0, 0.4), 0 0 0 1.5px var(--accent-ring);
+  --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 48px rgba(0, 0, 0, 0.52);
+  --scrim: rgba(7, 7, 10, 0.62);
 }
 
 .dark[data-accent="terracotta"] {
@@ -175,13 +182,129 @@
   --radius-lg: 12px;
 }
 
-/* Inset hairline utility (replaces full-bleed borders) */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Inset hairline utility (16px breathing margin on both ends, never full-bleed) */
 .tina-inset-divider {
   height: 1px;
-  margin-inline: 12px;
+  margin-inline: 16px;
   background-color: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.tina-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-kbd);
+  color: var(--text-muted);
+}
+
+/* Invisible-until-hovered resize separator between tonal planes */
+.tina-resize-handle {
+  width: 4px;
+  background: transparent;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.tina-resize-handle:hover,
+.tina-resize-handle[data-resize-handle-active] {
+  background-color: var(--accent-soft);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Streamdown prose tuning for calm workbench readability */
+.tina-prose {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+.tina-prose p {
+  margin: 0 0 0.65em;
+}
+
+.tina-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.tina-prose h1 {
+  font-size: 18px;
+  line-height: 1.35;
+  font-weight: 600;
+  margin: 0.75em 0 0.4em;
+}
+
+.tina-prose h2 {
+  font-size: 16px;
+  line-height: 1.35;
+  font-weight: 600;
+  margin: 0.75em 0 0.4em;
+}
+
+.tina-prose h3 {
+  font-size: 14.5px;
+  line-height: 1.35;
+  font-weight: 600;
+  margin: 0.6em 0 0.3em;
+}
+
+.tina-prose ul,
+.tina-prose ol {
+  margin: 0.4em 0 0.65em;
+  padding-left: 1.25em;
+}
+
+.tina-prose code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--bg-surface-soft);
+}
+
+.tina-prose pre {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  border-radius: 10px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  margin: 0.6em 0;
+}
+
+.tina-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Electron drag region helper */
+.tina-drag-region {
+  -webkit-app-region: drag;
+}
+
+.tina-no-drag {
+  -webkit-app-region: no-drag;
 }

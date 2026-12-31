@@ -16,6 +16,7 @@ import type {
   ItemStatus,
   Project,
   Session,
+  SessionKind,
   ThinkingLevel,
   UsageLedgerEntry,
   Worker,
@@ -108,6 +109,35 @@ export interface SessionTurnResult {
     outputTokens: number;
     estimatedCostUsd: number;
   };
+}
+
+export interface PreviewFileResult {
+  path: string;
+  name: string;
+  mimeType: string;
+  language: string | null;
+  isBinary: boolean;
+  sizeBytes: number;
+  content: string | null;
+  base64?: string;
+}
+
+export interface PreviewDiffFileEntry {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface PreviewDiffResult {
+  worktreePath: string;
+  branchName: string | null;
+  isGitRepo: boolean;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: PreviewDiffFileEntry[];
+  unifiedDiff: string;
 }
 
 export interface RpcMethodMap {
@@ -255,6 +285,55 @@ export interface RpcMethodMap {
   };
 
   // Sessions & Workers
+  'sessions.create': {
+    params: {
+      botId: string;
+      itemId?: string | null;
+      projectId?: string | null;
+      kind?: SessionKind;
+      title?: string | null;
+      harnessId?: HarnessId | null;
+      modelId?: string | null;
+      thinkingLevel?: ThinkingLevel;
+      worktreePath?: string | null;
+      branchName?: string | null;
+    };
+    result: { session: Session };
+  };
+  'sessions.update': {
+    params: {
+      sessionId: string;
+      title?: string | null;
+      harnessId?: HarnessId | null;
+      modelId?: string | null;
+      thinkingLevel?: ThinkingLevel;
+      status?: Session['status'];
+    };
+    result: { session: Session };
+  };
+  'sessions.delete': {
+    params: { sessionId: string };
+    result: { deleted: boolean };
+  };
+  'sessions.send': {
+    params: {
+      sessionId: string;
+      prompt: string;
+      linkedItemId?: string | null;
+      attachments?: Array<{ path: string; mimeType?: string }>;
+      harnessId?: HarnessId;
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+      cwd?: string;
+      execute?: boolean;
+    };
+    result: {
+      session: Session;
+      turn?: SessionTurnResult;
+      syncedItemId?: string | null;
+      syncedSessionId?: string | null;
+    };
+  };
   'sessions.dispatch': {
     params: {
       botId: string;
@@ -378,6 +457,16 @@ export interface RpcMethodMap {
       projectRoot?: string;
     };
     result: { path: string; content: string; exists: boolean };
+  };
+  'memory.write': {
+    params: {
+      layer: MemoryLayer;
+      content: string;
+      botSlug?: string;
+      projectId?: string;
+      projectRoot?: string;
+    };
+    result: { path: string; bytesWritten: number };
   };
   'memory.assemble': {
     params: {
@@ -533,6 +622,25 @@ export interface RpcMethodMap {
       totalCostUsd: number;
       entries: UsageLedgerEntry[];
     };
+  };
+
+  // Safe read-only Preview Split Pane RPCs
+  'preview.readFile': {
+    params: {
+      path: string;
+      baseDir?: string;
+      maxBytes?: number;
+    };
+    result: PreviewFileResult;
+  };
+  'preview.readDiff': {
+    params: {
+      sessionId?: string;
+      worktreePath?: string;
+      commitSha?: string;
+      filePath?: string;
+    };
+    result: PreviewDiffResult;
   };
 }
 

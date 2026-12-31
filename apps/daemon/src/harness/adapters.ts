@@ -654,12 +654,9 @@ export function createDshAdapter(scanOptions?: HarnessScanOptions): HarnessAdapt
     displayName: 'dsh CLI',
     scanOptions,
     buildArgs: (input, prompt) => {
-      const args = ['--output-format', 'stream-json'];
-      if (input.modelId && input.modelId !== 'default') {
-        args.push('--model', input.modelId);
-      }
+      const args = ['--profile', 'headless', '--json'];
       if (input.externalSessionId) {
-        args.push('--resume', input.externalSessionId);
+        args.push('--session-id', input.externalSessionId);
       }
       args.push(prompt);
       return args;
@@ -677,6 +674,7 @@ export function createDefaultHarnessAdapters(
     createDshAdapter(scanOptions),
     createClaudeAdapter(scanOptions),
     createCodexAdapter(scanOptions),
+    new MockHarnessAdapter({ id: 'mock', displayName: 'Local Simulator (mock)' }),
   ];
   for (const adapter of adapters) {
     map.set(adapter.id, adapter);

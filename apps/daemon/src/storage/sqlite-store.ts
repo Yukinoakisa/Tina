@@ -716,6 +716,11 @@ export class TinaStore {
     return updated;
   }
 
+  deleteSession(sessionId: string): boolean {
+    const res = this.db.delete(sessions).where(eq(sessions.id, sessionId)).run();
+    return res.changes > 0;
+  }
+
   // ---------------------------------------------------------------------------
   // Workers
   // ---------------------------------------------------------------------------

@@ -1,0 +1,630 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  TINA_SYSTEM_BOT_ID,
+  type Approval,
+  type Bot,
+  type DaemonEventEnvelope,
+  type HarnessDescriptor,
+  type Item,
+  type Project,
+  type RpcMethodMap,
+  type RpcMethodName,
+  type Session,
+  type TranscriptTurnSummary,
+} from '@tina/core';
+import { App } from '../src/App.js';
+import type {
+  ConnectionState,
+  TinaDaemonClientLike,
+} from '../src/lib/daemon-client.js';
+
+function createMockDaemonClient() {
+  const now = '2026-12-31T04:00:00.000Z';
+  const projects: Project[] = [
+    {
+      id: 'proj_1',
+      name: 'tina-workspace',
+      rootPath: '/workspace/tina',
+      defaultBranch: 'main',
+      gitRemote: null,
+      contextPath: '/workspace/tina/.tina/context.md',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+
+  const bots: Bot[] = [
+    {
+      id: TINA_SYSTEM_BOT_ID,
+      slug: 'tina',
+      name: 'Tina',
+      role: 'coordinator',
+      description: 'Built-in coordinator',
+      avatar: null,
+      defaultHarnessId: 'mock',
+      defaultModelId: 'mock-pro',
+      defaultThinkingLevel: 'medium',
+      soulPath: '/data/memory/bots/tina/SOUL.md',
+      memoryPath: '/data/memory/bots/tina/MEMORY.md',
+      maxHops: 6,
+      tokenBudget: 120000,
+      isSystem: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'bot_builder',
+      slug: 'builder',
+      name: 'Builder',
+      role: 'specialist',
+      description: 'Implementation specialist',
+      avatar: null,
+      defaultHarnessId: 'dsh',
+      defaultModelId: 'deepseek-reasoner',
+      defaultThinkingLevel: 'high',
+      soulPath: '/data/memory/bots/builder/SOUL.md',
+      memoryPath: '/data/memory/bots/builder/MEMORY.md',
+      maxHops: 6,
+      tokenBudget: 120000,
+      isSystem: false,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+
+  const items: Item[] = [
+    {
+      id: 'item_wal',
+      projectId: 'proj_1',
+      title: 'SQLite WAL retention policy',
+      summary: 'Waiting for snapshot count decision',
+      status: 'needs_you',
+      priority: 'high',
+      ownerBotId: TINA_SYSTEM_BOT_ID,
+      assigneeBotId: 'bot_builder',
+      parentItemId: null,
+      sourceChannel: null,
+      sourceRef: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    },
+    {
+      id: 'item_rpc',
+      projectId: 'proj_1',
+      title: 'Verify Daemon SSE reconnect',
+      summary: 'Streaming deltas active',
+      status: 'in_progress',
+      priority: 'normal',
+      ownerBotId: TINA_SYSTEM_BOT_ID,
+      assigneeBotId: null,
+      parentItemId: null,
+      sourceChannel: null,
+      sourceRef: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    },
+  ];
+
+  const approvals: Approval[] = [
+    {
+      id: 'appr_wal',
+      itemId: 'item_wal',
+      sessionId: 'sess_item_wal',
+      botId: TINA_SYSTEM_BOT_ID,
+      kind: 'decision',
+      title: 'Choose WAL snapshot retention',
+      prompt: 'Keep 7 daily snapshots before pruning?',
+      options: [
+        { id: 'keep_7', label: 'Keep 7 snapshots', style: 'primary' },
+        { id: 'keep_3', label: 'Keep 3 snapshots', style: 'secondary' },
+      ],
+      recommendedOptionId: 'keep_7',
+      selectionMode: 'single',
+      selectedOptionId: null,
+      selectedOptionIds: [],
+      userNote: null,
+      status: 'pending',
+      metadata: null,
+      createdAt: now,
+      resolvedAt: null,
+    },
+  ];
+
+  const sessions: Session[] = [
+    {
+      id: 'sess_main',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      projectId: 'proj_1',
+      kind: 'bot_main',
+      title: 'Tina · Main',
+      harnessId: 'mock',
+      modelId: 'mock-pro',
+      thinkingLevel: 'medium',
+      worktreePath: '/workspace/tina',
+      branchName: 'main',
+      jsonlPath: '/data/transcripts/sess_main.jsonl',
+      parentSessionId: null,
+      forkFromTurnId: null,
+      externalSessionId: null,
+      status: 'idle',
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+    },
+    {
+      id: 'sess_item_wal',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: 'item_wal',
+      projectId: 'proj_1',
+      kind: 'item_primary',
+      title: 'Tina · SQLite WAL retention policy',
+      harnessId: 'mock',
+      modelId: 'mock-pro',
+      thinkingLevel: 'medium',
+      worktreePath: '/workspace/tina',
+      branchName: 'main',
+      jsonlPath: '/data/transcripts/sess_item_wal.jsonl',
+      parentSessionId: null,
+      forkFromTurnId: null,
+      externalSessionId: null,
+      status: 'idle',
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+    },
+  ];
+
+  const turnsBySession: Record<string, TranscriptTurnSummary[]> = {
+    sess_main: [
+      {
+        turnId: 'turn_1',
+        role: 'user',
+        content: 'Review the current architecture diff and docs.',
+        timestamp: now,
+      },
+      {
+        turnId: 'turn_1',
+        role: 'assistant',
+        content:
+          'Inspect diff:worktree, read `docs/ARCHITECTURE.md`, or open https://example.com/tina-spec for details.',
+        reasoning: 'Checked workspace files and diff state.',
+        harnessId: 'mock',
+        modelId: 'mock-pro',
+        thinkingLevel: 'medium',
+        timestamp: now,
+      },
+    ],
+    sess_item_wal: [
+      {
+        turnId: 'item_turn_1',
+        role: 'assistant',
+        content: 'WAL snapshots are ready. Please pick a retention window below.',
+        timestamp: now,
+      },
+    ],
+  };
+
+  const harnesses: HarnessDescriptor[] = [
+    {
+      id: 'dsh',
+      name: 'dsh CLI',
+      binaryPath: '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+      version: '0.3.0-rc.4',
+      available: true,
+      capabilities: {
+        nativeResume: true,
+        hotModelSwitch: true,
+        streaming: true,
+        thinkingLevels: ['low', 'medium', 'high'],
+        structuredEvents: true,
+        worktreeAware: true,
+      },
+      models: [
+        {
+          id: 'deepseek-reasoner',
+          harnessId: 'dsh',
+          displayName: 'DeepSeek Reasoner',
+          supportsThinking: true,
+          defaultThinkingLevel: 'high',
+        },
+      ],
+      scannedAt: now,
+    },
+    {
+      id: 'mock',
+      name: 'Local Simulator (mock)',
+      binaryPath: '/mock/bin/mock',
+      version: '1.0.0-mock',
+      available: true,
+      capabilities: {
+        nativeResume: true,
+        hotModelSwitch: true,
+        streaming: true,
+        thinkingLevels: ['low', 'medium', 'high'],
+        structuredEvents: true,
+        worktreeAware: true,
+      },
+      models: [
+        {
+          id: 'mock-pro',
+          harnessId: 'mock',
+          displayName: 'Mock Pro',
+          supportsThinking: true,
+          defaultThinkingLevel: 'medium',
+        },
+      ],
+      scannedAt: now,
+    },
+  ];
+
+  let eventListener: ((env: DaemonEventEnvelope) => void) | null = null;
+  let seq = 1;
+  const calls: Array<{ method: string; params: unknown }> = [];
+
+  const emit = (event: DaemonEventEnvelope['event']) => {
+    eventListener?.({
+      seq: seq++,
+      timestamp: new Date().toISOString(),
+      event,
+    });
+  };
+
+  const client: TinaDaemonClientLike = {
+    httpUrl: 'http://127.0.0.1:17420',
+    wsUrl: 'ws://127.0.0.1:17420/ws',
+    init: vi.fn(async () => ({
+      httpUrl: 'http://127.0.0.1:17420',
+      wsUrl: 'ws://127.0.0.1:17420/ws',
+    })),
+    subscribeEvents: vi.fn(
+      (
+        onEvent: (env: DaemonEventEnvelope) => void,
+        onState?: (s: ConnectionState) => void,
+      ) => {
+        eventListener = onEvent;
+        onState?.('connected');
+        return () => {
+          eventListener = null;
+        };
+      },
+    ),
+    call: vi.fn(async <M extends RpcMethodName>(method: M, params?: unknown) => {
+      calls.push({ method, params });
+
+      switch (method) {
+        case 'projects.list':
+          return { projects } as RpcMethodMap[M]['result'];
+        case 'bots.list':
+          return { bots } as RpcMethodMap[M]['result'];
+        case 'sessions.list':
+          return { sessions } as RpcMethodMap[M]['result'];
+        case 'items.list':
+          return { items } as RpcMethodMap[M]['result'];
+        case 'approvals.list':
+          return { approvals } as RpcMethodMap[M]['result'];
+        case 'harness.scan':
+          return { harnesses } as RpcMethodMap[M]['result'];
+        case 'usage.summary':
+          return {
+            totalInputTokens: 1200,
+            totalOutputTokens: 480,
+            totalTokens: 1680,
+            totalCostUsd: 0.012,
+            entries: [],
+          } as RpcMethodMap[M]['result'];
+        case 'cronJobs.list':
+          return { jobs: [] } as RpcMethodMap[M]['result'];
+        case 'channels.list':
+          return { channels: [] } as RpcMethodMap[M]['result'];
+        case 'filterRules.list':
+          return { filterRules: [] } as RpcMethodMap[M]['result'];
+        case 'sessions.history': {
+          const p = params as { sessionId: string };
+          return {
+            sessionId: p.sessionId,
+            activeTurns: turnsBySession[p.sessionId] ?? [],
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'sessions.send': {
+          const p = params as {
+            sessionId: string;
+            prompt: string;
+            linkedItemId?: string | null;
+          };
+          const turnId = `turn_${Date.now()}`;
+          const replyText = `Acknowledged: ${p.prompt}`;
+          const mainTurns = turnsBySession[p.sessionId] ?? [];
+          mainTurns.push(
+            { turnId, role: 'user', content: p.prompt, timestamp: now },
+            { turnId, role: 'assistant', content: replyText, timestamp: now },
+          );
+          turnsBySession[p.sessionId] = mainTurns;
+
+          let syncedSessionId: string | null = null;
+          if (p.linkedItemId === 'item_wal') {
+            syncedSessionId = 'sess_item_wal';
+            turnsBySession['sess_item_wal'] = [
+              ...(turnsBySession['sess_item_wal'] ?? []),
+              {
+                turnId,
+                role: 'user',
+                content: p.prompt,
+                sourceSessionId: p.sessionId,
+                timestamp: now,
+              },
+              {
+                turnId,
+                role: 'assistant',
+                content: replyText,
+                timestamp: now,
+              },
+            ];
+            emit({
+              type: 'item.message_synced',
+              itemId: p.linkedItemId,
+              sourceSessionId: p.sessionId,
+              targetSessionId: syncedSessionId,
+              turnId,
+            });
+          }
+
+          return {
+            session: sessions[0]!,
+            turn: { turnId, workerId: 'wrk_1', text: replyText, aborted: false },
+            syncedItemId: syncedSessionId ? p.linkedItemId : null,
+            syncedSessionId,
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'approvals.resolve': {
+          const p = params as { approvalId: string; selectedOptionId: string };
+          const targetApproval = approvals.find((a) => a.id === p.approvalId)!;
+          targetApproval.status = 'resolved';
+          targetApproval.selectedOptionId = p.selectedOptionId;
+          const targetItem = items.find((i) => i.id === targetApproval.itemId)!;
+          targetItem.status = 'in_progress';
+          targetItem.version += 1;
+          return {
+            approval: { ...targetApproval },
+            item: { ...targetItem },
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'preview.readDiff':
+          return {
+            worktreePath: '/workspace/tina',
+            branchName: 'main',
+            isGitRepo: true,
+            totalAdditions: 2,
+            totalDeletions: 1,
+            files: [
+              {
+                path: 'src/app.ts',
+                status: 'modified',
+                additions: 2,
+                deletions: 1,
+                patch:
+                  'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n-export const v = 1;\n+export const v = 2;\n+export const ready = true;\n',
+              },
+            ],
+            unifiedDiff:
+              'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n-export const v = 1;\n+export const v = 2;\n+export const ready = true;\n',
+          } as RpcMethodMap[M]['result'];
+        case 'preview.readFile': {
+          const p = params as { path: string };
+          return {
+            path: `/workspace/tina/${p.path}`,
+            name: p.path.split('/').pop() ?? p.path,
+            mimeType: 'text/markdown',
+            language: 'markdown',
+            isBinary: false,
+            sizeBytes: 128,
+            content: '# Tina Architecture\n\nBot-first control plane.',
+          } as RpcMethodMap[M]['result'];
+        }
+        default:
+          return {} as RpcMethodMap[M]['result'];
+      }
+    }),
+  };
+
+  return { client, calls, emit };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  document.documentElement.className = '';
+  delete document.documentElement.dataset['theme'];
+  delete document.documentElement.dataset['accent'];
+});
+
+describe('Tina ADE M2 Desktop Workbench', () => {
+  it('defaults to Warm Paper light theme + Slate Blue accent and persists Dark Graphite / Terracotta switches in Settings', async () => {
+    const user = userEvent.setup();
+    const { client } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('left-sidebar')).toBeInTheDocument();
+    });
+
+    // Default theme: Warm Paper (light) + Slate Blue
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(document.documentElement.dataset['theme']).toBe('light');
+    expect(document.documentElement.dataset['accent']).toBe('slate');
+
+    // Open Settings -> Appearance and switch to Graphite dark + Terracotta accent
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    const modal = await screen.findByTestId('settings-modal');
+    await user.click(within(modal).getByRole('button', { name: /Graphite/i }));
+    await user.click(within(modal).getByRole('button', { name: /Terracotta/i }));
+
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(document.documentElement.dataset['theme']).toBe('dark');
+    expect(document.documentElement.dataset['accent']).toBe('terracotta');
+    expect(window.localStorage.getItem('tina.theme')).toBe('dark');
+    expect(window.localStorage.getItem('tina.accent')).toBe('terracotta');
+  });
+
+  it('enforces three-pane responsibilities: no Needs you cards in center pane, no fixed Diff tab in right pane', async () => {
+    const { client } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const left = await screen.findByTestId('left-sidebar');
+    const center = screen.getByTestId('center-chat-pane');
+    const right = screen.getByTestId('right-items-pane');
+
+    // Left sidebar shows Bots + Sessions + Settings
+    expect(within(left).getAllByText('Tina').length).toBeGreaterThanOrEqual(1);
+    expect(await within(left).findByText('Builder')).toBeInTheDocument();
+    expect(within(left).getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+
+    // Center pane has bottom composer & NO Needs you decision cards
+    expect(within(center).getByLabelText('Message composer')).toBeInTheDocument();
+    expect(within(center).getByLabelText('Select harness and model')).toBeInTheDocument();
+    expect(within(center).getByLabelText('Thinking depth')).toBeInTheDocument();
+    expect(within(center).queryByText('Choose WAL snapshot retention')).not.toBeInTheDocument();
+    expect(within(center).queryByText('Keep 7 snapshots')).not.toBeInTheDocument();
+
+    // Right pane is pure Items list — NO fixed Diff tab, NO inline decision buttons in list view
+    expect(within(right).getByText('Items')).toBeInTheDocument();
+    expect(within(right).queryByRole('tab', { name: /^Diff$/i })).not.toBeInTheDocument();
+    expect(await within(right).findByText('SQLite WAL retention policy')).toBeInTheDocument();
+    expect(within(right).queryByRole('button', { name: 'Keep 7 snapshots' })).not.toBeInTheDocument();
+  });
+
+  it('opens an Item in-place in the right pane with left/right bubbles and resolves Needs you via approvals.resolve', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const right = await screen.findByTestId('right-items-pane');
+    await user.click(within(right).getByText('SQLite WAL retention policy'));
+
+    const thread = await within(right).findByTestId('item-detail-thread');
+    expect(within(thread).getByText(/WAL snapshots are ready/i)).toBeInTheDocument();
+
+    // Needs you decision card appears ONLY inside the opened Item thread
+    const card = within(thread).getByTestId('needs-you-card-appr_wal');
+    expect(within(card).getByText('Choose WAL snapshot retention')).toBeInTheDocument();
+
+    await user.click(within(card).getByRole('button', { name: 'Keep 7 snapshots' }));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'approvals.resolve' &&
+            (c.params as { approvalId: string; selectedOptionId: string }).approvalId ===
+              'appr_wal' &&
+            (c.params as { selectedOptionId: string }).selectedOptionId === 'keep_7',
+        ),
+      ).toBe(true);
+    });
+
+    await waitFor(() => {
+      expect(within(card).getByText('Resolved')).toBeInTheDocument();
+    });
+  });
+
+  it('syncs messages sent from the center main chat into the active Item thread in the right pane', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const right = await screen.findByTestId('right-items-pane');
+    await user.click(await within(right).findByText('SQLite WAL retention policy'));
+    await within(right).findByTestId('item-detail-thread');
+
+    const center = screen.getByTestId('center-chat-pane');
+    await within(center).findByText('Tina · Main');
+    const composer = within(center).getByLabelText('Message composer') as HTMLTextAreaElement;
+    fireEvent.change(composer, {
+      target: { value: 'Apply the 7-day retention limit' },
+    });
+    expect(composer.value).toBe('Apply the 7-day retention limit');
+    const sendBtn = within(center).getByRole('button', { name: 'Send message' });
+    expect(sendBtn).not.toBeDisabled();
+    fireEvent.click(sendBtn);
+
+    await waitFor(() => {
+      const sendCall = calls.find((c) => c.method === 'sessions.send');
+      expect(sendCall).toBeDefined();
+      expect((sendCall?.params as { linkedItemId?: string })?.linkedItemId).toBe(
+        'item_wal',
+      );
+    });
+
+    // Right pane Item thread immediately renders the synced user message & reply
+    const thread = within(right).getByTestId('item-detail-thread');
+    await waitFor(() => {
+      expect(within(thread).getByText('Apply the 7-day retention limit')).toBeInTheDocument();
+      expect(within(thread).getByText('Synced from main chat')).toBeInTheDocument();
+    });
+  });
+
+  it('slides out the universal Preview Split Pane for Diff, File, and URL with multi-tab switching and Esc/× closing', async () => {
+    const user = userEvent.setup();
+    const { client } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const center = await screen.findByTestId('center-chat-pane');
+    // Hidden by default
+    expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
+
+    // 1. Open Diff preview
+    const diffBtn = await within(center).findByRole('button', {
+      name: /Working tree diff/i,
+    });
+    await user.click(diffBtn);
+    const preview = await screen.findByTestId('preview-split-pane');
+    await waitFor(() => {
+      expect(within(preview).getByText('+2')).toBeInTheDocument();
+      expect(within(preview).getByText('-1')).toBeInTheDocument();
+    });
+
+    // 2. Open File preview as a second tab
+    await user.click(within(center).getByRole('button', { name: /ARCHITECTURE\.md/i }));
+    await waitFor(() => {
+      expect(within(preview).getByText(/Bot-first control plane/i)).toBeInTheDocument();
+    });
+
+    // 3. Open URL preview as a third tab
+    await user.click(
+      within(center).getByRole('button', { name: /example\.com\/tina-spec.*Web preview/i }),
+    );
+    await waitFor(() => {
+      expect(within(preview).getByLabelText('Preview URL')).toHaveValue(
+        'https://example.com/tina-spec',
+      );
+    });
+
+    // Verify 3 tabs exist and switching back to Diff works
+    expect(within(preview).getAllByRole('tab')).toHaveLength(3);
+    await user.click(
+      within(preview).getByRole('button', { name: /^Working tree diff$/i }),
+    );
+    await waitFor(() => {
+      expect(within(preview).getByText('+2')).toBeInTheDocument();
+    });
+
+    // Close via Esc key
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
+    });
+
+    // Re-open and close via × button
+    await user.click(within(center).getByRole('button', { name: /ARCHITECTURE\.md/i }));
+    const reopened = await screen.findByTestId('preview-split-pane');
+    await user.click(within(reopened).getByRole('button', { name: 'Close preview' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
+    });
+  });
+});

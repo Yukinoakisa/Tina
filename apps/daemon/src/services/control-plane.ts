@@ -18,6 +18,7 @@ import {
   type Item,
   type ItemStatus,
   type Session,
+  type SessionKind,
   type SessionTurnResult,
   type ThinkingLevel,
   type Worker,
@@ -65,8 +66,242 @@ export class ControlPlane {
   constructor(private readonly deps: ControlPlaneDeps) {}
 
   // ---------------------------------------------------------------------------
-  // Deterministic Session Dispatch & Execution
+  // Deterministic Session Management, Dispatch & Main <-> Item Sync
   // ---------------------------------------------------------------------------
+
+  async createSession(input: {
+    botId: string;
+    itemId?: string | null;
+    projectId?: string | null;
+    kind?: SessionKind;
+    title?: string | null;
+    harnessId?: HarnessId | null;
+    modelId?: string | null;
+    thinkingLevel?: ThinkingLevel;
+    worktreePath?: string | null;
+    branchName?: string | null;
+  }): Promise<Session> {
+    const bot = this.deps.store.getBot(input.botId);
+    if (!bot) {
+      throw new TinaError('NOT_FOUND', `Bot not found: ${input.botId}`);
+    }
+
+    const session = this.deps.store.createSession({
+      botId: bot.id,
+      itemId: input.itemId ?? null,
+      projectId: input.projectId ?? null,
+      kind: input.kind ?? (input.itemId ? 'item_primary' : 'bot_main'),
+      title: input.title ?? `${bot.name} · New chat`,
+      harnessId: input.harnessId ?? bot.defaultHarnessId ?? 'mock',
+      modelId: input.modelId ?? bot.defaultModelId ?? null,
+      thinkingLevel: input.thinkingLevel ?? bot.defaultThinkingLevel ?? 'medium',
+      worktreePath: input.worktreePath ?? null,
+      branchName: input.branchName ?? null,
+    });
+
+    await this.deps.transcripts.append(session.id, {
+      id: makeId('evt'),
+      sessionId: session.id,
+      timestamp: new Date().toISOString(),
+      type: 'session_header',
+      botId: session.botId,
+      itemId: session.itemId,
+      parentSessionId: null,
+      forkFromTurnId: null,
+    });
+
+    return session;
+  }
+
+  /**
+   * Sends a message on an existing session.
+   * When sent from a coordinator/main session that references an Item (either
+   * via `linkedItemId` or an inline `#item_...` token), both the user prompt
+   * and assistant response are mirrored into that Item's primary session so
+   * the right-hand Item thread stays strictly in sync.
+   */
+  async sendMessage(input: {
+    sessionId: string;
+    prompt: string;
+    linkedItemId?: string | null;
+    attachments?: Array<{ path: string; mimeType?: string }>;
+    harnessId?: HarnessId;
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+    cwd?: string;
+    execute?: boolean;
+  }): Promise<{
+    session: Session;
+    turn?: SessionTurnResult;
+    syncedItemId?: string | null;
+    syncedSessionId?: string | null;
+  }> {
+    let session = this.deps.store.getSession(input.sessionId);
+    if (!session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
+    }
+    if (!input.prompt || !input.prompt.trim()) {
+      throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
+    }
+
+    if (
+      (input.harnessId && input.harnessId !== session.harnessId) ||
+      (input.modelId && input.modelId !== session.modelId) ||
+      (input.thinkingLevel && input.thinkingLevel !== session.thinkingLevel)
+    ) {
+      session = this.deps.store.updateSession({
+        sessionId: session.id,
+        harnessId: input.harnessId ?? session.harnessId,
+        modelId: input.modelId ?? session.modelId,
+        thinkingLevel: input.thinkingLevel ?? session.thinkingLevel,
+      });
+    }
+
+    const resolvedLinkedItemId = this.resolveLinkedItemId(
+      session,
+      input.prompt,
+      input.linkedItemId,
+    );
+
+    if (input.execute === false) {
+      return { session, syncedItemId: resolvedLinkedItemId, syncedSessionId: null };
+    }
+
+    const turn = await this.executeTurn({
+      session,
+      prompt: input.prompt,
+      attachments: input.attachments,
+      cwd: input.cwd,
+    });
+
+    let syncedSessionId: string | null = null;
+    if (
+      resolvedLinkedItemId &&
+      session.itemId !== resolvedLinkedItemId &&
+      this.deps.store.getItem(resolvedLinkedItemId)
+    ) {
+      syncedSessionId = await this.mirrorTurnToItemSession({
+        sourceSession: session,
+        itemId: resolvedLinkedItemId,
+        turnId: turn.turnId,
+        userPrompt: input.prompt,
+        attachments: input.attachments,
+        assistantText: turn.text,
+        reasoning: turn.reasoning ?? null,
+        aborted: turn.aborted,
+      });
+    }
+
+    const refreshed = this.deps.store.getSession(session.id) ?? session;
+    return {
+      session: refreshed,
+      turn,
+      syncedItemId: syncedSessionId ? resolvedLinkedItemId : null,
+      syncedSessionId,
+    };
+  }
+
+  private resolveLinkedItemId(
+    session: Session,
+    prompt: string,
+    explicitItemId?: string | null,
+  ): string | null {
+    if (explicitItemId?.trim()) {
+      return explicitItemId.trim();
+    }
+    if (session.itemId) {
+      return session.itemId;
+    }
+    const mentionMatch = /#(item_[a-zA-Z0-9_-]+)/.exec(prompt);
+    if (mentionMatch?.[1]) {
+      return mentionMatch[1];
+    }
+    return null;
+  }
+
+  private async mirrorTurnToItemSession(input: {
+    sourceSession: Session;
+    itemId: string;
+    turnId: string;
+    userPrompt: string;
+    attachments?: Array<{ path: string; mimeType?: string }>;
+    assistantText: string;
+    reasoning: string | null;
+    aborted: boolean;
+  }): Promise<string> {
+    const { session: targetSession, created } = this.deps.store.upsertPrimarySession(
+      TINA_SYSTEM_BOT_ID,
+      input.itemId,
+      {
+        harnessId: input.sourceSession.harnessId,
+        modelId: input.sourceSession.modelId,
+        thinkingLevel: input.sourceSession.thinkingLevel,
+      },
+    );
+
+    const now = new Date().toISOString();
+    if (created) {
+      await this.deps.transcripts.append(targetSession.id, {
+        id: makeId('evt'),
+        sessionId: targetSession.id,
+        timestamp: now,
+        type: 'session_header',
+        botId: targetSession.botId,
+        itemId: targetSession.itemId,
+        parentSessionId: null,
+        forkFromTurnId: null,
+      });
+    }
+
+    await this.deps.transcripts.append(targetSession.id, {
+      id: makeId('evt'),
+      sessionId: targetSession.id,
+      timestamp: now,
+      type: 'turn_user',
+      turnId: input.turnId,
+      content: input.userPrompt,
+      sourceSessionId: input.sourceSession.id,
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments }
+        : {}),
+    });
+
+    await this.deps.transcripts.append(targetSession.id, {
+      id: makeId('evt'),
+      sessionId: targetSession.id,
+      timestamp: new Date().toISOString(),
+      type: 'turn_assistant',
+      turnId: input.turnId,
+      content: input.assistantText,
+      reasoning: input.reasoning,
+      harnessId: (input.sourceSession.harnessId ?? 'mock') as HarnessId,
+      modelId: input.sourceSession.modelId ?? 'default',
+      thinkingLevel: input.sourceSession.thinkingLevel,
+      aborted: input.aborted,
+    });
+
+    this.deps.store.updateSession({
+      sessionId: targetSession.id,
+      lastActivityAt: new Date().toISOString(),
+    });
+
+    this.deps.eventBus.publish(
+      {
+        type: 'item.message_synced',
+        itemId: input.itemId,
+        sourceSessionId: input.sourceSession.id,
+        targetSessionId: targetSession.id,
+        turnId: input.turnId,
+      },
+      {
+        itemId: input.itemId,
+        sessionId: targetSession.id,
+        botId: targetSession.botId,
+      },
+    );
+
+    return targetSession.id;
+  }
 
   async dispatchSession(input: {
     botId: string;
@@ -145,6 +380,7 @@ export class ControlPlane {
   async executeTurn(input: {
     session: Session;
     prompt: string;
+    attachments?: Array<{ path: string; mimeType?: string }>;
     cwd?: string;
   }): Promise<SessionTurnResult> {
     const { session } = input;
@@ -182,6 +418,9 @@ export class ControlPlane {
       type: 'turn_user',
       turnId,
       content: input.prompt,
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments }
+        : {}),
     });
 
     const memoryBundle = await this.deps.memory.loadBundle({

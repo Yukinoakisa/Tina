@@ -127,11 +127,27 @@ export interface ForkOperation {
   title?: string;
 }
 
+export interface TranscriptToolCallSummary {
+  toolCallId: string;
+  toolName: string;
+  inputSummary?: string;
+  ok?: boolean;
+  outputSummary?: string;
+}
+
 export interface TranscriptTurnSummary {
   turnId: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp: IsoTimestamp;
+  reasoning?: string | null;
+  harnessId?: HarnessId;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  aborted?: boolean;
+  sourceSessionId?: string | null;
+  attachments?: Array<{ path: string; mimeType?: string }>;
+  toolCalls?: TranscriptToolCallSummary[];
 }
 
 export function serializeTranscriptEntry(entry: TranscriptEntry): string {
@@ -156,21 +172,52 @@ export function reconstructActiveTurns(
   entries: readonly TranscriptEntry[],
 ): TranscriptTurnSummary[] {
   const active: TranscriptTurnSummary[] = [];
+  const toolCallsByTurn = new Map<string, TranscriptToolCallSummary[]>();
 
   for (const entry of entries) {
-    if (entry.type === 'turn_user') {
+    if (entry.type === 'tool_call') {
+      const list = toolCallsByTurn.get(entry.turnId) ?? [];
+      list.push({
+        toolCallId: entry.toolCallId,
+        toolName: entry.toolName,
+        ...(entry.inputSummary !== undefined ? { inputSummary: entry.inputSummary } : {}),
+      });
+      toolCallsByTurn.set(entry.turnId, list);
+    } else if (entry.type === 'tool_result') {
+      const list = toolCallsByTurn.get(entry.turnId);
+      const match = list?.find((item) => item.toolCallId === entry.toolCallId);
+      if (match) {
+        match.ok = entry.ok;
+        if (entry.outputSummary !== undefined) {
+          match.outputSummary = entry.outputSummary;
+        }
+      }
+    } else if (entry.type === 'turn_user') {
       active.push({
         turnId: entry.turnId,
         role: 'user',
         content: entry.content,
         timestamp: entry.timestamp,
+        ...(entry.sourceSessionId !== undefined
+          ? { sourceSessionId: entry.sourceSessionId }
+          : {}),
+        ...(entry.attachments && entry.attachments.length > 0
+          ? { attachments: entry.attachments }
+          : {}),
       });
     } else if (entry.type === 'turn_assistant') {
+      const calls = toolCallsByTurn.get(entry.turnId);
       active.push({
         turnId: entry.turnId,
         role: 'assistant',
         content: entry.content,
         timestamp: entry.timestamp,
+        ...(entry.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
+        harnessId: entry.harnessId,
+        modelId: entry.modelId,
+        thinkingLevel: entry.thinkingLevel,
+        ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
+        ...(calls && calls.length > 0 ? { toolCalls: calls } : {}),
       });
     } else if (entry.type === 'rewind_marker') {
       let cutIndex = -1;
