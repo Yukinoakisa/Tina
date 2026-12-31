@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -37,6 +37,16 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
   const [collapsedBots, setCollapsedBots] = useState<Record<string, boolean>>({});
   const [pendingDeleteBot, setPendingDeleteBot] = useState<Bot | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
+
+  // Automatically expand the owning Bot in the sidebar whenever activeSessionId jumps to one of its sessions.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const active = sessions.find((s) => s.id === activeSessionId);
+    if (!active) return;
+    setCollapsedBots((prev) =>
+      prev[active.botId] ? { ...prev, [active.botId]: false } : prev,
+    );
+  }, [activeSessionId, sessions]);
 
   const handleConfirmDeleteBot = async () => {
     if (!pendingDeleteBot || deletingBot) return;

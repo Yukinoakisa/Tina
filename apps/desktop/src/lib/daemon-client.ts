@@ -284,6 +284,8 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       'item.created',
       'item.updated',
       'item.deleted',
+      'item.event_created',
+      'item.tina_wake_status',
       'item.message_synced',
       'approval.created',
       'approval.resolved',

@@ -8,6 +8,7 @@ import {
   type DaemonEventEnvelope,
   type HarnessDescriptor,
   type Item,
+  type ItemEvent,
   type Project,
   type RpcMethodMap,
   type RpcMethodName,
@@ -236,6 +237,33 @@ function createMockDaemonClient() {
           ],
         },
         timestamp: now,
+      },
+    ],
+  };
+
+  const itemEventsByItem: Record<string, ItemEvent[]> = {
+    item_wal: [
+      {
+        id: 'ievt_wal_created',
+        itemId: 'item_wal',
+        kind: 'created',
+        authorRole: 'system',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: null,
+        content: '已创建待办「SQLite WAL retention policy」',
+        metadata: null,
+        createdAt: now,
+      },
+      {
+        id: 'ievt_wal_progress',
+        itemId: 'item_wal',
+        kind: 'progress',
+        authorRole: 'tina',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: null,
+        content: 'WAL snapshots are ready. Please pick a retention window below.',
+        metadata: null,
+        createdAt: now,
       },
     ],
   };
@@ -573,6 +601,48 @@ function createMockDaemonClient() {
         }
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
+        case 'items.events': {
+          const { itemId } = params as { itemId: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            events: [...(itemEventsByItem[itemId] ?? [])],
+            approvals: approvals.filter((a) => a.itemId === itemId),
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'items.comment': {
+          const { itemId, content, attachments } = params as {
+            itemId: string;
+            content: string;
+            attachments?: Array<{ path: string; mimeType?: string }>;
+          };
+          const createdEvt: ItemEvent = {
+            id: `ievt_comment_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            itemId,
+            kind: 'owner_comment',
+            authorRole: 'owner',
+            authorBotId: null,
+            linkedSessionId: null,
+            content,
+            metadata: attachments?.length ? { attachments } : null,
+            createdAt: new Date().toISOString(),
+          };
+          itemEventsByItem[itemId] = [...(itemEventsByItem[itemId] ?? []), createdEvt];
+          emit({
+            type: 'item.event_created',
+            itemId,
+            event: createdEvt,
+          });
+          emit({
+            type: 'item.tina_wake_status',
+            itemId,
+            status: 'running',
+          });
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            event: createdEvt,
+            wakeTriggered: true,
+          } as RpcMethodMap[M]['result'];
+        }
         case 'approvals.list':
           return { approvals } as RpcMethodMap[M]['result'];
         case 'harness.scan':
@@ -1031,7 +1101,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(within(right).queryByRole('button', { name: 'Keep 7 snapshots' })).not.toBeInTheDocument();
   });
 
-  it('opens an Item in-place in the right pane with left/right bubbles and resolves Needs you via approvals.resolve', async () => {
+  it('opens an Item in-place in the right pane with event stream and resolves Needs you via approvals.resolve', async () => {
     const user = userEvent.setup();
     const { client, calls } = createMockDaemonClient();
     render(<App client={client} />);
@@ -1040,7 +1110,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await user.click(within(right).getByText('SQLite WAL retention policy'));
 
     const thread = await within(right).findByTestId('item-detail-thread');
-    expect(within(thread).getByText(/WAL snapshots are ready/i)).toBeInTheDocument();
+    expect(await within(thread).findByText(/WAL snapshots are ready/i)).toBeInTheDocument();
 
     // Needs you decision card appears ONLY inside the opened Item thread
     const card = within(thread).getByTestId('needs-you-card-appr_wal');
@@ -1065,9 +1135,9 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
   });
 
-  it('syncs messages sent from the center main chat into the active Item thread in the right pane', async () => {
+  it('sends linkedItemId from center main chat and receives real-time item.event_created updates in the right pane', async () => {
     const user = userEvent.setup();
-    const { client, calls } = createMockDaemonClient();
+    const { client, calls, emit } = createMockDaemonClient();
     render(<App client={client} />);
 
     const right = await screen.findByTestId('right-items-pane');
@@ -1093,12 +1163,26 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       );
     });
 
-    // Right pane Item thread immediately renders the synced user message & reply
-    const thread = within(right).getByTestId('item-detail-thread');
-    await waitFor(() => {
-      expect(within(thread).getByText('Apply the 7-day retention limit')).toBeInTheDocument();
-      expect(within(thread).getByText('Synced from main chat')).toBeInTheDocument();
+    // Real-time item.event_created updates the right pane timeline immediately
+    emit({
+      type: 'item.event_created',
+      itemId: 'item_wal',
+      event: {
+        id: 'ievt_live_progress',
+        itemId: 'item_wal',
+        kind: 'progress',
+        authorRole: 'tina',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: null,
+        content: '已应用 7 天 WAL 保留策略并完成校验。',
+        metadata: null,
+        createdAt: new Date().toISOString(),
+      },
     });
+    const thread = within(right).getByTestId('item-detail-thread');
+    expect(
+      await within(thread).findByText('已应用 7 天 WAL 保留策略并完成校验。'),
+    ).toBeInTheDocument();
   });
 
   it('slides out the universal Preview Split Pane for Diff, File, and URL with multi-tab switching and Esc/× closing', async () => {
@@ -1161,12 +1245,12 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
   });
 
-  it('renders structured Diff summary chips in both center chat and right Item thread and opens the live diff preview on click', async () => {
+  it('renders structured Diff summary chips in center chat and opens the live diff preview on click', async () => {
     const user = userEvent.setup();
     const { client, calls } = createMockDaemonClient();
     render(<App client={client} />);
 
-    // 1. Center chat pane structured Diff summary chip (`2 files · +61 -11`)
+    // Center chat pane structured Diff summary chip (`2 files · +61 -11`)
     const center = await screen.findByTestId('center-chat-pane');
     const centerDiffChip = await within(center).findByTestId('diff-summary-chip-turn_1');
     expect(centerDiffChip).toHaveTextContent('2 files · +61 -11');
@@ -1178,25 +1262,6 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       expect(within(preview).getByText('+2')).toBeInTheDocument();
       expect(within(preview).getByText('-1')).toBeInTheDocument();
       expect(calls.some((c) => c.method === 'preview.readDiff')).toBe(true);
-    });
-
-    // Close preview then test clicking Diff summary chip inside Right Item thread
-    await user.click(within(preview).getByRole('button', { name: 'Close preview' }));
-    await waitFor(() => {
-      expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
-    });
-
-    const right = screen.getByTestId('right-items-pane');
-    await user.click(within(right).getByText('SQLite WAL retention policy'));
-    const itemDiffChip = await within(right).findByTestId(
-      'item-diff-summary-chip-item_turn_1',
-    );
-    expect(itemDiffChip).toHaveTextContent('2 files · +61 -11');
-
-    await user.click(itemDiffChip);
-    const reopenedPreview = await screen.findByTestId('preview-split-pane');
-    await waitFor(() => {
-      expect(within(reopenedPreview).getByText('+2')).toBeInTheDocument();
     });
   });
 
@@ -1443,18 +1508,18 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
     expect(within(center).getByRole('button', { name: 'Send message' })).toBeInTheDocument();
 
-    // Right Item thread also renders session.error cleanly
+    // Right Item thread also renders silent-wake error cleanly via item.tina_wake_status
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('SQLite WAL retention policy'));
     const thread = await within(right).findByTestId('item-detail-thread');
     emit({
-      type: 'session.error',
-      sessionId: 'sess_item_wal',
-      level: 'error',
-      message: 'Item harness execution failed',
+      type: 'item.tina_wake_status',
+      itemId: 'item_wal',
+      status: 'error',
+      error: 'Item wake execution failed',
     });
     const itemErr = await within(thread).findByTestId('item-error-note');
-    expect(itemErr).toHaveTextContent('Item harness execution failed');
+    expect(itemErr).toHaveTextContent('Item wake execution failed');
   });
 
   it('groups models by Provider, dynamically adapts thinking efforts, hides thinking control for fixed models, and resolves agy resolvedModelId cleanly on send', async () => {
@@ -2050,55 +2115,41 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       '思考 · 2.1s · 445 tokens',
     );
 
-    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and single outer collapsed row by default
+    // 7. RightItemsPane comment posts owner_comment immediately, shows Tina silent-wake indicator, and displays tina_reply
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('SQLite WAL retention policy'));
-    const itemComposer = await within(right).findByLabelText('Reply in this Item');
+    const itemComposer = await within(right).findByLabelText('对这个待办留言或下达调整指令');
     fireEvent.change(itemComposer, { target: { value: 'Check wal.ts' } });
-    fireEvent.click(within(right).getByRole('button', { name: 'Send Item reply' }));
+    fireEvent.click(within(right).getByTestId('item-send-btn'));
 
     expect(await within(right).findByText('Check wal.ts')).toBeInTheDocument();
-    const itemLive = await within(right).findByTestId('item-live-streaming-turn');
-    expect(within(itemLive).getByTestId('live-status-bar')).toBeInTheDocument();
+    expect(await within(right).findByTestId('item-tina-wake-indicator')).toHaveTextContent(
+      'Tina 正在处理…',
+    );
 
     emit({
-      type: 'session.reasoning',
-      sessionId: 'sess_item_wal',
-      turnId: 'item_live_turn',
-      stepId: 'step_1',
-      text: 'Checking item details.',
+      type: 'item.event_created',
+      itemId: 'item_wal',
+      event: {
+        id: 'ievt_tina_wal_reply',
+        itemId: 'item_wal',
+        kind: 'tina_reply',
+        authorRole: 'tina',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: null,
+        content: 'Item wal.ts check complete.',
+        metadata: null,
+        createdAt: new Date().toISOString(),
+      },
     });
     emit({
-      type: 'session.tool_call',
-      sessionId: 'sess_item_wal',
-      turnId: 'item_live_turn',
-      stepId: 'step_2',
-      toolCallId: 'tc_item_1',
-      toolName: 'read_file',
-      inputSummary: 'wal.ts',
+      type: 'item.tina_wake_status',
+      itemId: 'item_wal',
+      status: 'idle',
     });
     await waitFor(() => {
-      // Single outer collapsed bar in Item thread too (never auto-expanded)
-      expect(within(itemLive).getByTestId('turn-timeline-toggle')).toHaveTextContent(
-        /正在执行\s*read_file\s*·\s*2 步/,
-      );
-      expect(within(itemLive).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
-    });
-
-    resolveItemDispatch?.(undefined);
-    emit({
-      type: 'session.turn_completed',
-      sessionId: 'sess_item_wal',
-      turnId: 'item_live_turn',
-      thinkingDurationMs: 1200,
-    });
-    await waitFor(() => {
-      expect(within(right).getByText('Item tool run complete.')).toBeInTheDocument();
-      expect(within(right).getByTestId('turn-timeline-toggle')).toHaveTextContent(
-        '过程记录 · 2 步（思考 1 次 · 工具 1 次）',
-      );
-      // Since user never clicked open, stays collapsed after completion too!
-      expect(within(right).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+      expect(within(right).getByText('Item wal.ts check complete.')).toBeInTheDocument();
+      expect(within(right).queryByTestId('item-tina-wake-indicator')).not.toBeInTheDocument();
     });
   });
 });

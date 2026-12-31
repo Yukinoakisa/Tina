@@ -1,27 +1,122 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowUp,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   FileCode2,
-  GitCompareArrows,
-  Globe,
+  Image as ImageIcon,
+  Paperclip,
   Plus,
-  Square,
+  Upload,
+  X,
 } from 'lucide-react';
-import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@tina/core';
-import { extractPreviewChips } from '../lib/content-parser.js';
-import { useImeGuard } from '../lib/ime-guard.js';
-import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
-import { MarkdownContent } from './MarkdownContent.js';
-import { QueuedMessagesCard } from './QueuedMessagesCard.js';
 import {
-  LiveTurnActivity,
-  PersistedTurnActivity,
-} from './TurnActivityStream.js';
+  TINA_SYSTEM_BOT_ID,
+  type Approval,
+  type Item,
+  type ItemEvent,
+  type ItemStatus,
+} from '@tina/core';
+import { useImeGuard } from '../lib/ime-guard.js';
+import { useTinaStore } from '../store/useTinaStore.js';
+import { MarkdownContent } from './MarkdownContent.js';
+
+interface ItemComposerAttachment {
+  name: string;
+  path: string;
+  kind: 'image' | 'file';
+  size?: number;
+  mimeType?: string;
+}
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|heic)$/i;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_MB_LABEL = '20 MB';
+
+function classifyFile(name: string, mimeType?: string): 'image' | 'file' {
+  if (mimeType?.startsWith('image/')) return 'image';
+  return IMAGE_EXT_RE.test(name) ? 'image' : 'file';
+}
+
+function isAbsoluteLocalPath(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    /^[a-zA-Z]:[\\/]/.test(value) ||
+    value.startsWith('\\\\')
+  );
+}
+
+function extractLocalFilePath(file: File): string | null {
+  const fromBridge = window.tina?.getPathForFile?.(file);
+  if (fromBridge && isAbsoluteLocalPath(fromBridge.trim())) {
+    return fromBridge.trim();
+  }
+  const legacyPath = (file as File & { path?: unknown }).path;
+  if (typeof legacyPath === 'string' && isAbsoluteLocalPath(legacyPath.trim())) {
+    return legacyPath.trim();
+  }
+  return null;
+}
+
+function hasDraggedFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  return Array.from(dt.types ?? []).includes('Files');
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function formatEventTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function extractEventAttachments(
+  event: ItemEvent,
+): Array<{ path: string; mimeType?: string }> {
+  const raw = event.metadata?.['attachments'];
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ path: string; mimeType?: string }> = [];
+  for (const entry of raw) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      typeof (entry as { path?: unknown }).path === 'string'
+    ) {
+      const p = (entry as { path: string }).path.trim();
+      const mimeType =
+        typeof (entry as { mimeType?: unknown }).mimeType === 'string'
+          ? (entry as { mimeType: string }).mimeType
+          : undefined;
+      if (p) out.push({ path: p, ...(mimeType ? { mimeType } : {}) });
+    }
+  }
+  return out;
+}
 
 function statusBadge(status: ItemStatus): { label: string; className: string } {
   switch (status) {
@@ -59,23 +154,24 @@ function statusBadge(status: ItemStatus): { label: string; className: string } {
 }
 
 /**
- * Pure right-hand Items Pane (NO fixed Diff tab!).
+ * Pure right-hand Items Pane: Event Stream & Owner Decision/Comment Board.
  * - List view: Project filter + New Item + grouped Needs you / In progress / Waiting / Done.
- * - Detail view: Clicking an Item opens its dedicated left/right bubble thread in-place,
- *   showing Item-scoped `Needs you` decision cards wired directly to `approvals.resolve`.
+ * - Detail view: Chronological `item_events` timeline (lightweight system lines,
+ *   right-aligned owner comments, left-aligned Tina/Bot Markdown cards with one-click
+ *   jump capsules to specialist work sessions, plus Item-scoped `Needs you` decision cards).
+ * - Bottom composer invokes `items.comment` to write `owner_comment` immediately and
+ *   silently wake Tina (works even when the Item is `done`).
  */
 export function RightItemsPane() {
   const {
     theme,
     projects,
+    bots,
+    sessions,
     items,
     approvals,
-    sessions,
-    turnsBySessionId,
-    streamingBySessionId,
-    queueBySessionId,
-    pendingItemByItemId,
-    liveSessionIdByItemId,
+    itemEventsByItemId,
+    itemWakeStatusByItemId,
     itemErrorsByItemId,
     selectedItemId,
     selectedItem,
@@ -83,22 +179,41 @@ export function RightItemsPane() {
     projectFilterId,
     setProjectFilterId,
     createItem,
-    sendItemMessage,
-    stopSession,
-    removeQueuedMessage,
-    interruptNowQueuedMessage,
+    commentOnItem,
+    openBotSession,
     resolveApproval,
     openPreview,
+    notify,
   } = useTinaStore();
 
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [creatingItem, setCreatingItem] = useState(false);
   const [newItemTitle, setNewItemTitle] = useState('');
   const [itemDraft, setItemDraft] = useState('');
+  const [attachments, setAttachments] = useState<ItemComposerAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+
   const itemThreadRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
   const itemComposerIme = useImeGuard();
   const newItemIme = useImeGuard();
+
+  const botNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bot of bots) {
+      map.set(bot.id, bot.name);
+    }
+    return map;
+  }, [bots]);
+
+  const sessionById = useMemo(() => {
+    const map = new Map<string, (typeof sessions)[number]>();
+    for (const s of sessions) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [sessions]);
 
   const filteredItems = useMemo(() => {
     if (!projectFilterId) return items;
@@ -125,78 +240,226 @@ export function RightItemsPane() {
     return { needsYou, inProgress, waiting, done };
   }, [filteredItems]);
 
-  const activeItemSession = useMemo(() => {
-    if (!selectedItemId) return null;
-    return (
-      sessions.find(
-        (s) =>
-          s.itemId === selectedItemId &&
-          s.kind === 'item_primary' &&
-          s.botId === TINA_SYSTEM_BOT_ID,
-      ) ??
-      sessions.find((s) => s.itemId === selectedItemId) ??
-      null
-    );
-  }, [selectedItemId, sessions]);
-
-  const effectiveItemSessionId =
-    activeItemSession?.id ??
-    (selectedItemId ? liveSessionIdByItemId[selectedItemId] ?? null : null);
-
-  const activeItemTurns = effectiveItemSessionId
-    ? turnsBySessionId[effectiveItemSessionId] ?? []
+  const activeItemEvents = selectedItemId
+    ? itemEventsByItemId[selectedItemId] ?? []
     : [];
-  const pendingItemTurn = selectedItemId ? pendingItemByItemId[selectedItemId] : undefined;
-  const rawItemStreaming = effectiveItemSessionId
-    ? streamingBySessionId[effectiveItemSessionId]
+  const activeWakeState = selectedItemId
+    ? itemWakeStatusByItemId[selectedItemId]
     : undefined;
-  const activeItemStreaming: StreamingBuffer | undefined =
-    rawItemStreaming?.active
-      ? rawItemStreaming
-      : pendingItemTurn
-        ? {
-            turnId: `pending_item_${pendingItemTurn.startedAt}`,
-            startedAt: pendingItemTurn.startedAt,
-            phase: 'starting',
-            text: '',
-            reasoning: '',
-            toolCalls: [],
-            steps: [],
-            active: true,
-          }
-        : undefined;
-  const showOptimisticItemPrompt =
-    Boolean(pendingItemTurn) &&
-    !activeItemTurns.some(
-      (t) => t.role === 'user' && t.content === pendingItemTurn?.prompt,
-    );
-  const activeItemError = selectedItemId ? itemErrorsByItemId[selectedItemId] : undefined;
-  const activeItemQueue = effectiveItemSessionId
-    ? queueBySessionId[effectiveItemSessionId] ?? []
-    : [];
-  const isItemStreaming =
-    Boolean(activeItemStreaming?.active) ||
-    activeItemSession?.status === 'streaming';
+  const isTinaWaking = activeWakeState?.status === 'running';
+  const activeItemError = selectedItemId
+    ? itemErrorsByItemId[selectedItemId]
+    : undefined;
   const hasItemDraft = itemDraft.trim().length > 0;
 
   useEffect(() => {
     const el = itemThreadRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [
-    activeItemTurns.length,
-    showOptimisticItemPrompt,
-    activeItemStreaming?.active,
-    activeItemStreaming?.text,
-    activeItemStreaming?.reasoning,
-    activeItemStreaming?.toolCalls.length,
-    activeItemStreaming?.steps.length,
-  ]);
+  }, [activeItemEvents.length, isTinaWaking]);
+
+  // Clear pending attachments when switching between Items
+  useEffect(() => {
+    setAttachments([]);
+    setIsDraggingFiles(false);
+    dragDepthRef.current = 0;
+  }, [selectedItemId]);
 
   const activeItemApprovals = useMemo(() => {
     if (!selectedItemId) return [];
     return approvals.filter((a) => a.itemId === selectedItemId);
   }, [approvals, selectedItemId]);
+
+  const resolveBotNameForEvent = (event: ItemEvent): string => {
+    if (event.authorBotId && botNameById.has(event.authorBotId)) {
+      return botNameById.get(event.authorBotId)!;
+    }
+    if (event.linkedSessionId) {
+      const sess = sessionById.get(event.linkedSessionId);
+      if (sess && botNameById.has(sess.botId)) {
+        return botNameById.get(sess.botId)!;
+      }
+    }
+    const metaBotName = event.metadata?.['botName'];
+    if (typeof metaBotName === 'string' && metaBotName.trim()) {
+      return metaBotName.trim();
+    }
+    if (event.authorRole === 'tina' || event.authorBotId === TINA_SYSTEM_BOT_ID) {
+      return 'Tina';
+    }
+    return '子 Bot';
+  };
+
+  const appendAttachments = (incoming: ItemComposerAttachment[]) => {
+    if (incoming.length === 0) return;
+    const accepted: ItemComposerAttachment[] = [];
+    for (const item of incoming) {
+      if (!item.path || !isAbsoluteLocalPath(item.path)) {
+        notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+        continue;
+      }
+      if (typeof item.size === 'number' && item.size > MAX_ATTACHMENT_BYTES) {
+        notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${item.name}`, 'warning');
+        continue;
+      }
+      accepted.push(item);
+    }
+    if (accepted.length === 0) return;
+    setAttachments((prev) => {
+      const next = [...prev];
+      for (const item of accepted) {
+        if (!next.some((existing) => existing.path === item.path)) {
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handlePickFilesClick = async () => {
+    if (window.tina?.pickFiles) {
+      try {
+        const picked = await window.tina.pickFiles();
+        if (picked && picked.length > 0) {
+          appendAttachments(
+            picked.map((f) => ({
+              name: f.name,
+              path: f.path,
+              kind: f.kind,
+              size: f.size,
+              mimeType: f.mimeType,
+            })),
+          );
+        }
+      } catch {
+        // Ignore dialog cancellation / IPC errors.
+      }
+      return;
+    }
+    notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+
+    const droppedFiles = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (droppedFiles.length === 0) return;
+
+    const mapped: ItemComposerAttachment[] = [];
+    for (const file of droppedFiles) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${file.name}`, 'warning');
+        continue;
+      }
+      const filePath = extractLocalFilePath(file);
+      if (!filePath) {
+        notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+        continue;
+      }
+      mapped.push({
+        name: file.name || filePath.split('/').pop() || filePath,
+        path: filePath,
+        kind: classifyFile(file.name, file.type || undefined),
+        size: file.size,
+        ...(file.type ? { mimeType: file.type } : {}),
+      });
+    }
+    appendAttachments(mapped);
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboardData = e.clipboardData;
+    if (!clipboardData) return;
+
+    const imageFiles: File[] = [];
+    if (clipboardData.items) {
+      for (const item of Array.from(clipboardData.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0 && clipboardData.files) {
+      for (const file of Array.from(clipboardData.files)) {
+        if (file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name)) {
+          imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0) return;
+
+    const pastedText = clipboardData.getData('text/plain');
+    if (!pastedText) {
+      e.preventDefault();
+    }
+
+    void (async () => {
+      for (const file of imageFiles) {
+        const fallbackName = file.name || `pasted-image-${Date.now()}.png`;
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          notify(`文件超过 ${MAX_ATTACHMENT_MB_LABEL} 上限，无法附加：${fallbackName}`, 'warning');
+          continue;
+        }
+        const mimeType = file.type || 'image/png';
+        if (window.tina?.saveClipboardImage) {
+          try {
+            const dataBase64 = await readFileAsBase64(file);
+            const saved = await window.tina.saveClipboardImage({
+              dataBase64,
+              mimeType,
+              fileName: fallbackName,
+            });
+            if (saved) {
+              appendAttachments([saved]);
+              continue;
+            }
+          } catch {
+            // Fall back to direct local path check below.
+          }
+        }
+        const resolvedPath = extractLocalFilePath(file);
+        if (!resolvedPath) {
+          notify('仅桌面端支持本地文件路径附加与预览，请在 Tina 桌面应用中使用此功能', 'warning');
+          continue;
+        }
+        appendAttachments([
+          {
+            name: fallbackName,
+            path: resolvedPath,
+            kind: 'image',
+            size: file.size,
+            mimeType,
+          },
+        ]);
+      }
+    })();
+  };
 
   const handleCreateItem = async () => {
     const title = newItemTitle.trim();
@@ -209,18 +472,27 @@ export function RightItemsPane() {
     setCreatingItem(false);
   };
 
-  const handleSendItemMessage = async () => {
+  const handleSendItemComment = async () => {
     if (!selectedItem) return;
     const text = itemDraft.trim();
     if (!text) return;
+    const outgoingAttachments = attachments.map((a) => ({
+      path: a.path,
+      ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+    }));
     setItemDraft('');
-    await sendItemMessage(selectedItem.id, text);
+    setAttachments([]);
+    await commentOnItem(
+      selectedItem.id,
+      text,
+      outgoingAttachments.length > 0 ? outgoingAttachments : undefined,
+    );
   };
 
   const handleItemKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (itemComposerIme.shouldSubmitOnEnter(e)) {
       e.preventDefault();
-      void handleSendItemMessage();
+      void handleSendItemComment();
     }
   };
 
@@ -237,7 +509,7 @@ export function RightItemsPane() {
   };
 
   // =========================================================================
-  // In-Place Item Detail Conversation View
+  // In-Place Item Event Stream & Comment Board View
   // =========================================================================
   if (selectedItem) {
     const badge = statusBadge(selectedItem.status);
@@ -245,8 +517,19 @@ export function RightItemsPane() {
     return (
       <aside
         data-testid="right-items-pane"
-        className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-right text-ink"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-right text-ink"
       >
+        {isDraggingFiles && (
+          <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed border-accent bg-[var(--bg-right)]/90 text-accent backdrop-blur-[2px]">
+            <Upload size={20} strokeWidth={1.6} />
+            <span className="text-[12.5px] font-medium">松开以附加文件到待办批示</span>
+          </div>
+        )}
+
         <header className="flex h-[var(--titlebar-h)] min-w-0 shrink-0 items-center justify-between gap-2 px-3.5">
           <button
             type="button"
@@ -276,208 +559,176 @@ export function RightItemsPane() {
         </div>
         <div className="tina-inset-divider" />
 
-        {/* Left / Right Conversation Bubbles + Item-Scoped Needs You Decision Cards */}
+        {/* Chronological Item Event Stream + Needs You Decision Cards */}
         <div
           ref={itemThreadRef}
           data-testid="item-detail-thread"
-          className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter px-3.5 py-3 space-y-3 select-text"
+          className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden tina-scroll-gutter px-3.5 py-3 space-y-2.5 select-text"
         >
-          {activeItemTurns.length === 0 &&
-            !showOptimisticItemPrompt &&
+          {activeItemEvents.length === 0 &&
             activeItemApprovals.length === 0 &&
             !activeItemError &&
-            !activeItemStreaming?.active && (
-            <div className="rounded-md bg-[var(--bg-bubble-ai)] p-3 text-[12.5px] text-ink-secondary shadow-[var(--shadow-card)]">
-              Dedicated thread for this Item. Messages sent here or linked from the main conversation appear below.
-            </div>
-          )}
+            !isTinaWaking && (
+              <div className="rounded-md bg-[var(--bg-bubble-ai)] p-3 text-[12.5px] leading-relaxed text-ink-secondary shadow-[var(--shadow-card)]">
+                该待办暂无事件记录。在下方留言或下达调整指令，将由 Tina 接手处理。
+              </div>
+            )}
 
-          {activeItemTurns.map((turn, idx) => {
-            if (turn.role === 'system') {
-              const isError = turn.level === 'error';
+          {activeItemEvents.map((event) => {
+            const timeLabel = formatEventTime(event.createdAt);
+
+            // 1. Minimal lightweight system lines for `created`, `status_changed`, `approval_created`, `approval_resolved`
+            if (
+              event.kind === 'created' ||
+              event.kind === 'status_changed' ||
+              event.kind === 'approval_created' ||
+              event.kind === 'approval_resolved'
+            ) {
+              const isResolved = event.kind === 'approval_resolved';
               return (
                 <div
-                  key={`${turn.turnId}-system-${idx}`}
-                  role={isError ? 'alert' : 'status'}
-                  data-testid={isError ? 'item-error-note' : 'item-system-note'}
-                  data-level={turn.level ?? 'info'}
-                  className={`flex items-start gap-2 rounded-md border-l-2 px-3 py-2 text-[12px] leading-relaxed ${
-                    isError
-                      ? 'border-danger bg-[var(--status-error-soft)] text-danger'
-                      : 'border-accent bg-[var(--bg-surface-soft)] text-ink-secondary'
-                  }`}
+                  key={event.id}
+                  data-testid={`item-event-${event.id}`}
+                  data-event-kind={event.kind}
+                  className="flex items-start gap-2 px-1 py-0.5 text-[11.5px] leading-relaxed text-ink-muted"
                 >
-                  <AlertCircle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="text-[11px] font-semibold tracking-tight">
-                      {isError ? 'Execution error' : 'System notice'}
-                    </div>
-                    <p className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed">
-                      {turn.content}
-                    </p>
+                  {isResolved ? (
+                    <CheckCircle2
+                      size={13}
+                      strokeWidth={1.75}
+                      className="mt-0.5 shrink-0 text-done"
+                    />
+                  ) : (
+                    <span className="mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--border-strong)]" />
+                  )}
+                  <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                    <span className={isResolved ? 'text-ink-secondary' : ''}>
+                      {event.content}
+                    </span>
+                    {timeLabel && (
+                      <span className="ml-1.5 text-[10.5px] text-ink-muted/75 tabular-nums">
+                        {timeLabel}
+                      </span>
+                    )}
                   </div>
                 </div>
               );
             }
 
-            const isUser = turn.role === 'user';
-            const chips = extractPreviewChips({
-              content: turn.content,
-              sessionId: activeItemSession?.id ?? selectedItem.id,
-              turnId: turn.turnId,
-              worktreePath: activeItemSession?.worktreePath,
-              commitSha: turn.commitSha,
-              diffSummary: turn.diffSummary,
-            });
+            // 2. Owner comment: right-aligned soft bubble + clickable attachments
+            if (event.kind === 'owner_comment') {
+              const eventAttachments = extractEventAttachments(event);
+              return (
+                <div
+                  key={event.id}
+                  data-testid={`item-event-${event.id}`}
+                  data-event-kind="owner_comment"
+                  className="flex w-full min-w-0 max-w-full flex-col items-end gap-1"
+                >
+                  <div
+                    data-role="owner"
+                    className="max-w-[88%] min-w-0 rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                  >
+                    {event.content}
+                  </div>
+                  {eventAttachments.length > 0 && (
+                    <div className="flex max-w-[88%] flex-wrap justify-end gap-1">
+                      {eventAttachments.map((att) => {
+                        const fileName = att.path.split('/').pop() || att.path;
+                        const isImg = classifyFile(fileName, att.mimeType) === 'image';
+                        return (
+                          <button
+                            key={att.path}
+                            type="button"
+                            onClick={() =>
+                              openPreview({
+                                kind: 'file',
+                                path: att.path,
+                                mimeType: att.mimeType,
+                                title: fileName,
+                              })
+                            }
+                            className="inline-flex max-w-full items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+                          >
+                            {isImg ? (
+                              <ImageIcon size={11} strokeWidth={1.5} className="shrink-0" />
+                            ) : (
+                              <FileCode2 size={11} strokeWidth={1.5} className="shrink-0" />
+                            )}
+                            <span className="max-w-[160px] truncate">{fileName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {timeLabel && (
+                    <span className="px-1 text-[10px] text-ink-muted tabular-nums">
+                      {timeLabel}
+                    </span>
+                  )}
+                </div>
+              );
+            }
+
+            // 3. Left-aligned Tina / Bot event cards (`tina_reply`, `progress`, `deliverable`, `dispatched`)
+            const botName = resolveBotNameForEvent(event);
+            const isDeliverable = event.kind === 'deliverable';
+            const isDispatched = event.kind === 'dispatched';
+            const kindTag =
+              event.kind === 'tina_reply'
+                ? 'Tina'
+                : event.kind === 'deliverable'
+                  ? `交付物 · ${botName}`
+                  : event.kind === 'dispatched'
+                    ? `派发 · ${botName}`
+                    : `进展 · ${botName}`;
 
             return (
               <div
-                key={`${turn.turnId}-${turn.role}-${idx}`}
-                className={`flex w-full min-w-0 max-w-full flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}`}
+                key={event.id}
+                data-testid={`item-event-${event.id}`}
+                data-event-kind={event.kind}
+                className="flex w-full min-w-0 max-w-full flex-col items-start gap-1"
               >
-                {turn.sourceSessionId && isUser && (
-                  <span className="px-1 text-[10.5px] text-ink-muted">
-                    Synced from main chat
-                  </span>
-                )}
-                {!isUser && (
-                  <div className="w-full min-w-0 max-w-[92%]">
-                    <PersistedTurnActivity
-                      sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
-                      turnId={turn.turnId}
-                      turnKey={`item-${turn.turnId}`}
-                      steps={turn.steps}
-                      reasoning={turn.reasoning}
-                      thinkingTokens={turn.thinkingTokens}
-                      thinkingDurationMs={turn.thinkingDurationMs}
-                      toolCalls={turn.toolCalls}
-                      timestamp={turn.timestamp}
-                      aborted={turn.aborted}
-                      interrupted={turn.interrupted}
-                      compact
-                    />
-                  </div>
-                )}
-                {!isUser && (turn.interrupted || turn.aborted) && (
-                  <span
-                    className={`px-1 text-[10.5px] ${
-                      turn.interrupted ? 'text-ink-muted' : 'text-danger'
-                    }`}
-                  >
-                    {turn.interrupted ? '已中断' : 'Stopped'}
-                  </span>
-                )}
-                {turn.content && (
-                  <div
-                    data-role={turn.role}
-                    className={
-                      isUser
-                        ? 'max-w-[88%] min-w-0 rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]'
-                        : 'w-full max-w-[92%] min-w-0 overflow-hidden rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-ink shadow-[var(--shadow-card)]'
-                    }
-                  >
-                    {isUser ? (
-                      turn.content
-                    ) : (
-                      <MarkdownContent
-                        content={turn.content}
-                        theme={theme}
-                        sessionId={effectiveItemSessionId ?? undefined}
-                        compact
-                      />
-                    )}
-                  </div>
-                )}
+                <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-ink-muted">
+                  <span className="font-medium text-ink-secondary">{kindTag}</span>
+                  {timeLabel && <span className="tabular-nums">{timeLabel}</span>}
+                </div>
 
-                {chips.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {chips.map((chip) => (
+                <div
+                  data-role={event.authorRole}
+                  className={`w-full max-w-[94%] min-w-0 overflow-hidden rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-ink shadow-[var(--shadow-card)] ${
+                    isDeliverable ? 'border-l-2 border-accent' : ''
+                  }`}
+                >
+                  <MarkdownContent
+                    content={event.content}
+                    theme={theme}
+                    sessionId={event.linkedSessionId ?? undefined}
+                    compact
+                  />
+
+                  {event.linkedSessionId && (
+                    <div className="mt-2 flex items-center pt-1">
                       <button
-                        key={chip.id}
                         type="button"
-                        data-testid={
-                          chip.diffStats ? `item-diff-summary-chip-${turn.turnId}` : undefined
-                        }
-                        onClick={() => openPreview(chip.target, chip.inlinePatch)}
-                        className="inline-flex items-center gap-1.5 rounded-sm bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-[var(--shadow-card)] hover:text-ink"
+                        data-testid={`jump-bot-session-${event.linkedSessionId}`}
+                        onClick={() => void openBotSession(event.linkedSessionId!)}
+                        className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                       >
-                        {chip.target.kind === 'diff' ? (
-                          <GitCompareArrows size={12} strokeWidth={1.5} className="text-accent" />
-                        ) : chip.target.kind === 'file' ? (
-                          <FileCode2 size={12} strokeWidth={1.5} />
-                        ) : (
-                          <Globe size={12} strokeWidth={1.5} />
-                        )}
-                        <span
-                          className={`max-w-[180px] truncate ${
-                            chip.diffStats ? 'font-mono tabular-nums text-ink' : ''
-                          }`}
-                        >
-                          {chip.label}
+                        <span className="truncate">
+                          {isDispatched
+                            ? `查看 ${botName} 工作会话`
+                            : `前往 ${botName} 工作会话`}
                         </span>
+                        <ArrowUpRight size={12} strokeWidth={1.75} className="shrink-0" />
                       </button>
-                    ))}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}
-
-          {showOptimisticItemPrompt && pendingItemTurn && (
-            <div className="flex w-full min-w-0 max-w-full flex-col items-end gap-1">
-              <div
-                data-role="user"
-                className="max-w-[88%] min-w-0 rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
-              >
-                {pendingItemTurn.prompt}
-              </div>
-            </div>
-          )}
-
-          {activeItemStreaming?.active && (
-            <div
-              data-testid="item-live-streaming-turn"
-              className="flex w-full min-w-0 max-w-full flex-col items-start gap-1.5"
-            >
-              <div className="w-full min-w-0 max-w-[92%]">
-                <LiveTurnActivity
-                  sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
-                  streaming={activeItemStreaming}
-                  compact
-                />
-              </div>
-              {activeItemStreaming.text && (
-                <div className="w-full max-w-[92%] min-w-0 overflow-hidden rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-ink shadow-[var(--shadow-card)]">
-                  <MarkdownContent
-                    content={activeItemStreaming.text}
-                    isAnimating
-                    theme={theme}
-                    sessionId={effectiveItemSessionId ?? undefined}
-                    compact
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeItemError && (
-            <div
-              role="alert"
-              data-testid="item-error-note"
-              data-level="error"
-              className="flex items-start gap-2 rounded-md border-l-2 border-danger bg-[var(--status-error-soft)] px-3 py-2 text-[12px] leading-relaxed text-danger"
-            >
-              <AlertCircle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="text-[11px] font-semibold tracking-tight">
-                  Execution error
-                </div>
-                <p className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed">
-                  {activeItemError}
-                </p>
-              </div>
-            </div>
-          )}
 
           {/* Needs you decision cards render EXCLUSIVELY inside the opened Item thread */}
           {activeItemApprovals.map((approval) => {
@@ -545,80 +796,105 @@ export function RightItemsPane() {
               </div>
             );
           })}
+
+          {/* Calm silent-wake status indicator while Tina processes the comment/decision */}
+          {isTinaWaking && (
+            <div
+              data-testid="item-tina-wake-indicator"
+              className="flex items-center gap-2 px-1.5 py-1 text-[12px] text-ink-muted"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-running" />
+              <span>Tina 正在处理…</span>
+            </div>
+          )}
+
+          {activeItemError && (
+            <div
+              role="alert"
+              data-testid="item-error-note"
+              data-level="error"
+              className="flex items-start gap-2 rounded-md border-l-2 border-danger bg-[var(--status-error-soft)] px-3 py-2 text-[12px] leading-relaxed text-danger"
+            >
+              <AlertCircle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-[11px] font-semibold tracking-tight">
+                  处理异常
+                </div>
+                <p className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed">
+                  {activeItemError}
+                </p>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Dedicated compact Item composer with consistent queue card & stop/queue controls */}
+        {/* Bottom Item comment / instruction composer (always available, even for `done` Items) */}
         <div className="shrink-0 min-w-0 p-3 space-y-1.5">
-          {effectiveItemSessionId && (
-            <QueuedMessagesCard
-              compact
-              testIdPrefix="item-queued-messages"
-              queue={activeItemQueue}
-              onInterruptNow={(queueId) =>
-                void interruptNowQueuedMessage(effectiveItemSessionId, queueId)
-              }
-              onRemove={(queueId) =>
-                void removeQueuedMessage(effectiveItemSessionId, queueId)
-              }
-            />
+          {attachments.length > 0 && (
+            <div
+              data-testid="item-composer-attachments"
+              className="flex flex-wrap gap-1 px-0.5"
+            >
+              {attachments.map((att) => (
+                <span
+                  key={att.path}
+                  className="inline-flex max-w-full items-center gap-1 rounded-sm bg-surface px-2 py-0.5 text-[11px] text-ink-secondary shadow-[var(--shadow-card)]"
+                >
+                  {att.kind === 'image' ? (
+                    <ImageIcon size={11} strokeWidth={1.5} className="shrink-0" />
+                  ) : (
+                    <FileCode2 size={11} strokeWidth={1.5} className="shrink-0" />
+                  )}
+                  <span className="max-w-[140px] truncate">{att.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${att.name}`}
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((a) => a.path !== att.path))
+                    }
+                    className="ml-0.5 rounded-xs text-ink-muted hover:text-ink"
+                  >
+                    <X size={11} strokeWidth={1.75} />
+                  </button>
+                </span>
+              ))}
+            </div>
           )}
+
           <div className="flex items-end gap-1.5 rounded-[11px] bg-surface p-2 shadow-[var(--shadow-card)]">
+            <button
+              type="button"
+              data-testid="item-attach-btn"
+              onClick={() => void handlePickFilesClick()}
+              title="附加文件"
+              aria-label="附加文件"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+            >
+              <Paperclip size={14} strokeWidth={1.6} />
+            </button>
             <textarea
               value={itemDraft}
               onChange={(e) => setItemDraft(e.target.value)}
               onKeyDown={handleItemKeyDown}
+              onPaste={handlePaste}
               onCompositionStart={itemComposerIme.onCompositionStart}
               onCompositionEnd={itemComposerIme.onCompositionEnd}
-              rows={1}
-              placeholder={
-                isItemStreaming
-                  ? '生成中可继续输入，按 Enter 排队...'
-                  : 'Reply in this Item...'
-              }
-              aria-label="Reply in this Item"
-              className="max-h-28 flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none"
+              rows={2}
+              placeholder="对这个待办留言或下达调整指令，将由 Tina 接手处理…"
+              aria-label="对这个待办留言或下达调整指令"
+              className="max-h-28 flex-1 resize-none overflow-hidden bg-transparent px-1 py-0.5 text-[12.5px] leading-snug text-ink placeholder:text-ink-muted focus:outline-none"
             />
-            {isItemStreaming && effectiveItemSessionId ? (
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  data-testid="item-stop-generation-btn"
-                  onClick={() => void stopSession(effectiveItemSessionId)}
-                  aria-label="Stop Item generation"
-                  title="停止生成"
-                  className={`flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors ${
-                    hasItemDraft
-                      ? 'bg-[var(--bg-surface-soft)] text-ink hover:bg-[var(--status-error-soft)] hover:text-danger'
-                      : 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
-                  }`}
-                >
-                  <Square size={10} strokeWidth={2} className="fill-current" />
-                </button>
-                {hasItemDraft && (
-                  <button
-                    type="button"
-                    data-testid="item-queue-send-btn"
-                    onClick={() => void handleSendItemMessage()}
-                    aria-label="Queue Item reply"
-                    title="排队发送 (Enter)"
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90"
-                  >
-                    <ArrowUp size={14} strokeWidth={1.75} />
-                  </button>
-                )}
-              </div>
-            ) : (
-              <button
-                type="button"
-                data-testid="item-send-btn"
-                onClick={() => void handleSendItemMessage()}
-                disabled={!hasItemDraft}
-                aria-label="Send Item reply"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30"
-              >
-                <ArrowUp size={14} strokeWidth={1.75} />
-              </button>
-            )}
+            <button
+              type="button"
+              data-testid="item-send-btn"
+              onClick={() => void handleSendItemComment()}
+              disabled={!hasItemDraft}
+              aria-label="发送待办批示"
+              title="发送给 Tina 处理 (Enter)"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"
+            >
+              <ArrowUp size={14} strokeWidth={1.75} />
+            </button>
           </div>
         </div>
       </aside>

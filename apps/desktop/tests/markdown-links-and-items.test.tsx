@@ -6,6 +6,7 @@ import {
   type Bot,
   type HarnessDescriptor,
   type Item,
+  type ItemEvent,
   type PreviewFileResult,
   type RpcMethodMap,
   type RpcMethodName,
@@ -167,12 +168,20 @@ function createMarkdownRoutingMockClient() {
         timestamp: now,
       },
     ],
-    sess_md_item: [
+  };
+
+  const itemEventsByItem: Record<string, ItemEvent[]> = {
+    item_md_1: [
       {
-        turnId: 'turn_item_md',
-        role: 'assistant',
+        id: 'ievt_md_1',
+        itemId: 'item_md_1',
+        kind: 'deliverable',
+        authorRole: 'tina',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: 'sess_md_item',
         content: itemMarkdown,
-        timestamp: now,
+        metadata: null,
+        createdAt: now,
       },
     ],
   };
@@ -211,6 +220,14 @@ function createMarkdownRoutingMockClient() {
         }
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
+        case 'items.events': {
+          const { itemId } = params as { itemId: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            events: [...(itemEventsByItem[itemId] ?? [])],
+            approvals: [],
+          } as RpcMethodMap[M]['result'];
+        }
         case 'approvals.list':
           return { approvals: [] } as RpcMethodMap[M]['result'];
         case 'harness.scan':
@@ -338,7 +355,7 @@ describe('Third-pane Markdown rendering, unified link routing, and HTML preview'
     });
     expect(heading).toBeInTheDocument();
     // Verify Markdown bubble stays strictly width-constrained and renders Markdown elements
-    const assistantBubble = heading.closest('[data-role="assistant"]') as HTMLElement;
+    const assistantBubble = heading.closest('[data-role="tina"]') as HTMLElement;
     expect(assistantBubble).toHaveClass('min-w-0', 'overflow-hidden');
     expect(within(assistantBubble).getByText('Hello World 页面')).toBeInTheDocument();
     expect(within(assistantBubble).getByText('index.html').tagName.toLowerCase()).toBe('code');

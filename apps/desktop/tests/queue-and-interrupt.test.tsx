@@ -295,6 +295,32 @@ function createQueueMockClient() {
           return { stopped: true, workerIds: ['wrk_1'] } as RpcMethodMap[M]['result'];
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
+        case 'items.events': {
+          const { itemId } = params as { itemId: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            events: [],
+            approvals: [],
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'items.comment': {
+          const { itemId, content } = params as { itemId: string; content: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            event: {
+              id: `ievt_${Date.now()}`,
+              itemId,
+              kind: 'owner_comment',
+              authorRole: 'owner',
+              authorBotId: null,
+              linkedSessionId: null,
+              content,
+              metadata: null,
+              createdAt: now,
+            },
+            wakeTriggered: true,
+          } as RpcMethodMap[M]['result'];
+        }
         case 'approvals.list':
           return { approvals: [] } as RpcMethodMap[M]['result'];
         case 'harness.scan':
@@ -430,43 +456,35 @@ describe('Default queueing, queue card UI, and interrupt-now interactions (Cente
     });
   });
 
-  it('provides consistent queueing, Stop + Queue Send coexistence, and queue card actions inside RightItemsPane', async () => {
+  it('keeps RightItemsPane as a clean comment & silent-wake board without pseudo-session stop/queue controls', async () => {
     const user = userEvent.setup();
     const { client, calls } = createQueueMockClient();
     render(<App client={client} />);
 
-    // Open Item detail thread (sess_q_item is already streaming)
+    // Open Item detail view
     const itemCard = await screen.findByText('Queue Item Task');
     await user.click(itemCard);
 
-    const itemComposer = await screen.findByLabelText('Reply in this Item');
+    const itemComposer = await screen.findByLabelText('对这个待办留言或下达调整指令');
     expect(itemComposer).not.toBeDisabled();
-    expect(screen.getByTestId('item-stop-generation-btn')).toBeInTheDocument();
+    // RightItemsPane no longer has pseudo-session stop/queue chrome
+    expect(screen.queryByTestId('item-stop-generation-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('item-queue-send-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('item-queued-messages-card')).not.toBeInTheDocument();
 
-    // Type while Item session is streaming -> both Stop and Queue Send appear
-    fireEvent.change(itemComposer, { target: { value: '补充一条 Item 排队指令' } });
-    expect(screen.getByTestId('item-stop-generation-btn')).toBeInTheDocument();
-    expect(screen.getByTestId('item-queue-send-btn')).toBeInTheDocument();
-
-    // Press Enter -> enqueues in sess_q_item
+    // Submitting a comment calls items.comment immediately and shows Tina wake indicator
+    fireEvent.change(itemComposer, { target: { value: '补充一条待办调整指令' } });
     fireEvent.keyDown(itemComposer, { key: 'Enter' });
 
-    const itemQueueCard = await screen.findByTestId('item-queued-messages-card');
-    expect(within(itemQueueCard).getByTestId('item-queued-messages-header')).toHaveTextContent(
-      '排队中 · 1 条',
-    );
-    expect(itemQueueCard).toHaveTextContent('补充一条 Item 排队指令');
-
-    // Click "立即插队" inside RightItemsPane -> calls sessions.queueInterruptNow
-    await user.click(screen.getByTestId('item-queued-messages-interrupt-q_1'));
     await waitFor(() => {
       expect(calls).toContainEqual({
-        method: 'sessions.queueInterruptNow',
-        params: { sessionId: 'sess_q_item', queueId: 'q_1' },
+        method: 'items.comment',
+        params: { itemId: 'item_q_1', content: '补充一条待办调整指令' },
       });
-      expect(screen.queryByTestId('item-queued-messages-card')).not.toBeInTheDocument();
     });
+    expect(await screen.findByText('补充一条待办调整指令')).toBeInTheDocument();
+    expect(screen.getByTestId('item-tina-wake-indicator')).toHaveTextContent(
+      'Tina 正在处理…',
+    );
   });
 });

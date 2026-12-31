@@ -32,8 +32,10 @@ import {
   type IngressProcessResult,
   type Item,
   type ItemCloseResult,
+  type ItemEvent,
   type ItemPriority,
   type ItemStatus,
+  type ItemTinaWakeStatus,
   type MemoryLayer,
   type PreviewDiffResult,
   type PreviewFileResult,
@@ -479,6 +481,11 @@ export interface PendingItemOptimisticTurn {
   timestamp: string;
 }
 
+export interface ItemWakeState {
+  status: ItemTinaWakeStatus;
+  error?: string;
+}
+
 export interface PreviewTab {
   id: string;
   title: string;
@@ -551,10 +558,12 @@ export interface TinaStoreValue {
   setSettingsTab: (tab: SettingsTabId) => void;
   setCommandPaletteOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
 
-  // Transcripts & Streaming
+  // Transcripts, Item Events & Streaming
   turnsBySessionId: Record<string, TranscriptTurnSummary[]>;
   streamingBySessionId: Record<string, StreamingBuffer>;
   queueBySessionId: Record<string, QueuedMessage[]>;
+  itemEventsByItemId: Record<string, ItemEvent[]>;
+  itemWakeStatusByItemId: Record<string, ItemWakeState>;
   pendingItemByItemId: Record<string, PendingItemOptimisticTurn>;
   liveSessionIdByItemId: Record<string, string>;
   itemErrorsByItemId: Record<string, string>;
@@ -564,6 +573,13 @@ export interface TinaStoreValue {
   toggleTurnStepToolDetailOpen: (toolDetailKey: string) => void;
   loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
   loadSessionQueue: (sessionId: string) => Promise<QueuedMessage[]>;
+  loadItemEvents: (itemId: string) => Promise<ItemEvent[]>;
+  commentOnItem: (
+    itemId: string,
+    content: string,
+    attachments?: Array<{ path: string; mimeType?: string }>,
+  ) => Promise<void>;
+  openBotSession: (sessionId: string) => Promise<void>;
   removeQueuedMessage: (sessionId: string, queueId: string) => Promise<void>;
   interruptNowQueuedMessage: (sessionId: string, queueId: string) => Promise<void>;
 
@@ -914,7 +930,13 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const [queueBySessionId, setQueueBySessionId] = useState<
     Record<string, QueuedMessage[]>
   >({});
-  const [pendingItemByItemId, setPendingItemByItemId] = useState<
+  const [itemEventsByItemId, setItemEventsByItemId] = useState<
+    Record<string, ItemEvent[]>
+  >({});
+  const [itemWakeStatusByItemId, setItemWakeStatusByItemId] = useState<
+    Record<string, ItemWakeState>
+  >({});
+  const [pendingItemByItemId] = useState<
     Record<string, PendingItemOptimisticTurn>
   >({});
   const [liveSessionIdByItemId, setLiveSessionIdByItemId] = useState<Record<string, string>>({});
@@ -1086,6 +1108,36 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           [sessionId]: queue,
         }));
         return queue;
+      } catch {
+        return [];
+      }
+    },
+    [client],
+  );
+
+  const loadItemEvents = useCallback(
+    async (itemId: string): Promise<ItemEvent[]> => {
+      try {
+        const res = await client.call('items.events', { itemId });
+        const events = Array.isArray(res?.events) ? res.events : [];
+        setItemEventsByItemId((prev) => ({
+          ...prev,
+          [itemId]: events,
+        }));
+        if (res?.item) {
+          setItems((prev) =>
+            prev.some((i) => i.id === res.item.id)
+              ? prev.map((i) => (i.id === res.item.id ? res.item : i))
+              : [res.item, ...prev],
+          );
+        }
+        if (Array.isArray(res?.approvals)) {
+          setApprovals((prev) => {
+            const others = prev.filter((a) => a.itemId !== itemId);
+            return [...res.approvals, ...others];
+          });
+        }
+        return events;
       } catch {
         return [];
       }
@@ -1332,17 +1384,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     }
   }, [activeSessionId, loadSessionHistory, loadSessionQueue]);
 
-  // Load history & pending queue for selected Item's primary session
+  // Load chronological item_events whenever an Item is opened in the right pane
   useEffect(() => {
     if (!selectedItemId) return;
-    const itemSession = sessions.find(
-      (s) => s.itemId === selectedItemId && s.kind === 'item_primary',
-    );
-    if (itemSession) {
-      void loadSessionHistory(itemSession.id);
-      void loadSessionQueue(itemSession.id);
-    }
-  }, [selectedItemId, sessions, loadSessionHistory, loadSessionQueue]);
+    void loadItemEvents(selectedItemId);
+  }, [selectedItemId, loadItemEvents]);
 
   // Real-time event stream (WS with SSE fallback & auto-reconnect)
   useEffect(() => {
@@ -1965,6 +2011,62 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           case 'item.deleted':
             setItems((prev) => prev.filter((i) => i.id !== ev.itemId));
             setSelectedItemId((curr) => (curr === ev.itemId ? null : curr));
+            setItemEventsByItemId((prev) => {
+              if (!(ev.itemId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[ev.itemId];
+              return copy;
+            });
+            setItemWakeStatusByItemId((prev) => {
+              if (!(ev.itemId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[ev.itemId];
+              return copy;
+            });
+            break;
+
+          case 'item.event_created':
+            setItemEventsByItemId((prev) => {
+              const curr = prev[ev.itemId] ?? [];
+              if (curr.some((e) => e.id === ev.event.id)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [ev.itemId]: [...curr, ev.event],
+              };
+            });
+            if (ev.event.kind === 'tina_reply') {
+              setItemErrorsByItemId((prev) => {
+                if (!prev[ev.itemId]) return prev;
+                const copy = { ...prev };
+                delete copy[ev.itemId];
+                return copy;
+              });
+            }
+            break;
+
+          case 'item.tina_wake_status':
+            setItemWakeStatusByItemId((prev) => ({
+              ...prev,
+              [ev.itemId]: {
+                status: ev.status,
+                ...(ev.error ? { error: ev.error } : {}),
+              },
+            }));
+            if (ev.status === 'error' && ev.error) {
+              setItemErrorsByItemId((prev) => ({
+                ...prev,
+                [ev.itemId]: ev.error!,
+              }));
+            } else if (ev.status === 'running' || ev.status === 'idle') {
+              setItemErrorsByItemId((prev) => {
+                if (!prev[ev.itemId]) return prev;
+                const copy = { ...prev };
+                delete copy[ev.itemId];
+                return copy;
+              });
+            }
             break;
 
           case 'item.message_synced':
@@ -2453,16 +2555,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [client, loadSessionHistory, notify],
   );
 
-  const sendItemMessage = useCallback(
-    async (itemId: string, prompt: string) => {
-      const existing = sessionsRef.current.find(
-        (s) => s.itemId === itemId && s.kind === 'item_primary',
-      );
-      const resolved = resolvePreferredHarnessAndModel(
-        harnesses,
-        existing?.harnessId,
-        existing?.modelId,
-      );
+  const commentOnItem = useCallback(
+    async (
+      itemId: string,
+      content: string,
+      attachments?: Array<{ path: string; mimeType?: string }>,
+    ) => {
+      const trimmed = content.trim();
+      if (!trimmed) return;
 
       setItemErrorsByItemId((prev) => {
         if (!prev[itemId]) return prev;
@@ -2471,194 +2571,85 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         return copy;
       });
 
-      const isItemCurrentlyStreaming = Boolean(
-        existing &&
-          (streamingBySessionIdRef.current[existing.id]?.active ||
-            existing.status === 'streaming'),
-      );
-
-      if (existing && isItemCurrentlyStreaming) {
-        try {
-          const res = await client.call('sessions.send', {
-            sessionId: existing.id,
-            prompt,
-            harnessId: resolved.harnessId,
-            modelId: resolved.modelId,
-            deliveryMode: 'queue',
-          });
-          if (res?.queued && res.queueItem) {
-            const added = res.queueItem;
-            setQueueBySessionId((prev) => {
-              const curr = prev[existing.id] ?? [];
-              if (curr.some((q) => q.queueId === added.queueId)) {
-                return prev;
-              }
-              return {
-                ...prev,
-                [existing.id]: [...curr, added],
-              };
-            });
-            return;
-          }
-          if (res?.session) {
-            setSessions((prev) =>
-              prev.map((s) => (s.id === res.session.id ? res.session : s)),
-            );
-          }
-          await loadSessionHistory(existing.id);
-        } catch (err) {
-          notify(
-            err instanceof Error ? err.message : 'Failed to queue Item message',
-            'error',
-          );
-        }
-        return;
-      }
-
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      if (existing) {
-        const optimisticId = `pending_item_${nowMs}`;
-        setTurnsBySessionId((prev) => ({
-          ...prev,
-          [existing.id]: [
-            ...(prev[existing.id] ?? []),
-            {
-              turnId: optimisticId,
-              role: 'user',
-              content: prompt,
-              timestamp: nowIso,
-            },
-          ],
-        }));
-        setStreamingBySessionId((prev) => ({
-          ...prev,
-          [existing.id]: {
-            turnId: optimisticId,
-            startedAt: nowMs,
-            phase: 'starting',
-            text: '',
-            reasoning: '',
-            toolCalls: [],
-            steps: [],
-            active: true,
-          },
-        }));
-        setSessions((prev) =>
-          prev.map((s) => (s.id === existing.id ? { ...s, status: 'streaming' } : s)),
-        );
-      } else {
-        setPendingItemByItemId((prev) => ({
-          ...prev,
-          [itemId]: { prompt, startedAt: nowMs, timestamp: nowIso },
-        }));
-      }
-
       try {
-        const res = await client.call('sessions.dispatch', {
-          botId: TINA_SYSTEM_BOT_ID,
+        const res = await client.call('items.comment', {
           itemId,
-          prompt,
-          harnessId: resolved.harnessId,
-          modelId: resolved.modelId,
+          content: trimmed,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
         });
-        setPendingItemByItemId((prev) => {
-          if (!prev[itemId]) return prev;
-          const copy = { ...prev };
-          delete copy[itemId];
-          return copy;
-        });
-        setSessions((prev) => {
-          const exists = prev.some((s) => s.id === res.session.id);
-          return exists
-            ? prev.map((s) => (s.id === res.session.id ? res.session : s))
-            : [res.session, ...prev];
-        });
-        if (res.queued && res.queueItem) {
-          const added = res.queueItem;
-          setQueueBySessionId((prev) => {
-            const curr = prev[res.session.id] ?? [];
-            if (curr.some((q) => q.queueId === added.queueId)) {
+        if (res?.event) {
+          setItemEventsByItemId((prev) => {
+            const curr = prev[itemId] ?? [];
+            if (curr.some((e) => e.id === res.event.id)) {
               return prev;
             }
             return {
               ...prev,
-              [res.session.id]: [...curr, added],
+              [itemId]: [...curr, res.event],
             };
           });
-          await loadSessionHistory(res.session.id);
-          return;
         }
-        setStreamingBySessionId((prev) => {
-          if (!prev[res.session.id]) return prev;
-          const copy = { ...prev };
-          delete copy[res.session.id];
-          return copy;
-        });
-        await loadSessionHistory(res.session.id);
-      } catch (err) {
-        setPendingItemByItemId((prev) => {
-          if (!prev[itemId]) return prev;
-          const copy = { ...prev };
-          delete copy[itemId];
-          return copy;
-        });
-        const errorMsg =
-          err instanceof Error ? err.message : 'Failed to send Item message';
-        let targetSessionId = existing?.id ?? null;
-
-        if (!targetSessionId) {
-          try {
-            const listRes = await client.call('sessions.list');
-            setSessions(listRes.sessions);
-            const discovered = listRes.sessions.find(
-              (s) => s.itemId === itemId && s.kind === 'item_primary',
-            );
-            targetSessionId = discovered?.id ?? null;
-          } catch {
-            // Fall back to item-scoped error banner below.
-          }
-        }
-
-        if (targetSessionId) {
-          setStreamingBySessionId((prev) => {
-            if (!prev[targetSessionId!]) return prev;
-            const copy = { ...prev };
-            delete copy[targetSessionId!];
-            return copy;
-          });
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === targetSessionId ? { ...s, status: 'idle' } : s,
-            ),
-          );
-          const reloaded = await loadSessionHistory(targetSessionId);
-          const hasPersistedError = reloaded.some(
-            (t) => t.role === 'system' && t.level === 'error' && t.content === errorMsg,
-          );
-          if (!hasPersistedError) {
-            setTurnsBySessionId((prev) => ({
+        if (res?.wakeTriggered) {
+          setItemWakeStatusByItemId((prev) => {
+            const curr = prev[itemId];
+            if (curr?.status === 'running') return prev;
+            return {
               ...prev,
-              [targetSessionId!]: [
-                ...(prev[targetSessionId!] ?? []),
-                {
-                  turnId: `err_${Date.now()}`,
-                  role: 'system',
-                  level: 'error',
-                  content: errorMsg,
-                  timestamp: new Date().toISOString(),
-                },
-              ],
-            }));
-          }
-        } else {
-          setItemErrorsByItemId((prev) => ({ ...prev, [itemId]: errorMsg }));
+              [itemId]: { status: 'running' },
+            };
+          });
         }
-
+      } catch (err) {
+        const errorMsg =
+          err instanceof Error ? err.message : '发送待办批示失败';
+        setItemErrorsByItemId((prev) => ({ ...prev, [itemId]: errorMsg }));
         notify(errorMsg, 'error');
       }
     },
-    [client, harnesses, loadSessionHistory, notify, sessions],
+    [client, notify],
+  );
+
+  const sendItemMessage = useCallback(
+    async (itemId: string, prompt: string) => {
+      await commentOnItem(itemId, prompt);
+    },
+    [commentOnItem],
+  );
+
+  const openBotSession = useCallback(
+    async (sessionId: string) => {
+      if (!sessionId) return;
+      const existsLocally = sessionsRef.current.some((s) => s.id === sessionId);
+      if (!existsLocally) {
+        try {
+          const res = await client.call('sessions.get', { sessionId });
+          if (res?.session) {
+            setSessions((prev) => {
+              const next = prev.some((s) => s.id === res.session.id)
+                ? prev.map((s) => (s.id === res.session.id ? res.session : s))
+                : [res.session, ...prev];
+              sessionsRef.current = next;
+              return next;
+            });
+          }
+        } catch {
+          try {
+            const listRes = await client.call('sessions.list', { includeArchived: true });
+            if (Array.isArray(listRes?.sessions)) {
+              sessionsRef.current = listRes.sessions;
+              setSessions(listRes.sessions);
+            }
+          } catch {
+            // Fall through and select the requested sessionId anyway.
+          }
+        }
+      }
+      activeSessionIdRef.current = sessionId;
+      setActiveSessionId(sessionId);
+      void loadSessionHistory(sessionId);
+      void loadSessionQueue(sessionId);
+    },
+    [client, loadSessionHistory, loadSessionQueue],
   );
 
   const stopSession = useCallback(
@@ -3259,6 +3250,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     turnsBySessionId,
     streamingBySessionId,
     queueBySessionId,
+    itemEventsByItemId,
+    itemWakeStatusByItemId,
     pendingItemByItemId,
     liveSessionIdByItemId,
     itemErrorsByItemId,
@@ -3268,6 +3261,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     toggleTurnStepToolDetailOpen,
     loadSessionHistory,
     loadSessionQueue,
+    loadItemEvents,
+    commentOnItem,
+    openBotSession,
     removeQueuedMessage,
     interruptNowQueuedMessage,
     previewTabs,

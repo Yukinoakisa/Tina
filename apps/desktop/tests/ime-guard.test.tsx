@@ -142,6 +142,32 @@ function createImeMockClient() {
             sessionId: (params as { sessionId: string }).sessionId,
             activeTurns: [],
           } as RpcMethodMap[M]['result'];
+        case 'items.events': {
+          const { itemId } = params as { itemId: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            events: [],
+            approvals: [],
+          } as RpcMethodMap[M]['result'];
+        }
+        case 'items.comment': {
+          const { itemId, content } = params as { itemId: string; content: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            event: {
+              id: `ievt_${Date.now()}`,
+              itemId,
+              kind: 'owner_comment',
+              authorRole: 'owner',
+              authorBotId: null,
+              linkedSessionId: null,
+              content,
+              metadata: null,
+              createdAt: now,
+            },
+            wakeTriggered: true,
+          } as RpcMethodMap[M]['result'];
+        }
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
         case 'items.create': {
@@ -328,36 +354,36 @@ describe('macOS Chinese IME Enter guard across CenterChatPane & RightItemsPane',
       expect(countCreates()).toBe(1);
     });
 
-    // Now open Item detail thread and verify Item reply composer IME guard
+    // Now open Item detail thread and verify Item comment composer IME guard
     const itemCard = await screen.findByText('IME Test Item');
     fireEvent.click(itemCard);
 
-    const itemComposer = await screen.findByLabelText('Reply in this Item');
+    const itemComposer = await screen.findByLabelText('对这个待办留言或下达调整指令');
     fireEvent.change(itemComposer, { target: { value: 'bot reply' } });
 
-    const countDispatches = () => calls.filter((c) => c.method === 'sessions.dispatch').length;
+    const countComments = () => calls.filter((c) => c.method === 'items.comment').length;
 
     // 1. isComposing: true
     dispatchKeyDown(itemComposer, { key: 'Enter', isComposing: true, keyCode: 13 });
-    expect(countDispatches()).toBe(0);
+    expect(countComments()).toBe(0);
 
     // 2. keyCode: 229
     dispatchKeyDown(itemComposer, { key: 'Enter', isComposing: false, keyCode: 229 });
-    expect(countDispatches()).toBe(0);
+    expect(countComments()).toBe(0);
 
     // 3. compositionStart -> keydown(Enter) -> compositionEnd -> immediate confirming Enter
     fireEvent.compositionStart(itemComposer);
     dispatchKeyDown(itemComposer, { key: 'Enter', isComposing: false, keyCode: 13 });
-    expect(countDispatches()).toBe(0);
+    expect(countComments()).toBe(0);
     fireEvent.compositionEnd(itemComposer, { data: 'bot' });
     dispatchKeyDown(itemComposer, { key: 'Enter', isComposing: false, keyCode: 13 });
-    expect(countDispatches()).toBe(0);
+    expect(countComments()).toBe(0);
 
-    // 4. Normal Enter after composition window submits cleanly
+    // 4. Normal Enter after composition window submits cleanly via items.comment
     await new Promise((r) => setTimeout(r, 65));
     dispatchKeyDown(itemComposer, { key: 'Enter', isComposing: false, keyCode: 13 });
     await waitFor(() => {
-      expect(countDispatches()).toBe(1);
+      expect(countComments()).toBe(1);
     });
   });
 });

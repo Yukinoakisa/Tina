@@ -333,6 +333,26 @@ function createStepTimelineMockClient() {
           });
         case 'items.list':
           return { items } as RpcMethodMap[M]['result'];
+        case 'items.events': {
+          const { itemId } = params as { itemId: string };
+          return {
+            item: items.find((i) => i.id === itemId) ?? items[0]!,
+            events: [
+              {
+                id: 'ievt_step_done',
+                itemId,
+                kind: 'progress',
+                authorRole: 'tina',
+                authorBotId: TINA_SYSTEM_BOT_ID,
+                linkedSessionId: 'sess_item_steps',
+                content: '右栏 Item 四步检查完成。',
+                metadata: null,
+                createdAt: now,
+              },
+            ],
+            approvals: [],
+          } as RpcMethodMap[M]['result'];
+        }
         case 'approvals.list':
           return { approvals: [] } as RpcMethodMap[M]['result'];
         case 'harness.scan':
@@ -584,31 +604,11 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     expect(within(persistedTurn).queryByTestId('step-detail-step_3')).not.toBeInTheDocument();
     expect(within(persistedTurn).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
 
-    // RightItemsPane parity check: open Item -> single outer row collapsed by default, clicking opens 4 interleaved steps
+    // RightItemsPane event stream shows structured progress event cleanly
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('Verify timeline steps'));
-    const itemActivity = await within(right).findByTestId('turn-activity-item-turn_item_4steps');
-    const itemOuterToggle = within(itemActivity).getByTestId('turn-timeline-toggle');
-    expect(itemOuterToggle).toHaveTextContent('过程记录 · 4 步（思考 2 次 · 工具 2 次）');
-    expect(itemOuterToggle).toHaveTextContent('2.0s');
-    expect(within(itemActivity).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
-
-    await user.click(itemOuterToggle);
-    const itemKinds = Array.from(itemActivity.querySelectorAll('[data-step-kind]')).map(
-      (el) => el.getAttribute('data-step-kind'),
-    );
-    expect(itemKinds).toEqual(['thinking', 'tools', 'thinking', 'tools']);
-    expect(within(itemActivity).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
-    expect(within(itemActivity).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
-    expect(within(itemActivity).queryByTestId('step-detail-step_3')).not.toBeInTheDocument();
-    expect(within(itemActivity).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
-
-    await user.click(within(itemActivity).getByTestId('step-toggle-step_3'));
-    expect(within(itemActivity).getByTestId('step-detail-step_3')).toHaveTextContent(
-      '第二步思考：发现 README.md',
-    );
-    expect(within(itemActivity).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
-    expect(within(itemActivity).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
+    const itemThread = await within(right).findByTestId('item-detail-thread');
+    expect(await within(itemThread).findByText('右栏 Item 四步检查完成。')).toBeInTheDocument();
   });
 
   it('merges a 14-step multi-minute turn into a single compact outer row (4m 27s) and expands chronologically on click', async () => {
