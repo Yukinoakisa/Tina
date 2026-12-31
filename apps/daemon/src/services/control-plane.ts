@@ -142,7 +142,13 @@ export class ControlPlane {
           : undefined;
       if (
         inheritedModel &&
-        (models.length === 0 || models.some((m) => m.id === inheritedModel))
+        (models.length === 0 ||
+          models.some(
+            (m) =>
+              m.id === inheritedModel ||
+              m.baseModelId === inheritedModel ||
+              m.efforts?.some((e) => e.resolvedModelId === inheritedModel),
+          ))
       ) {
         return { harnessId: input.requestedHarnessId, modelId: inheritedModel };
       }
@@ -186,7 +192,13 @@ export class ControlPlane {
         : undefined;
     if (
       inheritedModel &&
-      (models.length === 0 || models.some((m) => m.id === inheritedModel))
+      (models.length === 0 ||
+        models.some(
+          (m) =>
+            m.id === inheritedModel ||
+            m.baseModelId === inheritedModel ||
+            m.efforts?.some((e) => e.resolvedModelId === inheritedModel),
+        ))
     ) {
       return { harnessId, modelId: inheritedModel };
     }
@@ -719,6 +731,13 @@ export class ControlPlane {
       { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
     );
 
+    const effectiveTurnPrompt =
+      input.attachments && input.attachments.length > 0
+        ? `${input.prompt}\n\n<attached_files>\n${input.attachments
+            .map((a) => `- ${a.path}${a.mimeType ? ` (${a.mimeType})` : ''}`)
+            .join('\n')}\n</attached_files>`
+        : input.prompt;
+
     const controller = new AbortController();
     let handle: HarnessRunHandle;
     try {
@@ -727,7 +746,7 @@ export class ControlPlane {
         turnId,
         botId: session.botId,
         itemId: session.itemId,
-        prompt: input.prompt,
+        prompt: effectiveTurnPrompt,
         systemPrompt,
         modelId,
         thinkingLevel: session.thinkingLevel,

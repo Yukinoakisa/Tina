@@ -19,6 +19,8 @@ import {
 import {
   AGY_EFFORT_SUFFIX_RE,
   buildCleanChildEnv,
+  buildEffortOptions,
+  pickDefaultThinkingLevel,
   scanSingleHarness,
   type HarnessScanOptions,
 } from './discovery.js';
@@ -862,37 +864,78 @@ function extractUsage(raw: unknown): HarnessStreamEvent | null {
 }
 
 /**
+ * Resolves the effective `--model` and optional `--effort` arguments for `agy`.
+ * - If the model ID already carries an embedded effort suffix (e.g. `alpha-model-high`),
+ *   sends `--model <id>` directly without `--effort`.
+ * - If the model ID matches an aggregated base model with `efforts[].resolvedModelId`,
+ *   maps the requested thinking level to its concrete `resolvedModelId` and omits `--effort`.
+ * - Fixed-effort models (`supportsThinking === false` or `efforts.length === 0`) never receive `--effort`.
+ */
+export function resolveAgyInvocationModel(
+  modelId: string | null | undefined,
+  thinkingLevel: ThinkingLevel | undefined,
+  knownModels: readonly HarnessModelDescriptor[] = [],
+): { modelId?: string; effort?: string } {
+  const normalized = modelId?.trim() ?? '';
+  if (!normalized || normalized === 'default') {
+    return {
+      ...(thinkingLevel && thinkingLevel !== 'off' ? { effort: thinkingLevel } : {}),
+    };
+  }
+
+  if (AGY_EFFORT_SUFFIX_RE.test(normalized)) {
+    return { modelId: normalized };
+  }
+
+  const matched = knownModels.find(
+    (m) =>
+      m.id === normalized ||
+      m.baseModelId === normalized ||
+      m.efforts?.some((e) => e.resolvedModelId === normalized),
+  );
+
+  if (matched) {
+    const efforts = matched.efforts;
+    if (Array.isArray(efforts) && efforts.length > 0) {
+      const requested = thinkingLevel && thinkingLevel !== 'off' ? thinkingLevel : undefined;
+      const chosen =
+        (requested ? efforts.find((e) => e.level === requested) : undefined) ??
+        efforts.find((e) => e.level === 'medium') ??
+        efforts[0]!;
+      if (chosen.resolvedModelId) {
+        return { modelId: chosen.resolvedModelId };
+      }
+      return {
+        modelId: matched.baseModelId ?? matched.id,
+        ...(requested ? { effort: chosen.level } : {}),
+      };
+    }
+
+    if (
+      matched.supportsThinking === false ||
+      (Array.isArray(efforts) && efforts.length === 0) ||
+      matched.tags?.includes('effort-embedded') ||
+      matched.tags?.includes('fixed-effort')
+    ) {
+      return { modelId: normalized };
+    }
+  }
+
+  return {
+    modelId: normalized,
+    ...(thinkingLevel && thinkingLevel !== 'off' ? { effort: thinkingLevel } : {}),
+  };
+}
+
+/**
  * Determines whether `--effort` should be forwarded to `agy`.
- * `agy` rejects `--effort` when `--model` already embeds an effort suffix
- * (e.g. `example-model-high`) or targets a fixed-effort model that does not
- * advertise effort variants.
  */
 export function shouldPassAgyEffort(
   modelId: string | null | undefined,
   thinkingLevel: ThinkingLevel | undefined,
   knownModels: readonly HarnessModelDescriptor[] = [],
 ): boolean {
-  if (!thinkingLevel || thinkingLevel === 'off') {
-    return false;
-  }
-  const normalized = modelId?.trim() ?? '';
-  if (!normalized || normalized === 'default') {
-    return true;
-  }
-  if (AGY_EFFORT_SUFFIX_RE.test(normalized)) {
-    return false;
-  }
-  const matched = knownModels.find((m) => m.id === normalized);
-  if (matched) {
-    if (
-      matched.supportsThinking === false ||
-      matched.tags?.includes('effort-embedded') ||
-      matched.tags?.includes('fixed-effort')
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return Boolean(resolveAgyInvocationModel(modelId, thinkingLevel, knownModels).effort);
 }
 
 export function buildAgyArgs(
@@ -905,12 +948,16 @@ export function buildAgyArgs(
     'stream-json',
     '--dangerously-skip-permissions',
   ];
-  const modelId = input.modelId?.trim();
-  if (modelId && modelId !== 'default') {
-    args.push('--model', modelId);
+  const resolved = resolveAgyInvocationModel(
+    input.modelId,
+    input.thinkingLevel,
+    knownModels,
+  );
+  if (resolved.modelId && resolved.modelId !== 'default') {
+    args.push('--model', resolved.modelId);
   }
-  if (shouldPassAgyEffort(modelId, input.thinkingLevel, knownModels)) {
-    args.push('--effort', input.thinkingLevel);
+  if (resolved.effort) {
+    args.push('--effort', resolved.effort);
   }
   if (input.externalSessionId) {
     args.push('--resume', input.externalSessionId);
@@ -922,6 +969,7 @@ export function buildAgyArgs(
 export function buildCodexArgs(
   input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel' | 'externalSessionId' | 'cwd'>,
   prompt: string,
+  knownModels: readonly HarnessModelDescriptor[] = [],
 ): string[] {
   const isResume = Boolean(input.externalSessionId?.trim());
   const args = isResume
@@ -945,7 +993,13 @@ export function buildCodexArgs(
   if (modelId && modelId !== 'default') {
     args.push('--model', modelId);
   }
-  if (input.thinkingLevel && input.thinkingLevel !== 'off') {
+  const matched = modelId
+    ? knownModels.find((m) => m.id === modelId || m.baseModelId === modelId)
+    : undefined;
+  const disablesThinking =
+    matched?.supportsThinking === false ||
+    (Array.isArray(matched?.efforts) && matched.efforts.length === 0);
+  if (input.thinkingLevel && input.thinkingLevel !== 'off' && !disablesThinking) {
     args.push('-c', `model_reasoning_effort=${input.thinkingLevel}`);
   }
   if (isResume && input.externalSessionId) {
@@ -958,6 +1012,7 @@ export function buildCodexArgs(
 export function buildClaudeArgs(
   input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel' | 'externalSessionId'>,
   prompt: string,
+  knownModels: readonly HarnessModelDescriptor[] = [],
 ): string[] {
   const args = [
     '-p',
@@ -970,7 +1025,13 @@ export function buildClaudeArgs(
   if (modelId && modelId !== 'default') {
     args.push('--model', modelId);
   }
-  if (input.thinkingLevel && input.thinkingLevel !== 'off') {
+  const matched = modelId
+    ? knownModels.find((m) => m.id === modelId || m.baseModelId === modelId)
+    : undefined;
+  const disablesThinking =
+    matched?.supportsThinking === false ||
+    (Array.isArray(matched?.efforts) && matched.efforts.length === 0);
+  if (input.thinkingLevel && input.thinkingLevel !== 'off' && !disablesThinking) {
     args.push('--effort', input.thinkingLevel);
   }
   if (input.externalSessionId) {
@@ -993,25 +1054,35 @@ function resolveDshReasoningEffort(
   if (!requested || requested === 'off') return undefined;
   if (modelDesc?.supportsThinking === false) return undefined;
 
-  const supported = modelDesc?.supportedThinkingLevels;
-  if (!supported || supported.length === 0) {
-    return requested;
-  }
-  if (supported.includes(requested)) {
-    return requested;
+  const explicitEfforts = Array.isArray(modelDesc?.efforts)
+    ? modelDesc.efforts.map((e) => e.level)
+    : modelDesc?.supportedThinkingLevels;
+
+  if (Array.isArray(explicitEfforts)) {
+    if (explicitEfforts.length === 0) {
+      return undefined;
+    }
+    if (explicitEfforts.includes(requested)) {
+      return requested;
+    }
+
+    const fallbacks: Record<Exclude<ThinkingLevel, 'off'>, string[]> = {
+      minimal: ['low', 'medium', 'high', 'xhigh', 'max'],
+      low: ['minimal', 'medium', 'high', 'xhigh', 'max'],
+      medium: ['high', 'low', 'xhigh', 'max', 'minimal'],
+      high: ['xhigh', 'max', 'medium', 'low', 'minimal'],
+      xhigh: ['high', 'max', 'medium', 'low', 'minimal'],
+      max: ['xhigh', 'high', 'medium', 'low', 'minimal'],
+    };
+    for (const candidate of fallbacks[requested] ?? []) {
+      if (explicitEfforts.includes(candidate)) {
+        return candidate;
+      }
+    }
+    return explicitEfforts[0];
   }
 
-  const fallbacks: Record<Exclude<ThinkingLevel, 'off'>, string[]> = {
-    low: ['minimal', 'medium', 'high'],
-    medium: ['high', 'low', 'xhigh', 'max', 'minimal'],
-    high: ['xhigh', 'max', 'medium', 'low'],
-  };
-  for (const candidate of fallbacks[requested]) {
-    if (supported.includes(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
+  return requested;
 }
 
 /**
@@ -1088,7 +1159,7 @@ export function buildDshArgs(
 export function createAgyAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
   return new CliHarnessAdapter({
     id: 'agy',
-    displayName: 'agy CLI',
+    displayName: 'Antigravity',
     scanOptions,
     buildArgs: (input, prompt, desc) => buildAgyArgs(input, prompt, desc.models),
     parseJsonLine: parseAgyJsonLine,
@@ -1098,9 +1169,9 @@ export function createAgyAdapter(scanOptions?: HarnessScanOptions): HarnessAdapt
 export function createCodexAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
   return new CliHarnessAdapter({
     id: 'codex',
-    displayName: 'Codex CLI',
+    displayName: 'Codex',
     scanOptions,
-    buildArgs: (input, prompt) => buildCodexArgs(input, prompt),
+    buildArgs: (input, prompt, desc) => buildCodexArgs(input, prompt, desc.models),
     parseJsonLine: parseCodexJsonLine,
   });
 }
@@ -1108,9 +1179,9 @@ export function createCodexAdapter(scanOptions?: HarnessScanOptions): HarnessAda
 export function createClaudeAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
   return new CliHarnessAdapter({
     id: 'claude',
-    displayName: 'Claude Code CLI',
+    displayName: 'Claude',
     scanOptions,
-    buildArgs: (input, prompt) => buildClaudeArgs(input, prompt),
+    buildArgs: (input, prompt, desc) => buildClaudeArgs(input, prompt, desc.models),
     parseJsonLine: parseClaudeJsonLine,
   });
 }
@@ -1118,7 +1189,7 @@ export function createClaudeAdapter(scanOptions?: HarnessScanOptions): HarnessAd
 export function createDshAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
   return new CliHarnessAdapter({
     id: 'dsh',
-    displayName: 'dsh CLI',
+    displayName: 'DeepSeek Harness',
     scanOptions,
     prepareInvocation: async (input, prompt, desc) => {
       const selection = resolveDshModelSelection(input, desc.models);
@@ -1216,21 +1287,30 @@ export class MockHarnessAdapter implements HarnessAdapter {
   }
 
   async listModels(): Promise<HarnessModelDescriptor[]> {
+    const defaultEfforts = buildEffortOptions(['low', 'medium', 'high']);
     return (
       this.opts.models ?? [
         {
           id: 'mock-fast',
+          baseModelId: 'mock-fast',
           harnessId: this.id,
+          providerId: String(this.id),
           displayName: 'Mock Fast',
           supportsThinking: true,
-          defaultThinkingLevel: 'low',
+          defaultThinkingLevel: pickDefaultThinkingLevel(defaultEfforts, 'low') ?? 'low',
+          efforts: defaultEfforts,
+          supportedThinkingLevels: defaultEfforts.map((e) => e.level),
         },
         {
           id: 'mock-pro',
+          baseModelId: 'mock-pro',
           harnessId: this.id,
+          providerId: String(this.id),
           displayName: 'Mock Pro',
           supportsThinking: true,
-          defaultThinkingLevel: 'high',
+          defaultThinkingLevel: pickDefaultThinkingLevel(defaultEfforts, 'high') ?? 'high',
+          efforts: defaultEfforts,
+          supportedThinkingLevels: defaultEfforts.map((e) => e.level),
         },
       ]
     );

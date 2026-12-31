@@ -29,6 +29,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
     setCommandPaletteOpen,
     createSession,
     deleteSession,
+    deleteBot,
     streamingBySessionId,
   } = useTinaStore();
 
@@ -36,28 +37,36 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
 
   const sortedBots = useMemo(() => {
     return [...bots].sort((a, b) => {
-      if (a.isSystem || a.id === TINA_SYSTEM_BOT_ID) return -1;
-      if (b.isSystem || b.id === TINA_SYSTEM_BOT_ID) return 1;
+      const aLead = Boolean(a.isSystem || a.isBuiltin || a.id === TINA_SYSTEM_BOT_ID);
+      const bLead = Boolean(b.isSystem || b.isBuiltin || b.id === TINA_SYSTEM_BOT_ID);
+      if (aLead && !bLead) return -1;
+      if (!aLead && bLead) return 1;
       return a.name.localeCompare(b.name);
     });
   }, [bots]);
 
-  // Show active Bot-level & forked sessions in the left sidebar; keep Item threads dedicated to the right pane.
+  // Show Bot-level & forked sessions in the left sidebar (including archived history so rolled-over chats never vanish).
   const sidebarSessionsByBot = useMemo(() => {
     const map = new Map<string, typeof sessions>();
     for (const s of sessions) {
       if (s.kind === 'item_primary' && s.botId === TINA_SYSTEM_BOT_ID) {
         continue;
       }
-      if (s.status === 'archived' && s.id !== activeSessionId) {
-        continue;
-      }
       const list = map.get(s.botId) ?? [];
       list.push(s);
       map.set(s.botId, list);
     }
+    for (const [botId, list] of map.entries()) {
+      list.sort((a, b) => {
+        const aArchived = a.status === 'archived' ? 1 : 0;
+        const bArchived = b.status === 'archived' ? 1 : 0;
+        if (aArchived !== bArchived) return aArchived - bArchived;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+      map.set(botId, list);
+    }
     return map;
-  }, [sessions, activeSessionId]);
+  }, [sessions]);
 
   const needsYouItemIds = useMemo(
     () => new Set(items.filter((i) => i.status === 'needs_you').map((i) => i.id)),
@@ -73,9 +82,18 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
       data-testid="left-sidebar"
       className="flex h-full w-full flex-col bg-sidebar text-ink select-none"
     >
-      {/* Top minimal bar */}
-      <div className="tina-drag-region flex h-[var(--titlebar-h)] shrink-0 items-center justify-between px-3">
-        <span className="pl-1 text-[13px] font-semibold tracking-tight text-ink">
+      {/* Dedicated macOS hiddenInset traffic-light safe area (zero overlap with red/yellow/green buttons) */}
+      <div
+        data-testid="traffic-light-safe-area"
+        className="tina-drag-region h-[38px] w-full shrink-0"
+      />
+
+      {/* Top minimal bar with single clear New Session action + Collapse */}
+      <div className="tina-drag-region flex h-8 shrink-0 items-center justify-between px-3">
+        <span
+          data-testid="sidebar-brand-title"
+          className="text-[13.5px] font-semibold tracking-tight text-ink"
+        >
           Tina
         </span>
         <div className="tina-no-drag flex items-center gap-1">
@@ -100,28 +118,19 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
         </div>
       </div>
 
-      {/* Quick search / Command Palette trigger */}
-      <div className="px-2.5 pb-2.5 pt-0.5 flex items-center gap-1.5 shrink-0">
+      {/* Full-width Quick Search / Command Palette trigger (no duplicate + button) */}
+      <div className="px-2.5 pb-2.5 pt-1.5 shrink-0">
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
           aria-label="Open command palette"
-          className="flex h-[30px] flex-1 items-center justify-between rounded-sm bg-[var(--bg-surface-soft)] px-2.5 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary transition-colors"
+          className="flex h-[30px] w-full items-center justify-between rounded-sm bg-[var(--bg-surface-soft)] px-2.5 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary transition-colors"
         >
           <span className="flex items-center gap-1.5">
             <Search size={14} strokeWidth={1.5} />
             <span>Search...</span>
           </span>
           <span className="tina-kbd">⌘K</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onOpenBotEditor(null)}
-          title="New specialist Bot"
-          aria-label="New Bot"
-          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-sm bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
-        >
-          <Plus size={16} strokeWidth={1.5} />
         </button>
       </div>
 
@@ -133,13 +142,15 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
         {sortedBots.map((bot) => {
           const botSessions = sidebarSessionsByBot.get(bot.id) ?? [];
           const isCollapsed = collapsedBots[bot.id] ?? false;
-          const isLead = bot.isSystem || bot.id === TINA_SYSTEM_BOT_ID;
+          const isLead = Boolean(
+            bot.isSystem || bot.isBuiltin || bot.id === TINA_SYSTEM_BOT_ID,
+          );
           const hasRunningSession = botSessions.some(
             (s) => s.status === 'streaming' || Boolean(streamingBySessionId[s.id]?.active),
           );
 
           return (
-            <div key={bot.id} className="space-y-0.5">
+            <div key={bot.id} data-testid={`sidebar-bot-${bot.slug}`} className="space-y-0.5">
               <div className="group flex h-7 items-center justify-between rounded-sm px-2 hover:bg-[var(--bg-hover)] transition-colors">
                 <button
                   type="button"
@@ -170,24 +181,37 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                 </button>
 
                 <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => void createSession(bot.id)}
-                    title={`New session with ${bot.name}`}
-                    aria-label={`New session with ${bot.name}`}
-                    className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
-                  >
-                    <Plus size={14} strokeWidth={1.5} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenBotEditor(bot)}
-                    title={`Edit ${bot.name}`}
-                    aria-label={`Edit ${bot.name}`}
-                    className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
-                  >
-                    <Pencil size={13} strokeWidth={1.5} />
-                  </button>
+                  {!isLead && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void createSession(bot.id)}
+                        title={`New session with ${bot.name}`}
+                        aria-label={`New session with ${bot.name}`}
+                        className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
+                      >
+                        <Plus size={14} strokeWidth={1.5} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenBotEditor(bot)}
+                        title={`Edit ${bot.name}`}
+                        aria-label={`Edit ${bot.name}`}
+                        className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink transition-opacity"
+                      >
+                        <Pencil size={13} strokeWidth={1.5} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteBot(bot.id)}
+                        title={`Delete ${bot.name}`}
+                        aria-label={`Delete ${bot.name}`}
+                        className="opacity-0 group-hover:opacity-100 flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-danger transition-opacity"
+                      >
+                        <Trash2 size={13} strokeWidth={1.5} />
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => toggleBotCollapse(bot.id)}
@@ -216,6 +240,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                   ) : (
                     botSessions.map((session) => {
                       const isActive = session.id === activeSessionId;
+                      const isArchived = session.status === 'archived';
                       const isStreaming =
                         session.status === 'streaming' ||
                         Boolean(streamingBySessionId[session.id]?.active);
@@ -228,7 +253,9 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                           className={`group relative flex h-[29px] items-center justify-between gap-1.5 rounded-sm pl-7 pr-1.5 text-[13px] transition-colors ${
                             isActive
                               ? 'bg-[var(--bg-active)] font-medium text-ink'
-                              : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+                              : isArchived
+                                ? 'text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary'
+                                : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
                           }`}
                         >
                           {isActive && (
@@ -243,6 +270,11 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                           </button>
 
                           <div className="flex shrink-0 items-center gap-1">
+                            {isArchived && !isStreaming && (
+                              <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1 py-0.5 text-[10px] text-ink-muted group-hover:hidden">
+                                Archived
+                              </span>
+                            )}
                             {isStreaming && (
                               <span
                                 className="h-1.5 w-1.5 rounded-full bg-running"

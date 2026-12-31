@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
 import { Popover } from '@base-ui/react/popover';
 import {
   AlertCircle,
@@ -11,27 +20,89 @@ import {
   GitBranch,
   GitCompareArrows,
   Globe,
+  Image as ImageIcon,
   Link2,
   PanelLeftOpen,
   Paperclip,
   Plus,
   RotateCcw,
-  RotateCw,
   Search,
   Square,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react';
-import { TINA_SYSTEM_BOT_ID, type HarnessId, type ThinkingLevel } from '@tina/core';
+import type {
+  HarnessId,
+  HarnessModelDescriptor,
+  HarnessModelEffortOption,
+  ThinkingLevel,
+} from '@tina/core';
 import { extractPreviewChips, type MessagePreviewChip } from '../lib/content-parser.js';
+import {
+  findModelDescriptor,
+  getHarnessDisplayName,
+  getModelEfforts,
+  modelMatchesId,
+  resolveActiveEffort,
+  resolveEffortForModelSwitch,
+  resolveOutgoingModelPayload,
+} from '../lib/model-helpers.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 import { MarkdownContent } from './MarkdownContent.js';
 
-const THINKING_LEVELS: Array<{ value: ThinkingLevel; label: string }> = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-];
+interface ComposerAttachment {
+  name: string;
+  path: string;
+  kind: 'image' | 'file';
+  size?: number;
+  mimeType?: string;
+}
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|heic)$/i;
+
+function classifyFile(name: string, mimeType?: string): 'image' | 'file' {
+  if (mimeType?.startsWith('image/')) return 'image';
+  return IMAGE_EXT_RE.test(name) ? 'image' : 'file';
+}
+
+function formatBytes(size?: number): string | null {
+  if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) return null;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function extractLocalFilePath(file: File): string {
+  const fromBridge = window.tina?.getPathForFile?.(file);
+  if (fromBridge && fromBridge.trim().length > 0) {
+    return fromBridge;
+  }
+  const legacyPath = (file as File & { path?: unknown }).path;
+  if (typeof legacyPath === 'string' && legacyPath.trim().length > 0) {
+    return legacyPath;
+  }
+  return file.name;
+}
+
+function hasDraggedFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  return Array.from(dt.types ?? []).includes('Files');
+}
 
 export function CenterChatPane() {
   const {
@@ -46,7 +117,6 @@ export function CenterChatPane() {
     harnesses,
     sendMessage,
     stopSession,
-    rolloverSession,
     forkSession,
     rewindSession,
     rememberRedline,
@@ -56,35 +126,20 @@ export function CenterChatPane() {
   } = useTinaStore();
 
   const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<Array<{ path: string; mimeType?: string }>>([]);
-  const [attachmentInputOpen, setAttachmentInputOpen] = useState(false);
-  const [attachmentPath, setAttachmentPath] = useState('');
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
+  const [activeProviderTab, setActiveProviderTab] = useState<string>('');
   const [syncWithSelectedItem, setSyncWithSelectedItem] = useState(true);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [focusedComposer, setFocusedComposer] = useState(false);
-  const [rollingOver, setRollingOver] = useState(false);
-
-  const isTinaHomeSession =
-    activeSession !== null &&
-    activeSession.botId === TINA_SYSTEM_BOT_ID &&
-    activeSession.kind === 'bot_main' &&
-    activeSession.status !== 'archived';
-
-  const handleRollover = async () => {
-    if (!activeSession || isStreaming || rollingOver) return;
-    setRollingOver(true);
-    try {
-      await rolloverSession(activeSession.id);
-    } finally {
-      setRollingOver(false);
-    }
-  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
 
   const turns = activeSession ? turnsBySessionId[activeSession.id] ?? [] : [];
   const streaming = activeSession ? streamingBySessionId[activeSession.id] : undefined;
@@ -108,47 +163,267 @@ export function CenterChatPane() {
 
   const currentHarnessId = (activeSession?.harnessId ?? 'mock') as HarnessId;
   const currentModelId = activeSession?.modelId ?? 'default';
-  const currentThinking: ThinkingLevel =
-    activeSession?.thinkingLevel && activeSession.thinkingLevel !== 'off'
-      ? activeSession.thinkingLevel
-      : 'medium';
+  const currentThinking: ThinkingLevel = activeSession?.thinkingLevel ?? 'medium';
 
-  const currentHarnessName = useMemo(() => {
-    const found = harnesses.find((h) => h.id === currentHarnessId);
-    return found?.id ?? currentHarnessId;
-  }, [harnesses, currentHarnessId]);
+  const currentHarness = useMemo(
+    () => harnesses.find((h) => h.id === currentHarnessId),
+    [harnesses, currentHarnessId],
+  );
+
+  const activeModelDescriptor = useMemo(
+    () => findModelDescriptor(currentHarness, currentModelId),
+    [currentHarness, currentModelId],
+  );
+
+  const activeModelEfforts = useMemo(
+    () => getModelEfforts(activeModelDescriptor),
+    [activeModelDescriptor],
+  );
+
+  const activeEffort = useMemo(
+    () => resolveActiveEffort(activeModelDescriptor, currentModelId, currentThinking),
+    [activeModelDescriptor, currentModelId, currentThinking],
+  );
+
+  const currentHarnessName = useMemo(
+    () => getHarnessDisplayName(currentHarness, currentHarnessId),
+    [currentHarness, currentHarnessId],
+  );
 
   const currentModelLabel = useMemo(() => {
-    for (const h of harnesses) {
-      if (h.id !== currentHarnessId) continue;
-      const m = h.models.find((x) => x.id === currentModelId);
-      if (m) return m.displayName;
+    if (activeModelDescriptor) {
+      return activeModelDescriptor.displayName;
     }
     return currentModelId;
-  }, [harnesses, currentHarnessId, currentModelId]);
+  }, [activeModelDescriptor, currentModelId]);
 
-  const filteredHarnesses = useMemo(() => {
+  const providerHarnesses = useMemo(() => {
+    return harnesses.filter((h) => h.models.length > 0 || h.available);
+  }, [harnesses]);
+
+  // Keep active provider tab synced with current harness when opening popover
+  useEffect(() => {
+    if (modelPopoverOpen) {
+      const hasCurrent = providerHarnesses.some((h) => String(h.id) === String(currentHarnessId));
+      if (hasCurrent) {
+        setActiveProviderTab(String(currentHarnessId));
+      } else if (providerHarnesses.length > 0) {
+        setActiveProviderTab(String(providerHarnesses[0]!.id));
+      }
+    }
+  }, [modelPopoverOpen, currentHarnessId, providerHarnesses]);
+
+  const effectiveProviderTab = useMemo(() => {
+    if (
+      activeProviderTab &&
+      providerHarnesses.some((h) => String(h.id) === activeProviderTab)
+    ) {
+      return activeProviderTab;
+    }
+    if (providerHarnesses.some((h) => String(h.id) === String(currentHarnessId))) {
+      return String(currentHarnessId);
+    }
+    return providerHarnesses[0] ? String(providerHarnesses[0].id) : '';
+  }, [activeProviderTab, providerHarnesses, currentHarnessId]);
+
+  const activeProviderHarness = useMemo(
+    () => providerHarnesses.find((h) => String(h.id) === effectiveProviderTab),
+    [providerHarnesses, effectiveProviderTab],
+  );
+
+  const searchFilteredHarnesses = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
-    return harnesses
-      .map((h) => ({
-        ...h,
-        models: q
-          ? h.models.filter(
-              (m) =>
-                m.id.toLowerCase().includes(q) ||
-                m.displayName.toLowerCase().includes(q) ||
-                h.name.toLowerCase().includes(q) ||
-                String(h.id).toLowerCase().includes(q),
-            )
-          : h.models,
-      }))
+    if (!q) return [];
+    return providerHarnesses
+      .map((h) => {
+        const groupLabel = getHarnessDisplayName(h).toLowerCase();
+        return {
+          ...h,
+          models: h.models.filter(
+            (m) =>
+              m.id.toLowerCase().includes(q) ||
+              (m.baseModelId ?? '').toLowerCase().includes(q) ||
+              m.displayName.toLowerCase().includes(q) ||
+              groupLabel.includes(q) ||
+              h.name.toLowerCase().includes(q) ||
+              String(h.id).toLowerCase().includes(q),
+          ),
+        };
+      })
       .filter((h) => h.models.length > 0);
-  }, [harnesses, modelSearch]);
+  }, [providerHarnesses, modelSearch]);
+
+  const appendAttachments = (incoming: ComposerAttachment[]) => {
+    if (incoming.length === 0) return;
+    setAttachments((prev) => {
+      const next = [...prev];
+      for (const item of incoming) {
+        if (!item.path) continue;
+        if (!next.some((existing) => existing.path === item.path)) {
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handlePickFilesClick = async () => {
+    if (window.tina?.pickFiles) {
+      try {
+        const picked = await window.tina.pickFiles();
+        if (picked && picked.length > 0) {
+          appendAttachments(
+            picked.map((f) => ({
+              name: f.name,
+              path: f.path,
+              kind: f.kind,
+              size: f.size,
+              mimeType: f.mimeType,
+            })),
+          );
+        }
+      } catch {
+        // Ignore dialog cancellation / IPC errors.
+      }
+      return;
+    }
+
+    // Graceful browser / non-Electron fallback
+    fileInputRef.current?.click();
+  };
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) {
+      appendAttachments(
+        files.map((file) => {
+          const filePath = extractLocalFilePath(file);
+          const kind = classifyFile(file.name, file.type || undefined);
+          return {
+            name: file.name,
+            path: filePath,
+            kind,
+            size: file.size,
+            ...(file.type ? { mimeType: file.type } : {}),
+          };
+        }),
+      );
+    }
+    e.target.value = '';
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+
+    const droppedFiles = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (droppedFiles.length === 0) return;
+
+    appendAttachments(
+      droppedFiles.map((file) => {
+        const filePath = extractLocalFilePath(file);
+        const kind = classifyFile(file.name, file.type || undefined);
+        return {
+          name: file.name || filePath.split('/').pop() || filePath,
+          path: filePath,
+          kind,
+          size: file.size,
+          ...(file.type ? { mimeType: file.type } : {}),
+        };
+      }),
+    );
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboardData = e.clipboardData;
+    if (!clipboardData) return;
+
+    const imageFiles: File[] = [];
+    if (clipboardData.items) {
+      for (const item of Array.from(clipboardData.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0 && clipboardData.files) {
+      for (const file of Array.from(clipboardData.files)) {
+        if (file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name)) {
+          imageFiles.push(file);
+        }
+      }
+    }
+
+    if (imageFiles.length === 0) return;
+
+    const pastedText = clipboardData.getData('text/plain');
+    if (!pastedText) {
+      e.preventDefault();
+    }
+
+    void (async () => {
+      for (const file of imageFiles) {
+        const fallbackName = file.name || `pasted-image-${Date.now()}.png`;
+        const mimeType = file.type || 'image/png';
+        if (window.tina?.saveClipboardImage) {
+          try {
+            const dataBase64 = await readFileAsBase64(file);
+            const saved = await window.tina.saveClipboardImage({
+              dataBase64,
+              mimeType,
+              fileName: fallbackName,
+            });
+            if (saved) {
+              appendAttachments([saved]);
+              continue;
+            }
+          } catch {
+            // Fall back to direct file metadata below.
+          }
+        }
+        const resolvedPath = extractLocalFilePath(file) || fallbackName;
+        appendAttachments([
+          {
+            name: fallbackName,
+            path: resolvedPath,
+            kind: 'image',
+            size: file.size,
+            mimeType,
+          },
+        ]);
+      }
+    })();
+  };
 
   const handleSend = async () => {
     if (!activeSession || isStreaming) return;
     const trimmed = draft.trim();
-    if (!trimmed) return;
+    if (!trimmed && attachments.length === 0) return;
 
     const linkedItemId =
       selectedItem && syncWithSelectedItem ? selectedItem.id : null;
@@ -157,14 +432,32 @@ export function CenterChatPane() {
     const outgoingAttachments = attachments;
     setAttachments([]);
 
+    const promptText =
+      trimmed ||
+      outgoingAttachments.map((a) => `Attached ${a.kind}: ${a.name}`).join('\n');
+
+    const outgoingModel = resolveOutgoingModelPayload(
+      activeModelDescriptor,
+      currentModelId,
+      currentThinking,
+    );
+
     await sendMessage({
       sessionId: activeSession.id,
-      prompt: trimmed,
+      prompt: promptText,
       linkedItemId,
-      attachments: outgoingAttachments.length > 0 ? outgoingAttachments : undefined,
+      attachments:
+        outgoingAttachments.length > 0
+          ? outgoingAttachments.map((a) => ({
+              path: a.path,
+              ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+            }))
+          : undefined,
       harnessId: currentHarnessId,
-      modelId: currentModelId,
-      thinkingLevel: currentThinking,
+      modelId: outgoingModel.modelId,
+      ...(outgoingModel.thinkingLevel
+        ? { thinkingLevel: outgoingModel.thinkingLevel }
+        : {}),
     });
   };
 
@@ -175,30 +468,45 @@ export function CenterChatPane() {
     }
   };
 
-  const handleSelectModel = async (harnessId: HarnessId, modelId: string) => {
+  const handleSelectModel = async (
+    harnessId: HarnessId,
+    model: HarnessModelDescriptor,
+  ) => {
     if (!activeSession) return;
     setModelPopoverOpen(false);
     setModelSearch('');
+
+    const desiredLevel = activeEffort?.level ?? currentThinking;
+    const reconciled = resolveEffortForModelSwitch(model, desiredLevel);
+
     if (harnessId !== activeSession.harnessId) {
-      await switchSessionHarness(activeSession.id, harnessId, modelId, currentThinking);
+      await switchSessionHarness(
+        activeSession.id,
+        harnessId,
+        reconciled.modelId,
+        reconciled.thinkingLevel,
+      );
     } else {
-      await switchSessionModel(activeSession.id, modelId, currentThinking);
+      await switchSessionModel(
+        activeSession.id,
+        reconciled.modelId,
+        reconciled.thinkingLevel,
+      );
     }
   };
 
-  const handleSelectThinking = async (level: ThinkingLevel) => {
+  const handleSelectEffort = async (option: HarnessModelEffortOption) => {
     if (!activeSession) return;
-    await switchSessionModel(activeSession.id, currentModelId, level);
-  };
-
-  const handleAddAttachment = () => {
-    const trimmed = attachmentPath.trim();
-    if (!trimmed) return;
-    setAttachments((prev) =>
-      prev.some((a) => a.path === trimmed) ? prev : [...prev, { path: trimmed }],
+    const nextModelId =
+      option.resolvedModelId ??
+      activeModelDescriptor?.baseModelId ??
+      activeModelDescriptor?.id ??
+      currentModelId;
+    await switchSessionModel(
+      activeSession.id,
+      nextModelId,
+      option.level as ThinkingLevel,
     );
-    setAttachmentPath('');
-    setAttachmentInputOpen(false);
   };
 
   const renderPreviewChipIcon = (chip: MessagePreviewChip) => {
@@ -211,13 +519,77 @@ export function CenterChatPane() {
     return <Globe size={14} strokeWidth={1.5} className="text-ink-secondary" />;
   };
 
+  const renderModelRow = (harnessId: HarnessId, available: boolean, m: HarnessModelDescriptor) => {
+    const selected =
+      harnessId === currentHarnessId && modelMatchesId(m, currentModelId);
+    const efforts = getModelEfforts(m);
+    const effortHint =
+      efforts.length > 1
+        ? `${efforts[0]!.label}–${efforts[efforts.length - 1]!.label}`
+        : efforts.length === 1
+          ? efforts[0]!.label
+          : null;
+
+    return (
+      <button
+        key={`${harnessId}:${m.id}`}
+        type="button"
+        disabled={!available}
+        onClick={() => void handleSelectModel(harnessId, m)}
+        className={`flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left transition-colors ${
+          !available
+            ? 'cursor-not-allowed opacity-45 text-ink-muted'
+            : selected
+              ? 'bg-[var(--bg-active)] text-ink font-medium'
+              : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+        }`}
+      >
+        <span className="truncate">{m.displayName}</span>
+        <span className="flex shrink-0 items-center gap-1.5">
+          {effortHint && (
+            <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[10.5px] font-normal text-ink-muted">
+              {effortHint}
+            </span>
+          )}
+          {selected && (
+            <Check size={14} strokeWidth={1.75} className="shrink-0 text-accent" />
+          )}
+        </span>
+      </button>
+    );
+  };
+
   return (
     <main
       data-testid="center-chat-pane"
-      className="flex h-full min-w-0 flex-1 flex-col bg-canvas"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative flex h-full min-w-0 flex-1 flex-col bg-canvas"
     >
-      {/* Ultra-minimal top header: Bot / Session title only (no monitor bars, no model dropdown) */}
-      <header className="tina-drag-region flex h-[var(--titlebar-h)] shrink-0 items-center justify-between px-5">
+      {/* Gentle Drag & Drop overlay */}
+      {isDraggingFiles && (
+        <div
+          data-testid="file-drop-overlay"
+          className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-[14px] border-2 border-dashed border-accent bg-[var(--bg-canvas)]/90 backdrop-blur-[2px]"
+        >
+          <Upload size={22} strokeWidth={1.6} className="text-accent" />
+          <p className="text-[13.5px] font-medium text-ink">
+            Drop files or images to attach
+          </p>
+          <p className="text-[12px] text-ink-muted">
+            Release to add directly to your message
+          </p>
+        </div>
+      )}
+
+      {/* Ultra-minimal top header: Bot / Session title only (no Rollover button) */}
+      <header
+        className={`tina-drag-region flex h-[var(--titlebar-h)] shrink-0 items-center justify-between pr-5 ${
+          sidebarCollapsed ? 'pl-[84px]' : 'pl-5'
+        }`}
+      >
         <div className="tina-no-drag flex min-w-0 items-center gap-2">
           {sidebarCollapsed && (
             <button
@@ -238,26 +610,6 @@ export function CenterChatPane() {
             {activeSession?.title ?? 'Workspace'}
           </h1>
         </div>
-
-        {isTinaHomeSession && (
-          <div className="tina-no-drag flex shrink-0 items-center">
-            <button
-              type="button"
-              onClick={() => void handleRollover()}
-              disabled={isStreaming || rollingOver}
-              aria-label="Rollover session"
-              title="Archive current Home session and start fresh with active Items context"
-              className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink disabled:opacity-40 transition-colors"
-            >
-              <RotateCw
-                size={13}
-                strokeWidth={1.5}
-                className={rollingOver ? 'animate-spin' : ''}
-              />
-              <span>Rollover</span>
-            </button>
-          </div>
-        )}
       </header>
 
       {/* Pure Conversation Stream (max 720px centered) */}
@@ -281,7 +633,7 @@ export function CenterChatPane() {
                 {activeBot?.name ?? 'Tina'} is ready
               </p>
               <p className="text-[13px] text-ink-muted">
-                Start a conversation, reference a file or diff, or open an Item on the right.
+                Start a conversation, drop files or images, or open an Item on the right.
               </p>
             </div>
           )}
@@ -571,64 +923,56 @@ export function CenterChatPane() {
                 : 'var(--shadow-composer)',
             }}
           >
-            {/* Attachments strip */}
-            {attachments.length > 0 && (
-              <div className="mb-2 flex flex-wrap gap-1.5 px-1">
-                {attachments.map((att) => (
-                  <span
-                    key={att.path}
-                    className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[12px] text-ink-secondary"
-                  >
-                    <Paperclip size={12} strokeWidth={1.5} />
-                    <span className="max-w-[200px] truncate">{att.path}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAttachments((prev) => prev.filter((a) => a.path !== att.path))
-                      }
-                      aria-label={`Remove ${att.path}`}
-                      className="text-ink-muted hover:text-ink"
-                    >
-                      <X size={12} strokeWidth={1.5} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+            {/* Hidden native file input fallback for non-Electron environments */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              aria-label="Choose files to attach"
+              data-testid="attachment-file-input"
+              onChange={handleFileInputChange}
+              className="hidden"
+            />
 
-            {/* Inline attachment path adder */}
-            {attachmentInputOpen && (
-              <div className="mb-2 flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1">
-                <input
-                  type="text"
-                  value={attachmentPath}
-                  onChange={(e) => setAttachmentPath(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddAttachment();
-                    } else if (e.key === 'Escape') {
-                      setAttachmentInputOpen(false);
-                    }
-                  }}
-                  placeholder="Enter file path (e.g. docs/ARCHITECTURE.md)..."
-                  className="flex-1 bg-transparent text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
-                  autoFocus
-                />
-                <button
-                  type="button"
-                  onClick={handleAddAttachment}
-                  className="rounded-xs bg-[var(--action-primary-bg)] px-2 py-0.5 text-[11.5px] text-[var(--action-primary-fg)]"
-                >
-                  Attach
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAttachmentInputOpen(false)}
-                  className="text-ink-muted hover:text-ink"
-                >
-                  <X size={14} strokeWidth={1.5} />
-                </button>
+            {/* Attachments chips strip */}
+            {attachments.length > 0 && (
+              <div
+                data-testid="composer-attachments"
+                className="mb-2 flex flex-wrap gap-1.5 px-1"
+              >
+                {attachments.map((att) => {
+                  const formattedSize = formatBytes(att.size);
+                  return (
+                    <span
+                      key={att.path}
+                      title={att.path}
+                      data-testid="composer-attachment-chip"
+                      className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[12px] text-ink-secondary"
+                    >
+                      {att.kind === 'image' ? (
+                        <ImageIcon size={12} strokeWidth={1.5} className="text-accent shrink-0" />
+                      ) : (
+                        <Paperclip size={12} strokeWidth={1.5} className="shrink-0" />
+                      )}
+                      <span className="max-w-[180px] truncate">{att.name}</span>
+                      {formattedSize && (
+                        <span className="text-[10.5px] text-ink-muted tabular-nums">
+                          {formattedSize}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachments((prev) => prev.filter((a) => a.path !== att.path))
+                        }
+                        aria-label={`Remove ${att.name}`}
+                        className="text-ink-muted hover:text-ink"
+                      >
+                        <X size={12} strokeWidth={1.5} />
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             )}
 
@@ -638,6 +982,7 @@ export function CenterChatPane() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
               onFocus={() => setFocusedComposer(true)}
               onBlur={() => setFocusedComposer(false)}
               rows={2}
@@ -649,18 +994,18 @@ export function CenterChatPane() {
             {/* Bottom toolbar */}
             <div className="flex items-center justify-between gap-2 pt-1.5">
               <div className="flex flex-wrap items-center gap-1">
-                {/* Attachment trigger */}
+                {/* Native file/image picker trigger */}
                 <button
                   type="button"
-                  onClick={() => setAttachmentInputOpen((v) => !v)}
-                  title="Attach file or context"
+                  onClick={() => void handlePickFilesClick()}
+                  title="Attach files or images"
                   aria-label="Attach file"
                   className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                 >
                   <Plus size={16} strokeWidth={1.5} />
                 </button>
 
-                {/* Combined Harness + Model hot-switch Popover (Base UI) */}
+                {/* Provider-grouped Harness + Model hot-switch Popover (Base UI) */}
                 <Popover.Root
                   open={modelPopoverOpen}
                   onOpenChange={setModelPopoverOpen}
@@ -671,96 +1016,152 @@ export function CenterChatPane() {
                   >
                     <span className="font-medium text-ink">{currentHarnessName}</span>
                     <span className="text-ink-muted">·</span>
-                    <span className="max-w-[160px] truncate">{currentModelLabel}</span>
+                    <span className="max-w-[180px] truncate">{currentModelLabel}</span>
                     <ChevronDown size={13} strokeWidth={1.5} className="text-ink-muted" />
                   </Popover.Trigger>
                   <Popover.Portal>
                     <Popover.Positioner side="top" align="start" sideOffset={8}>
-                      <Popover.Popup className="z-50 w-[290px] rounded-lg bg-elevated p-2 text-[12.5px] text-ink shadow-[var(--shadow-popover)]">
-                        <div className="mb-2 flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5">
+                      <Popover.Popup
+                        data-testid="model-picker-popover"
+                        className="z-50 w-[360px] rounded-lg bg-elevated p-2.5 text-[12.5px] text-ink shadow-[var(--shadow-popover)]"
+                      >
+                        <div className="mb-2 flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5">
                           <Search size={14} strokeWidth={1.5} className="text-ink-muted" />
                           <input
                             type="text"
                             value={modelSearch}
                             onChange={(e) => setModelSearch(e.target.value)}
-                            placeholder="Filter harness or model..."
+                            placeholder="Search models..."
+                            aria-label="Search models"
                             className="w-full bg-transparent text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
                           />
                         </div>
 
-                        <div className="max-h-[260px] overflow-y-auto space-y-2.5">
-                          {filteredHarnesses.map((h) => (
-                            <div key={h.id} className="space-y-0.5">
-                              <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-ink-muted">
-                                <span>{h.name}</span>
-                                <span
-                                  className={
-                                    h.available ? 'text-done' : 'text-ink-muted'
-                                  }
-                                >
-                                  {h.available ? h.version ?? 'ready' : 'not found'}
-                                </span>
+                        {modelSearch.trim() ? (
+                          <div
+                            data-testid="model-search-results"
+                            className="max-h-[260px] overflow-y-auto space-y-2.5"
+                          >
+                            {searchFilteredHarnesses.length === 0 ? (
+                              <div className="py-6 text-center text-[12px] text-ink-muted">
+                                No matching models
                               </div>
-                              {h.models.map((m) => {
-                                const selected =
-                                  h.id === currentHarnessId && m.id === currentModelId;
+                            ) : (
+                              searchFilteredHarnesses.map((h) => (
+                                <div key={h.id} className="space-y-0.5">
+                                  <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-ink-muted">
+                                    <span>{getHarnessDisplayName(h)}</span>
+                                    <span className={h.available ? 'text-done' : 'text-ink-muted'}>
+                                      {h.available ? h.version ?? 'ready' : 'not installed'}
+                                    </span>
+                                  </div>
+                                  {h.models.map((m) =>
+                                    renderModelRow(h.id, h.available, m),
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {/* Provider / Harness Tabs */}
+                            <div
+                              role="tablist"
+                              aria-label="Model providers"
+                              data-testid="model-provider-tabs"
+                              className="flex flex-wrap items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] p-1"
+                            >
+                              {providerHarnesses.map((h) => {
+                                const tabId = String(h.id);
+                                const isActiveTab = tabId === effectiveProviderTab;
                                 return (
                                   <button
-                                    key={`${h.id}:${m.id}`}
+                                    key={tabId}
                                     type="button"
-                                    disabled={!h.available}
-                                    onClick={() => void handleSelectModel(h.id, m.id)}
-                                    className={`flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left transition-colors ${
-                                      !h.available
-                                        ? 'cursor-not-allowed opacity-45 text-ink-muted'
-                                        : selected
-                                          ? 'bg-[var(--bg-active)] text-ink font-medium'
-                                          : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+                                    role="tab"
+                                    aria-selected={isActiveTab}
+                                    onClick={() => setActiveProviderTab(tabId)}
+                                    className={`inline-flex items-center gap-1.5 rounded-[5px] px-2 py-1 text-[11.5px] transition-colors ${
+                                      isActiveTab
+                                        ? 'bg-surface font-medium text-ink shadow-[var(--shadow-card)]'
+                                        : 'text-ink-muted hover:text-ink-secondary'
                                     }`}
                                   >
-                                    <span className="truncate">{m.displayName}</span>
-                                    {selected && (
-                                      <Check
-                                        size={14}
-                                        strokeWidth={1.75}
-                                        className="shrink-0 text-accent"
-                                      />
-                                    )}
+                                    <span
+                                      className={`h-1.5 w-1.5 rounded-full ${
+                                        h.available ? 'bg-done' : 'bg-ink-muted/40'
+                                      }`}
+                                    />
+                                    <span>{getHarnessDisplayName(h)}</span>
                                   </button>
                                 );
                               })}
                             </div>
-                          ))}
-                        </div>
+
+                            {/* Models in selected Provider group */}
+                            {activeProviderHarness && (
+                              <div
+                                data-testid="model-provider-list"
+                                className="max-h-[240px] overflow-y-auto space-y-0.5"
+                              >
+                                <div className="flex items-center justify-between px-2 py-0.5 text-[11px] text-ink-muted">
+                                  <span>{getHarnessDisplayName(activeProviderHarness)}</span>
+                                  <span
+                                    className={
+                                      activeProviderHarness.available
+                                        ? 'text-done'
+                                        : 'text-ink-muted'
+                                    }
+                                  >
+                                    {activeProviderHarness.available
+                                      ? activeProviderHarness.version ?? 'ready'
+                                      : 'not installed'}
+                                  </span>
+                                </div>
+                                {activeProviderHarness.models.map((m) =>
+                                  renderModelRow(
+                                    activeProviderHarness.id,
+                                    activeProviderHarness.available,
+                                    m,
+                                  ),
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </Popover.Popup>
                     </Popover.Positioner>
                   </Popover.Portal>
                 </Popover.Root>
 
-                {/* Thinking depth 3-level selector */}
-                <div
-                  role="group"
-                  aria-label="Thinking depth"
-                  className="inline-flex h-7 items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
-                >
-                  {THINKING_LEVELS.map((lvl) => {
-                    const active = currentThinking === lvl.value;
-                    return (
-                      <button
-                        key={lvl.value}
-                        type="button"
-                        onClick={() => void handleSelectThinking(lvl.value)}
-                        className={`h-6 rounded-[4px] px-2 text-[11.5px] transition-colors ${
-                          active
-                            ? 'bg-surface font-medium text-ink shadow-[var(--shadow-card)]'
-                            : 'text-ink-muted hover:text-ink-secondary'
-                        }`}
-                      >
-                        {lvl.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                {/* Dynamic Thinking Depth selector (hidden automatically when model has no efforts) */}
+                {activeModelEfforts.length > 0 && (
+                  <div
+                    role="group"
+                    aria-label="Thinking depth"
+                    data-testid="thinking-depth-control"
+                    className="inline-flex h-7 items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
+                  >
+                    {activeModelEfforts.map((opt) => {
+                      const active = activeEffort?.level === opt.level;
+                      return (
+                        <button
+                          key={opt.level}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => void handleSelectEffort(opt)}
+                          className={`h-6 rounded-[4px] px-2 text-[11.5px] transition-colors ${
+                            active
+                              ? 'bg-surface font-medium text-ink shadow-[var(--shadow-card)]'
+                              : 'text-ink-muted hover:text-ink-secondary'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* High-contrast monochrome Send / Atomic Stop button */}
@@ -778,7 +1179,10 @@ export function CenterChatPane() {
                 <button
                   type="button"
                   onClick={() => void handleSend()}
-                  disabled={!activeSession || draft.trim().length === 0}
+                  disabled={
+                    !activeSession ||
+                    (draft.trim().length === 0 && attachments.length === 0)
+                  }
                   aria-label="Send message"
                   title="Send message (Enter)"
                   className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"

@@ -22,12 +22,27 @@ export interface TinaHealthStatus {
   version: string | null;
 }
 
+export interface TinaPickedFile {
+  name: string;
+  path: string;
+  kind: 'image' | 'file';
+  size: number;
+  mimeType?: string;
+}
+
 export interface TinaDesktopBridge {
   readonly platform: NodeJS.Platform;
   getDaemonEndpoint(): Promise<TinaDaemonEndpoint>;
   checkDaemonHealth(): Promise<TinaHealthStatus>;
   openExternal(url: string): Promise<boolean>;
   windowControl(action: 'minimize' | 'maximize' | 'close'): Promise<boolean>;
+  pickFiles?(): Promise<TinaPickedFile[]>;
+  saveClipboardImage?(payload: {
+    dataBase64: string;
+    mimeType?: string;
+    fileName?: string;
+  }): Promise<TinaPickedFile | null>;
+  getPathForFile?(file: File): string | null;
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
   onNavigateItem?(listener: (payload: { itemId: string }) => void): () => void;

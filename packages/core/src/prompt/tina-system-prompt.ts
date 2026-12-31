@@ -2,7 +2,7 @@ import type { Bot, Item, Project } from '../domain/types.js';
 import type { MemoryInjectionBundle } from '../memory/paths.js';
 
 export interface TinaSystemPromptInput {
-  bot?: Pick<Bot, 'name' | 'slug' | 'role' | 'maxHops' | 'tokenBudget'>;
+  bot?: Pick<Bot, 'name' | 'slug' | 'role' | 'maxHops' | 'tokenBudget' | 'systemPrompt'>;
   project?: Pick<Project, 'name' | 'rootPath' | 'defaultBranch'> | null;
   item?: Pick<Item, 'id' | 'title' | 'status' | 'priority' | 'summary'> | null;
   memory?: MemoryInjectionBundle | null;
@@ -46,6 +46,10 @@ export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string
         '- When a decision requires human judgement, create an Item-scoped `Needs you` card with clear recommended options instead of guessing.',
       ].join('\n'),
     );
+  }
+
+  if (input.bot?.systemPrompt?.trim()) {
+    sections.push(`## Custom Persona & Instructions\n${input.bot.systemPrompt.trim()}`);
   }
 
   if (input.availableSpecialists && input.availableSpecialists.length > 0) {

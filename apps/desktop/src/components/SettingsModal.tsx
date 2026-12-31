@@ -1,10 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { Switch } from '@base-ui/react/switch';
 import {
-  Activity,
-  BookmarkPlus,
-  BookOpen,
+  Bot as BotIcon,
   Check,
   Clock,
   Copy,
@@ -13,7 +11,6 @@ import {
   Moon,
   Palette,
   Pencil,
-  Play,
   Plus,
   Radio,
   RefreshCw,
@@ -26,11 +23,17 @@ import {
   TINA_SYSTEM_BOT_ID,
   type Channel,
   type ChannelType,
-  type CronJob,
   type FilterRuleAction,
+  type HarnessId,
   type IngressProcessResult,
-  type MemoryLayer,
+  type ThinkingLevel,
 } from '@tina/core';
+import {
+  findModelDescriptor,
+  getHarnessDisplayName,
+  getModelEfforts,
+  resolveEffortForModelSwitch,
+} from '../lib/model-helpers.js';
 import { useTinaStore, type SettingsTabId } from '../store/useTinaStore.js';
 
 const NAV_ITEMS: Array<{
@@ -38,21 +41,11 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: typeof Palette;
 }> = [
-  { id: 'appearance', label: 'Appearance', icon: Palette },
-  { id: 'harnesses', label: 'Harnesses & Models', icon: Cpu },
-  { id: 'memory', label: 'Three-Layer Memory', icon: BookOpen },
-  { id: 'usage', label: 'Usage & Guardrails', icon: Activity },
-  { id: 'cron', label: 'Cron Jobs', icon: Clock },
-  { id: 'channels', label: 'Message Proxy', icon: Radio },
-];
-
-const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'UTC',
-  'America/Los_Angeles',
-  'America/New_York',
-  'Europe/London',
-  'Asia/Tokyo',
+  { id: 'appearance', label: '外观', icon: Palette },
+  { id: 'tina', label: 'Tina 总管', icon: BotIcon },
+  { id: 'harnesses', label: '模型与引擎', icon: Cpu },
+  { id: 'channels', label: '消息代理', icon: Radio },
+  { id: 'cron', label: '定时任务', icon: Clock },
 ];
 
 function parseChannelCfg(configJson: string): Record<string, unknown> {
@@ -80,21 +73,13 @@ export function SettingsModal() {
     harnesses,
     scanHarnesses,
     bots,
-    projects,
-    usageSummary,
+    updateBot,
     cronJobs,
     channels,
     filterRules,
     ingressStats,
-    readMemory,
-    writeMemory,
-    rememberRedline,
-    forgetMemory,
-    createCronJob,
-    updateCronJob,
     toggleCronJob,
     deleteCronJob,
-    triggerCronJob,
     createChannel,
     updateChannel,
     toggleChannel,
@@ -103,30 +88,25 @@ export function SettingsModal() {
     deleteFilterRule,
     simulateIngressMessage,
     refreshUsageAndAutomation,
-    setActiveSessionId,
     setSelectedItemId,
     notify,
   } = useTinaStore();
 
   const [scanning, setScanning] = useState(false);
 
-  // Memory tab state
-  const [memoryLayer, setMemoryLayer] = useState<MemoryLayer>('global');
-  const [memoryBotSlug, setMemoryBotSlug] = useState<string>('tina');
-  const [memoryProjectId, setMemoryProjectId] = useState<string>('');
-  const [memoryPath, setMemoryPath] = useState<string>('');
-  const [memoryContent, setMemoryContent] = useState<string>('');
-  const [redlineInput, setRedlineInput] = useState<string>('');
-  const [forgetInput, setForgetInput] = useState<string>('');
-
-  // Cron form state
-  const [editingCronId, setEditingCronId] = useState<string | null>(null);
-  const [cronName, setCronName] = useState('');
-  const [cronExpr, setCronExpr] = useState('0 9 * * 1-5');
-  const [cronTimezone, setCronTimezone] = useState('Asia/Shanghai');
-  const [cronBotId, setCronBotId] = useState<string>(TINA_SYSTEM_BOT_ID);
-  const [cronPrompt, setCronPrompt] = useState('');
-  const [triggeringCronId, setTriggeringCronId] = useState<string | null>(null);
+  // Tina coordinator settings state
+  const tinaBot = useMemo(
+    () =>
+      bots.find(
+        (b) => b.id === TINA_SYSTEM_BOT_ID || b.isSystem || b.isBuiltin,
+      ) ?? null,
+    [bots],
+  );
+  const [tinaHarnessId, setTinaHarnessId] = useState<string>('agy');
+  const [tinaModelId, setTinaModelId] = useState<string>('');
+  const [tinaThinkingLevel, setTinaThinkingLevel] = useState<ThinkingLevel>('medium');
+  const [tinaSystemPrompt, setTinaSystemPrompt] = useState<string>('');
+  const [savingTina, setSavingTina] = useState(false);
 
   // Channel form state
   const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
@@ -158,11 +138,25 @@ export function SettingsModal() {
   const [simResult, setSimResult] = useState<IngressProcessResult | null>(null);
   const [copiedDraft, setCopiedDraft] = useState(false);
 
+  // Sync Tina coordinator form when opening Settings or switching to Tina tab
   useEffect(() => {
-    if (
-      settingsOpen &&
-      (settingsTab === 'usage' || settingsTab === 'cron' || settingsTab === 'channels')
-    ) {
+    if (!settingsOpen || !tinaBot) return;
+    const defaultHarness =
+      tinaBot.defaultHarnessId ??
+      harnesses.find((h) => h.available)?.id ??
+      harnesses[0]?.id ??
+      'agy';
+    const harnessObj = harnesses.find((h) => h.id === defaultHarness);
+    const matchedModel =
+      findModelDescriptor(harnessObj, tinaBot.defaultModelId) ?? harnessObj?.models[0];
+    setTinaHarnessId(String(defaultHarness));
+    setTinaModelId(matchedModel?.baseModelId ?? matchedModel?.id ?? tinaBot.defaultModelId ?? '');
+    setTinaThinkingLevel(tinaBot.defaultThinkingLevel ?? 'medium');
+    setTinaSystemPrompt(tinaBot.systemPrompt ?? '');
+  }, [settingsOpen, tinaBot, harnesses]);
+
+  useEffect(() => {
+    if (settingsOpen && (settingsTab === 'cron' || settingsTab === 'channels')) {
       void refreshUsageAndAutomation();
     }
   }, [settingsOpen, settingsTab, refreshUsageAndAutomation]);
@@ -178,41 +172,57 @@ export function SettingsModal() {
     }
   }, [channels, ruleChannelId, simChannelId]);
 
-  useEffect(() => {
-    if (projects.length > 0 && !memoryProjectId) {
-      setMemoryProjectId(projects[0]!.id);
-    }
-  }, [projects, memoryProjectId]);
+  const selectedTinaHarness = useMemo(
+    () => harnesses.find((h) => String(h.id) === tinaHarnessId),
+    [harnesses, tinaHarnessId],
+  );
 
-  const loadSelectedMemory = async () => {
-    if (memoryLayer === 'project' && !memoryProjectId) {
-      setMemoryPath('');
-      setMemoryContent('');
-      return;
-    }
-    try {
-      const proj = projects.find((p) => p.id === memoryProjectId);
-      const res = await readMemory({
-        layer: memoryLayer,
-        botSlug: memoryBotSlug,
-        ...(memoryLayer === 'project' && proj
-          ? { projectId: proj.id, projectRoot: proj.rootPath }
-          : {}),
-      });
-      setMemoryPath(res.path);
-      setMemoryContent(res.content);
-    } catch {
-      setMemoryPath('');
-      setMemoryContent('');
-    }
+  const selectedTinaModel = useMemo(
+    () => findModelDescriptor(selectedTinaHarness, tinaModelId),
+    [selectedTinaHarness, tinaModelId],
+  );
+
+  const selectedTinaEfforts = useMemo(
+    () => getModelEfforts(selectedTinaModel),
+    [selectedTinaModel],
+  );
+
+  const handleTinaHarnessChange = (nextHarnessId: string) => {
+    setTinaHarnessId(nextHarnessId);
+    const nextHarness = harnesses.find((h) => String(h.id) === nextHarnessId);
+    const firstModel = nextHarness?.models[0];
+    const nextModelId = firstModel?.baseModelId ?? firstModel?.id ?? '';
+    setTinaModelId(nextModelId);
+    const reconciled = resolveEffortForModelSwitch(firstModel, tinaThinkingLevel);
+    setTinaThinkingLevel(reconciled.thinkingLevel);
   };
 
-  useEffect(() => {
-    if (settingsOpen && settingsTab === 'memory') {
-      void loadSelectedMemory();
+  const handleTinaModelChange = (nextModelId: string) => {
+    setTinaModelId(nextModelId);
+    const modelObj = findModelDescriptor(selectedTinaHarness, nextModelId);
+    const reconciled = resolveEffortForModelSwitch(modelObj, tinaThinkingLevel);
+    setTinaThinkingLevel(reconciled.thinkingLevel);
+  };
+
+  const handleSaveTinaConfig = async () => {
+    if (!tinaBot) return;
+    setSavingTina(true);
+    try {
+      const reconciled = resolveEffortForModelSwitch(
+        selectedTinaModel,
+        tinaThinkingLevel,
+      );
+      await updateBot({
+        botId: tinaBot.id,
+        defaultHarnessId: (tinaHarnessId || null) as HarnessId | null,
+        defaultModelId: tinaModelId.trim() ? reconciled.modelId : null,
+        defaultThinkingLevel: reconciled.thinkingLevel,
+        systemPrompt: tinaSystemPrompt.trim() ? tinaSystemPrompt.trim() : null,
+      });
+    } finally {
+      setSavingTina(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsOpen, settingsTab, memoryLayer, memoryBotSlug, memoryProjectId]);
+  };
 
   const handleRescan = async () => {
     setScanning(true);
@@ -220,105 +230,6 @@ export function SettingsModal() {
       await scanHarnesses(true);
     } finally {
       setScanning(false);
-    }
-  };
-
-  const handleSaveMemory = async () => {
-    const proj = projects.find((p) => p.id === memoryProjectId);
-    await writeMemory({
-      layer: memoryLayer,
-      content: memoryContent,
-      botSlug: memoryBotSlug,
-      ...(memoryLayer === 'project' && proj
-        ? { projectId: proj.id, projectRoot: proj.rootPath }
-        : {}),
-    });
-  };
-
-  const handleQuickRemember = async () => {
-    const text = redlineInput.trim();
-    if (!text) return;
-    const targetLayer: Exclude<MemoryLayer, 'bot_soul'> =
-      memoryLayer === 'bot_soul' ? 'bot_memory' : memoryLayer;
-    const proj = projects.find((p) => p.id === memoryProjectId);
-    await rememberRedline({
-      layer: targetLayer,
-      text,
-      botSlug: memoryBotSlug,
-      ...(targetLayer === 'project' && proj
-        ? { projectId: proj.id, projectRoot: proj.rootPath }
-        : {}),
-    });
-    setRedlineInput('');
-    await loadSelectedMemory();
-  };
-
-  const handleQuickForget = async () => {
-    const q = forgetInput.trim();
-    if (!q) return;
-    const targetLayer: Exclude<MemoryLayer, 'bot_soul'> =
-      memoryLayer === 'bot_soul' ? 'bot_memory' : memoryLayer;
-    const proj = projects.find((p) => p.id === memoryProjectId);
-    await forgetMemory({
-      layer: targetLayer,
-      query: q,
-      botSlug: memoryBotSlug,
-      ...(targetLayer === 'project' && proj
-        ? { projectId: proj.id, projectRoot: proj.rootPath }
-        : {}),
-    });
-    setForgetInput('');
-    await loadSelectedMemory();
-  };
-
-  const resetCronForm = () => {
-    setEditingCronId(null);
-    setCronName('');
-    setCronExpr('0 9 * * 1-5');
-    setCronTimezone('Asia/Shanghai');
-    setCronBotId(TINA_SYSTEM_BOT_ID);
-    setCronPrompt('');
-  };
-
-  const handleSaveCron = async () => {
-    if (!cronName.trim() || !cronExpr.trim() || !cronPrompt.trim()) return;
-    if (editingCronId) {
-      await updateCronJob({
-        cronJobId: editingCronId,
-        name: cronName.trim(),
-        scheduleExpr: cronExpr.trim(),
-        timezone: cronTimezone,
-        botId: cronBotId,
-        promptTemplate: cronPrompt.trim(),
-      });
-    } else {
-      await createCronJob({
-        name: cronName.trim(),
-        scheduleExpr: cronExpr.trim(),
-        timezone: cronTimezone,
-        botId: cronBotId,
-        promptTemplate: cronPrompt.trim(),
-        enabled: true,
-      });
-    }
-    resetCronForm();
-  };
-
-  const startEditCron = (job: CronJob) => {
-    setEditingCronId(job.id);
-    setCronName(job.name);
-    setCronExpr(job.scheduleExpr);
-    setCronTimezone(job.timezone || 'UTC');
-    setCronBotId(job.botId);
-    setCronPrompt(job.promptTemplate);
-  };
-
-  const handleTriggerCron = async (cronJobId: string) => {
-    setTriggeringCronId(cronJobId);
-    try {
-      await triggerCronJob(cronJobId);
-    } finally {
-      setTriggeringCronId(null);
     }
   };
 
@@ -379,7 +290,8 @@ export function SettingsModal() {
     }
 
     const parsedDebounce = Number.parseInt(debounceMs, 10);
-    const safeDebounce = Number.isFinite(parsedDebounce) && parsedDebounce >= 0 ? parsedDebounce : 5000;
+    const safeDebounce =
+      Number.isFinite(parsedDebounce) && parsedDebounce >= 0 ? parsedDebounce : 5000;
 
     if (editingChannelId) {
       await updateChannel({
@@ -456,10 +368,14 @@ export function SettingsModal() {
         <Dialog.Backdrop className="fixed inset-0 z-40 bg-[var(--scrim)] backdrop-blur-[2px]" />
         <Dialog.Popup
           data-testid="settings-modal"
-          className="fixed left-1/2 top-1/2 z-50 flex h-[min(680px,88vh)] w-[min(900px,94vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[14px] bg-elevated text-ink shadow-[var(--shadow-popover)]"
+          className="fixed left-1/2 top-1/2 z-50 flex h-[min(660px,88vh)] w-[min(880px,94vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[14px] bg-elevated text-ink shadow-[var(--shadow-popover)]"
         >
-          {/* Left Settings Category Navigation */}
-          <nav className="flex w-[210px] shrink-0 flex-col bg-sidebar p-3 select-none">
+          {/* Left Settings Navigation: strictly 5 calm tabs */}
+          <nav
+            aria-label="Settings navigation"
+            data-testid="settings-nav"
+            className="flex w-[200px] shrink-0 flex-col bg-sidebar p-3 select-none"
+          >
             <div className="px-2 pb-3 pt-1">
               <Dialog.Title className="text-[14px] font-semibold tracking-tight text-ink">
                 Settings
@@ -473,6 +389,7 @@ export function SettingsModal() {
                   <button
                     key={item.id}
                     type="button"
+                    data-testid={`settings-tab-${item.id}`}
                     onClick={() => setSettingsTab(item.id)}
                     className={`flex h-8 w-full items-center gap-2 rounded-sm px-2.5 text-left text-[12.5px] transition-colors ${
                       active
@@ -488,7 +405,7 @@ export function SettingsModal() {
             </div>
           </nav>
 
-          {/* Right Settings Form Area */}
+          {/* Right Settings Content Area */}
           <div className="flex min-w-0 flex-1 flex-col bg-canvas">
             <div className="flex h-12 shrink-0 items-center justify-between px-6">
               <h2 className="text-[14px] font-semibold text-ink">
@@ -504,9 +421,9 @@ export function SettingsModal() {
             <div className="tina-inset-divider" />
 
             <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-              {/* 1. Appearance */}
+              {/* 1. 外观 */}
               {settingsTab === 'appearance' && (
-                <div className="space-y-5">
+                <div data-testid="settings-appearance-panel" className="space-y-5">
                   <div className="space-y-2.5">
                     <div className="text-[13px] font-medium text-ink">Theme</div>
                     <div className="grid grid-cols-2 gap-3">
@@ -595,12 +512,121 @@ export function SettingsModal() {
                 </div>
               )}
 
-              {/* 2. Harnesses & Models */}
+              {/* 2. Tina 总管 */}
+              {settingsTab === 'tina' && (
+                <div data-testid="settings-tina-panel" className="space-y-4">
+                  <p className="text-[12.5px] text-ink-secondary">
+                    Tina 是内置默认总管，不可删除。可在此配置她的默认引擎、默认模型与人设指令。
+                  </p>
+
+                  <div className="space-y-3.5 rounded-md bg-surface p-4 shadow-[var(--shadow-card)]">
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="block space-y-1.5">
+                        <span className="text-[12px] font-medium text-ink-secondary">
+                          默认引擎
+                        </span>
+                        <select
+                          aria-label="Tina default engine"
+                          value={tinaHarnessId}
+                          onChange={(e) => handleTinaHarnessChange(e.target.value)}
+                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink focus:outline-none"
+                        >
+                          {harnesses.map((h) => (
+                            <option key={h.id} value={h.id}>
+                              {getHarnessDisplayName(h)}
+                              {h.available ? '' : ' (未安装)'}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="block space-y-1.5">
+                        <span className="text-[12px] font-medium text-ink-secondary">
+                          默认模型
+                        </span>
+                        <select
+                          aria-label="Tina default model"
+                          value={tinaModelId}
+                          onChange={(e) => handleTinaModelChange(e.target.value)}
+                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink focus:outline-none"
+                        >
+                          {(selectedTinaHarness?.models ?? []).length === 0 ? (
+                            <option value="">Default</option>
+                          ) : (
+                            (selectedTinaHarness?.models ?? []).map((m) => (
+                              <option key={m.id} value={m.baseModelId ?? m.id}>
+                                {m.displayName}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                    </div>
+
+                    {selectedTinaEfforts.length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className="text-[12px] font-medium text-ink-secondary">
+                          默认思考深度
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedTinaEfforts.map((opt) => {
+                            const active = tinaThinkingLevel === opt.level;
+                            return (
+                              <button
+                                key={opt.level}
+                                type="button"
+                                onClick={() =>
+                                  setTinaThinkingLevel(opt.level as ThinkingLevel)
+                                }
+                                className={`rounded-sm px-2.5 py-1 text-[12px] transition-colors ${
+                                  active
+                                    ? 'bg-[var(--action-primary-bg)] font-medium text-[var(--action-primary-fg)]'
+                                    : 'bg-[var(--bg-surface-soft)] text-ink-secondary hover:text-ink'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="block space-y-1.5">
+                      <span className="text-[12px] font-medium text-ink-secondary">
+                        人设指令 (System Prompt)
+                      </span>
+                      <textarea
+                        aria-label="Tina system prompt"
+                        value={tinaSystemPrompt}
+                        onChange={(e) => setTinaSystemPrompt(e.target.value)}
+                        rows={6}
+                        placeholder="例如：优先用简洁中文汇报，动手改代码前先说明影响范围..."
+                        className="w-full rounded-sm bg-[var(--bg-surface-soft)] p-3 text-[12.5px] leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none"
+                      />
+                    </label>
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        aria-label="Save Tina settings"
+                        disabled={!tinaBot || savingTina}
+                        onClick={() => void handleSaveTinaConfig()}
+                        className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-45"
+                      >
+                        {savingTina ? '保存中...' : '保存配置'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 3. 模型与引擎 */}
               {settingsTab === 'harnesses' && (
-                <div className="space-y-4">
+                <div data-testid="settings-harnesses-panel" className="space-y-4">
                   <div className="flex items-center justify-between">
                     <p className="text-[12.5px] text-ink-secondary">
-                      Read-only local discovery of installed CLI harnesses and models.
+                      只读探测本机已安装的 CLI 引擎与可用模型。
                     </p>
                     <button
                       type="button"
@@ -626,7 +652,7 @@ export function SettingsModal() {
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="text-[13px] font-medium text-ink">
-                              {h.name}
+                              {getHarnessDisplayName(h)}
                             </span>
                             {h.version && (
                               <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
@@ -653,14 +679,22 @@ export function SettingsModal() {
 
                         {h.models.length > 0 && (
                           <div className="flex flex-wrap gap-1.5 pt-1">
-                            {h.models.map((m) => (
-                              <span
-                                key={m.id}
-                                className="rounded-xs bg-[var(--bg-surface-soft)] px-2 py-0.5 font-mono text-[11px] text-ink-secondary"
-                              >
-                                {m.displayName}
-                              </span>
-                            ))}
+                            {h.models.map((m) => {
+                              const efforts = getModelEfforts(m);
+                              return (
+                                <span
+                                  key={m.id}
+                                  className="inline-flex items-center gap-1 rounded-xs bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-ink-secondary"
+                                >
+                                  <span>{m.displayName}</span>
+                                  {efforts.length > 0 && (
+                                    <span className="font-mono text-[10px] text-ink-muted">
+                                      ({efforts.length})
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -669,380 +703,7 @@ export function SettingsModal() {
                 </div>
               )}
 
-              {/* 3. Three-Layer Memory */}
-              {settingsTab === 'memory' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(
-                      [
-                        ['global', 'Global MEMORY.md'],
-                        ['bot_soul', 'Bot SOUL.md'],
-                        ['bot_memory', 'Bot MEMORY.md'],
-                        ['project', 'Project context.md'],
-                      ] as const
-                    ).map(([layer, label]) => (
-                      <button
-                        key={layer}
-                        type="button"
-                        onClick={() => setMemoryLayer(layer)}
-                        className={`rounded-sm px-2.5 py-1 text-[12px] transition-colors ${
-                          memoryLayer === layer
-                            ? 'bg-[var(--action-primary-bg)] font-medium text-[var(--action-primary-fg)]'
-                            : 'bg-surface text-ink-secondary hover:text-ink shadow-[var(--shadow-card)]'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {(memoryLayer === 'bot_soul' || memoryLayer === 'bot_memory') && (
-                    <select
-                      aria-label="Select bot for memory"
-                      value={memoryBotSlug}
-                      onChange={(e) => setMemoryBotSlug(e.target.value)}
-                      className="rounded-sm bg-surface px-2.5 py-1.5 text-[12.5px] text-ink shadow-[var(--shadow-card)]"
-                    >
-                      {bots.map((b) => (
-                        <option key={b.id} value={b.slug}>
-                          {b.name} ({b.slug})
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {memoryLayer === 'project' && (
-                    <select
-                      aria-label="Select project for memory"
-                      value={memoryProjectId}
-                      onChange={(e) => setMemoryProjectId(e.target.value)}
-                      className="rounded-sm bg-surface px-2.5 py-1.5 text-[12.5px] text-ink shadow-[var(--shadow-card)]"
-                    >
-                      {projects.length === 0 ? (
-                        <option value="">No registered projects</option>
-                      ) : (
-                        projects.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  )}
-
-                  {memoryPath && (
-                    <div className="truncate font-mono text-[11px] text-ink-muted">
-                      {memoryPath}
-                    </div>
-                  )}
-
-                  <textarea
-                    value={memoryContent}
-                    onChange={(e) => setMemoryContent(e.target.value)}
-                    rows={8}
-                    placeholder="# Markdown memory..."
-                    className="w-full rounded-md bg-surface p-3 font-mono text-[12.5px] leading-relaxed text-ink shadow-[var(--shadow-card)] focus:outline-none"
-                  />
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveMemory()}
-                      className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)]"
-                    >
-                      Save Markdown
-                    </button>
-                  </div>
-
-                  {memoryLayer !== 'bot_soul' && (
-                    <div className="grid grid-cols-1 gap-2.5 rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={redlineInput}
-                          onChange={(e) => setRedlineInput(e.target.value)}
-                          placeholder="Add a durable redline (auto-dated & deduplicated)..."
-                          className="flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickRemember()}
-                          className="inline-flex items-center gap-1 rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)]"
-                        >
-                          <BookmarkPlus size={14} strokeWidth={1.5} />
-                          <span>Remember</span>
-                        </button>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={forgetInput}
-                          onChange={(e) => setForgetInput(e.target.value)}
-                          placeholder="Delete entries matching keyword..."
-                          className="flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickForget()}
-                          className="inline-flex items-center gap-1 rounded-sm bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[12px] font-medium text-danger"
-                        >
-                          <Trash2 size={14} strokeWidth={1.5} />
-                          <span>Forget</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 4. Usage & Guardrails */}
-              {settingsTab === 'usage' && (
-                <div className="space-y-5">
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
-                      <div className="text-[11.5px] text-ink-muted">Total Tokens</div>
-                      <div className="mt-1 text-[18px] font-semibold tabular-nums text-ink">
-                        {usageSummary.totalTokens.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
-                      <div className="text-[11.5px] text-ink-muted">Input / Output</div>
-                      <div className="mt-1 text-[14px] font-medium tabular-nums text-ink">
-                        {usageSummary.totalInputTokens.toLocaleString()} /{' '}
-                        {usageSummary.totalOutputTokens.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
-                      <div className="text-[11.5px] text-ink-muted">Estimated Cost</div>
-                      <div className="mt-1 text-[18px] font-semibold tabular-nums text-ink">
-                        ${usageSummary.totalCostUsd.toFixed(4)}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="text-[13px] font-medium text-ink">
-                      Cross-Bot Circuit Breaker Thresholds
-                    </div>
-                    <p className="text-[12px] text-ink-secondary">
-                      Every cross-Bot invocation requires an Item ID. Exceeding max hops or token budget automatically trips a Needs you approval card inside that Item.
-                    </p>
-                    <div className="space-y-1.5">
-                      {bots.map((bot) => (
-                        <div
-                          key={bot.id}
-                          className="flex items-center justify-between rounded-md bg-surface px-3.5 py-2.5 text-[12.5px] shadow-[var(--shadow-card)]"
-                        >
-                          <span className="font-medium text-ink">{bot.name}</span>
-                          <span className="tabular-nums font-mono text-[12px] text-ink-secondary">
-                            max {bot.maxHops} hops · {bot.tokenBudget.toLocaleString()} tokens
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 5. Built-in Cron Jobs */}
-              {settingsTab === 'cron' && (
-                <div data-testid="settings-cron-panel" className="space-y-4">
-                  <p className="text-[12.5px] text-ink-secondary">
-                    Resident 5-field cron scheduler (`min hour dom month dow`) with IANA timezone conversion and one-click manual test execution.
-                  </p>
-
-                  <div className="grid grid-cols-1 gap-2.5 rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)]">
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        aria-label="Cron job name"
-                        value={cronName}
-                        onChange={(e) => setCronName(e.target.value)}
-                        placeholder="Job name (e.g. Morning Digest)"
-                        className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Cron schedule expression"
-                        value={cronExpr}
-                        onChange={(e) => setCronExpr(e.target.value)}
-                        placeholder="0 9 * * 1-5"
-                        className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12px] text-ink focus:outline-none"
-                      />
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <select
-                        aria-label="Cron timezone"
-                        value={cronTimezone}
-                        onChange={(e) => setCronTimezone(e.target.value)}
-                        className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink focus:outline-none"
-                      >
-                        {COMMON_TIMEZONES.map((tz) => (
-                          <option key={tz} value={tz}>
-                            {tz}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        aria-label="Cron target bot"
-                        value={cronBotId}
-                        onChange={(e) => setCronBotId(e.target.value)}
-                        className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink focus:outline-none"
-                      >
-                        {bots.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            Bot: {b.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        aria-label="Cron prompt template"
-                        value={cronPrompt}
-                        onChange={(e) => setCronPrompt(e.target.value)}
-                        placeholder="Prompt template executed when triggered..."
-                        className="flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink placeholder:text-ink-muted focus:outline-none"
-                      />
-                      {editingCronId && (
-                        <button
-                          type="button"
-                          onClick={resetCronForm}
-                          className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink-secondary hover:text-ink"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveCron()}
-                        className="inline-flex items-center gap-1 rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)]"
-                      >
-                        <Plus size={14} strokeWidth={1.5} />
-                        <span>{editingCronId ? 'Save' : 'Add Job'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    {cronJobs.length === 0 && (
-                      <div className="rounded-md bg-surface p-4 text-center text-[12.5px] text-ink-muted shadow-[var(--shadow-card)]">
-                        No scheduled cron jobs yet.
-                      </div>
-                    )}
-                    {cronJobs.map((job) => {
-                      const statusCls =
-                        job.lastStatus === 'succeeded'
-                          ? 'bg-[var(--status-done-soft)] text-done'
-                          : job.lastStatus === 'failed'
-                            ? 'bg-[var(--status-error-soft)] text-danger'
-                            : job.lastStatus === 'running'
-                              ? 'bg-[var(--status-running-soft)] text-running'
-                              : 'bg-[var(--status-waiting-soft)] text-ink-muted';
-                      return (
-                        <div
-                          key={job.id}
-                          data-testid={`cron-job-${job.id}`}
-                          className="rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)] space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-[13px] font-medium text-ink">
-                                  {job.name}
-                                </span>
-                                <span className={`rounded-xs px-1.5 py-0.5 text-[10.5px] font-medium ${statusCls}`}>
-                                  {job.lastStatus}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 truncate font-mono text-[11.5px] text-ink-muted">
-                                {job.scheduleExpr} · {job.timezone}
-                              </div>
-                            </div>
-
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleTriggerCron(job.id)}
-                                disabled={triggeringCronId === job.id}
-                                aria-label={`Test ${job.name}`}
-                                className="inline-flex h-7 items-center gap-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 text-[11.5px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink disabled:opacity-50"
-                              >
-                                <Play size={12} strokeWidth={1.5} />
-                                <span>
-                                  {triggeringCronId === job.id ? 'Running...' : 'Test now'}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => startEditCron(job)}
-                                aria-label={`Edit ${job.name}`}
-                                className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
-                              >
-                                <Pencil size={13} strokeWidth={1.5} />
-                              </button>
-                              <Switch.Root
-                                checked={job.enabled}
-                                onCheckedChange={() => void toggleCronJob(job)}
-                                aria-label={`Toggle ${job.name}`}
-                                className={`relative h-5 w-9 rounded-full transition-colors ${
-                                  job.enabled ? 'bg-accent' : 'bg-[var(--bg-active)]'
-                                }`}
-                              >
-                                <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition-transform data-[checked]:translate-x-4" />
-                              </Switch.Root>
-                              <button
-                                type="button"
-                                onClick={() => void deleteCronJob(job.id)}
-                                aria-label={`Delete ${job.name}`}
-                                className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:text-danger"
-                              >
-                                <Trash2 size={14} strokeWidth={1.5} />
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="text-[12px] text-ink-secondary">
-                            {job.promptTemplate}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-ink-muted">
-                            {job.lastRunAt && (
-                              <span className="font-mono">
-                                Last run: {new Date(job.lastRunAt).toLocaleString()}
-                              </span>
-                            )}
-                            {job.nextRunAt && job.enabled && (
-                              <span className="font-mono">
-                                Next: {new Date(job.nextRunAt).toLocaleString()}
-                              </span>
-                            )}
-                            {job.lastSessionId && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActiveSessionId(job.lastSessionId!);
-                                  setSettingsOpen(false);
-                                }}
-                                className="inline-flex items-center gap-1 text-accent hover:underline"
-                              >
-                                <ExternalLink size={11} strokeWidth={1.5} />
-                                <span>Open session</span>
-                              </button>
-                            )}
-                            {job.lastError && (
-                              <span className="text-danger">{job.lastError}</span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* 6. Message Proxy Channels, Pre-filter & Simulator */}
+              {/* 4. 消息代理 */}
               {settingsTab === 'channels' && (
                 <div data-testid="settings-channels-panel" className="space-y-5">
                   <p className="text-[12.5px] text-ink-secondary">
@@ -1495,6 +1156,88 @@ export function SettingsModal() {
                         </div>
                       )}
                     </section>
+                  )}
+                </div>
+              )}
+
+              {/* 5. 定时任务 (Minimal list only: toggle + delete, no manual create form) */}
+              {settingsTab === 'cron' && (
+                <div data-testid="settings-cron-panel" className="space-y-3">
+                  {cronJobs.length === 0 ? (
+                    <div
+                      data-testid="cron-empty-state"
+                      className="rounded-md bg-surface px-5 py-8 text-center shadow-[var(--shadow-card)] space-y-1.5"
+                    >
+                      <div className="text-[13px] font-medium text-ink">暂无定时任务</div>
+                      <p className="text-[12px] text-ink-muted">
+                        定时任务由 Tina 自动创建与管理，你可以在这里随时启用、暂停或删除已有任务。
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {cronJobs.map((job) => {
+                        const statusCls =
+                          job.lastStatus === 'succeeded'
+                            ? 'bg-[var(--status-done-soft)] text-done'
+                            : job.lastStatus === 'failed'
+                              ? 'bg-[var(--status-error-soft)] text-danger'
+                              : job.lastStatus === 'running'
+                                ? 'bg-[var(--status-running-soft)] text-running'
+                                : 'bg-[var(--status-waiting-soft)] text-ink-muted';
+                        return (
+                          <div
+                            key={job.id}
+                            data-testid={`cron-job-${job.id}`}
+                            className="flex items-center justify-between gap-3 rounded-md bg-surface px-4 py-3 shadow-[var(--shadow-card)]"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-[13px] font-medium text-ink">
+                                  {job.name}
+                                </span>
+                                <span
+                                  className={`rounded-xs px-1.5 py-0.5 text-[10.5px] font-medium ${statusCls}`}
+                                >
+                                  {job.lastStatus}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-ink-muted">
+                                <span className="font-mono">
+                                  {job.scheduleExpr} · {job.timezone}
+                                </span>
+                                <span>
+                                  上次运行：
+                                  {job.lastRunAt
+                                    ? new Date(job.lastRunAt).toLocaleString()
+                                    : '尚未运行'}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2.5">
+                              <Switch.Root
+                                checked={job.enabled}
+                                onCheckedChange={() => void toggleCronJob(job)}
+                                aria-label={`Toggle ${job.name}`}
+                                className={`relative h-5 w-9 rounded-full transition-colors ${
+                                  job.enabled ? 'bg-accent' : 'bg-[var(--bg-active)]'
+                                }`}
+                              >
+                                <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition-transform data-[checked]:translate-x-4" />
+                              </Switch.Root>
+                              <button
+                                type="button"
+                                onClick={() => void deleteCronJob(job.id)}
+                                aria-label={`Delete ${job.name}`}
+                                className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:text-danger transition-colors"
+                              >
+                                <Trash2 size={14} strokeWidth={1.5} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}

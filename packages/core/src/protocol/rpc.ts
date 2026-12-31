@@ -217,6 +217,7 @@ export interface RpcMethodMap {
       name: string;
       role?: Bot['role'];
       description?: string | null;
+      systemPrompt?: string | null;
       avatar?: string | null;
       defaultHarnessId?: HarnessId | null;
       defaultModelId?: string | null;
@@ -231,6 +232,7 @@ export interface RpcMethodMap {
       botId: string;
       name?: string;
       description?: string | null;
+      systemPrompt?: string | null;
       defaultHarnessId?: HarnessId | null;
       defaultModelId?: string | null;
       defaultThinkingLevel?: ThinkingLevel;

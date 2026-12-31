@@ -1,6 +1,9 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, ipcMain, Notification, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
 import {
   createRpcError,
   JsonRpcErrorCode,
@@ -40,9 +43,50 @@ interface SmokePaneMetrics {
   height: number;
 }
 
+interface PickedFileInfo {
+  name: string;
+  path: string;
+  kind: 'image' | 'file';
+  size: number;
+  mimeType?: string;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
+};
+
+const EXT_BY_IMAGE_MIME: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+};
+
+function classifyLocalFile(filePath: string): { kind: 'image' | 'file'; mimeType?: string } {
+  const ext = path.extname(filePath).toLowerCase();
+  const imageMime = IMAGE_MIME_BY_EXT[ext];
+  if (imageMime) {
+    return { kind: 'image', mimeType: imageMime };
+  }
+  return { kind: 'file' };
+}
+
 interface SmokeDomSnapshot {
   url: string;
   tinaBridgeType: string;
+  hasPickFiles: boolean;
   daemonHealth: {
     healthy: boolean;
     httpUrl: string;
@@ -175,7 +219,7 @@ function createMainWindow(): BrowserWindow {
     show: !IS_SMOKE_MODE,
     backgroundColor: '#faf9f6',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 12 } : undefined,
+    trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 13 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -244,6 +288,7 @@ const SMOKE_INSPECT_SCRIPT = `(async () => {
   return {
     url: window.location.href,
     tinaBridgeType: typeof window.tina,
+    hasPickFiles: typeof window.tina?.pickFiles === 'function',
     daemonHealth,
     rootHtmlLength: root ? root.innerHTML.length : 0,
     hasErrorBoundary: Boolean(document.querySelector('[data-testid="app-error-boundary"]')),
@@ -275,6 +320,7 @@ function isSmokeDomReady(dom: SmokeDomSnapshot | null): boolean {
   if (!dom) return false;
   return (
     dom.tinaBridgeType === 'object' &&
+    dom.hasPickFiles === true &&
     dom.daemonHealth?.healthy === true &&
     dom.rootHtmlLength > 0 &&
     !dom.hasErrorBoundary &&
@@ -467,6 +513,81 @@ function registerIpcHandlers(): void {
         win.close();
       }
       return true;
+    },
+  );
+
+  ipcMain.handle('tina:pick-files', async (event): Promise<PickedFileInfo[]> => {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: 'Attach files or images',
+      properties: ['openFile', 'multiSelections'],
+    };
+    const result = win
+      ? await dialog.showOpenDialog(win, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+
+    const picked: PickedFileInfo[] = [];
+    for (const filePath of result.filePaths) {
+      try {
+        const stat = await fs.stat(filePath);
+        if (!stat.isFile()) continue;
+        const { kind, mimeType } = classifyLocalFile(filePath);
+        picked.push({
+          name: path.basename(filePath),
+          path: filePath,
+          kind,
+          size: stat.size,
+          ...(mimeType ? { mimeType } : {}),
+        });
+      } catch {
+        // Skip unreadable entries.
+      }
+    }
+    return picked;
+  });
+
+  ipcMain.handle(
+    'tina:save-clipboard-image',
+    async (
+      _event,
+      payload: { dataBase64?: string; mimeType?: string; fileName?: string },
+    ): Promise<PickedFileInfo | null> => {
+      if (!payload || typeof payload.dataBase64 !== 'string' || !payload.dataBase64.trim()) {
+        return null;
+      }
+      const rawBase64 = payload.dataBase64.replace(/^data:[^;]+;base64,/, '');
+      const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.length === 0 || buffer.length > 25 * 1024 * 1024) {
+        return null;
+      }
+
+      const mimeType =
+        typeof payload.mimeType === 'string' && payload.mimeType.startsWith('image/')
+          ? payload.mimeType
+          : 'image/png';
+      const ext = EXT_BY_IMAGE_MIME[mimeType] ?? '.png';
+      const attachmentsDir = path.join(os.tmpdir(), 'tina-attachments');
+      await fs.mkdir(attachmentsDir, { recursive: true });
+
+      const rawName =
+        typeof payload.fileName === 'string' && payload.fileName.trim()
+          ? path.basename(payload.fileName.trim()).replace(/[^a-zA-Z0-9._-]/g, '_')
+          : `pasted-image-${Date.now()}${ext}`;
+      const finalName = path.extname(rawName) ? rawName : `${rawName}${ext}`;
+      const uniqueName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${finalName}`;
+      const targetPath = path.join(attachmentsDir, uniqueName);
+
+      await fs.writeFile(targetPath, buffer);
+      return {
+        name: finalName,
+        path: targetPath,
+        kind: 'image',
+        size: buffer.length,
+        mimeType,
+      };
     },
   );
 

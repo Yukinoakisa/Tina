@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { TINA_SYSTEM_BOT_ID, type HarnessAdapter, type HarnessId } from '@tina/core';
+import {
+  buildTinaSystemPrompt,
+  TINA_SYSTEM_BOT_ID,
+  type HarnessAdapter,
+  type HarnessId,
+} from '@tina/core';
 import {
   buildAgyArgs,
   buildClaudeArgs,
@@ -18,6 +23,7 @@ import {
   parseClaudeJsonLine,
   parseCodexJsonLine,
   parseDshJsonLine,
+  resolveAgyInvocationModel,
   resolveDshModelSelection,
   shouldPassAgyEffort,
   type StreamParseState,
@@ -290,52 +296,86 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
   });
 
   it('constructs exact CLI args and parses streaming JSONL accurately across agy, dsh, codex, and claude', async () => {
-    // 1. agy: effort-suffixed models and fixed-effort models must never receive conflicting --effort
+    // 1. agy: aggregate effort-suffixed variants into 1 base model and never emit conflicting --effort
     const agyModels = parseAgyModelsOutput(
       [
         'Fetching available models...',
-        'example-model-high\tExample Model (High)',
-        'example-model-medium\tExample Model (Medium)',
-        'example-model-low\tExample Model (Low)',
-        'example-model-xhigh\tExample Model (XHigh)',
+        'alpha-model-high\tAlpha Model (High)',
+        'alpha-model-medium\tAlpha Model (Medium)',
+        'alpha-model-low\tAlpha Model (Low)',
+        'alpha-model-xhigh\tAlpha Model (XHigh)',
         'example-orchestrator\tExample Orchestrator',
       ].join('\n'),
     );
-    expect(agyModels.find((m) => m.id === 'example-model-high')?.tags).toContain(
-      'effort-embedded',
-    );
-    expect(agyModels.find((m) => m.id === 'example-orchestrator')?.supportsThinking).toBe(
-      false,
-    );
+    expect(agyModels).toHaveLength(2);
+    const alphaBase = agyModels.find((m) => m.id === 'alpha-model');
+    expect(alphaBase).toMatchObject({
+      id: 'alpha-model',
+      baseModelId: 'alpha-model',
+      providerId: 'agy',
+      harnessId: 'agy',
+      displayName: 'Alpha Model',
+      supportsThinking: true,
+      defaultThinkingLevel: 'medium',
+      efforts: [
+        { level: 'low', label: 'Low', resolvedModelId: 'alpha-model-low' },
+        { level: 'medium', label: 'Medium', resolvedModelId: 'alpha-model-medium' },
+        { level: 'high', label: 'High', resolvedModelId: 'alpha-model-high' },
+        { level: 'xhigh', label: 'XHigh', resolvedModelId: 'alpha-model-xhigh' },
+      ],
+    });
+    const fixedOrch = agyModels.find((m) => m.id === 'example-orchestrator');
+    expect(fixedOrch).toMatchObject({
+      id: 'example-orchestrator',
+      baseModelId: 'example-orchestrator',
+      providerId: 'agy',
+      supportsThinking: false,
+      efforts: [],
+    });
 
-    expect(shouldPassAgyEffort('example-model-high', 'medium', agyModels)).toBe(false);
-    expect(shouldPassAgyEffort('example-model-xhigh', 'low', agyModels)).toBe(false);
+    // Base model + effort maps to resolvedModelId without --effort
+    expect(resolveAgyInvocationModel('alpha-model', 'xhigh', agyModels)).toEqual({
+      modelId: 'alpha-model-xhigh',
+    });
+    expect(shouldPassAgyEffort('alpha-model', 'xhigh', agyModels)).toBe(false);
+    expect(shouldPassAgyEffort('alpha-model-high', 'medium', agyModels)).toBe(false);
+    expect(shouldPassAgyEffort('alpha-model-xhigh', 'low', agyModels)).toBe(false);
     expect(shouldPassAgyEffort('example-orchestrator', 'medium', agyModels)).toBe(false);
-    expect(shouldPassAgyEffort('example-model', 'low', agyModels)).toBe(true);
+    expect(shouldPassAgyEffort('unlisted-base-model', 'low', agyModels)).toBe(true);
     expect(shouldPassAgyEffort('default', 'high', agyModels)).toBe(true);
     expect(shouldPassAgyEffort('default', 'off', agyModels)).toBe(false);
 
+    const agyAggregatedArgs = buildAgyArgs(
+      { modelId: 'alpha-model', thinkingLevel: 'xhigh', externalSessionId: null },
+      'Hello',
+      agyModels,
+    );
+    expect(agyAggregatedArgs).toContain('--model');
+    expect(agyAggregatedArgs).toContain('alpha-model-xhigh');
+    expect(agyAggregatedArgs).not.toContain('--effort');
+    expect(agyAggregatedArgs.slice(-2)).toEqual(['-p', 'Hello']);
+
     const agySuffixedArgs = buildAgyArgs(
-      { modelId: 'example-model-high', thinkingLevel: 'medium', externalSessionId: null },
+      { modelId: 'alpha-model-high', thinkingLevel: 'medium', externalSessionId: null },
       'Hello',
       agyModels,
     );
     expect(agySuffixedArgs).toContain('--model');
-    expect(agySuffixedArgs).toContain('example-model-high');
+    expect(agySuffixedArgs).toContain('alpha-model-high');
     expect(agySuffixedArgs).not.toContain('--effort');
     expect(agySuffixedArgs.slice(-2)).toEqual(['-p', 'Hello']);
 
-    const agyBaseArgs = buildAgyArgs(
-      { modelId: 'example-model', thinkingLevel: 'low', externalSessionId: 'conv_1' },
+    const agyUnlistedArgs = buildAgyArgs(
+      { modelId: 'unlisted-base-model', thinkingLevel: 'low', externalSessionId: 'conv_1' },
       'Continue',
       agyModels,
     );
-    expect(agyBaseArgs).toEqual([
+    expect(agyUnlistedArgs).toEqual([
       '--output-format',
       'stream-json',
       '--dangerously-skip-permissions',
       '--model',
-      'example-model',
+      'unlisted-base-model',
       '--effort',
       'low',
       '--resume',
@@ -398,7 +438,25 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
     );
     expect(dshModels[0]?.id).toBe('example-flash');
     expect(dshModels[0]?.provider).toBe('sample-provider');
+    expect(dshModels[0]?.providerId).toBe('sample-provider');
+    expect(dshModels[0]?.baseModelId).toBe('example-flash');
+    expect(dshModels[0]?.efforts).toEqual([
+      { level: 'low', label: 'Low' },
+      { level: 'high', label: 'High' },
+      { level: 'max', label: 'Max' },
+    ]);
     expect(dshModels[0]?.supportedThinkingLevels).toEqual(['low', 'high', 'max']);
+
+    // Explicit xhigh/max effort passes through directly when supported
+    const dshMaxSel = resolveDshModelSelection(
+      { modelId: 'example-flash', thinkingLevel: 'max' },
+      dshModels,
+    );
+    expect(dshMaxSel).toEqual({
+      provider: 'sample-provider',
+      model: 'example-flash',
+      reasoningEffort: 'max',
+    });
 
     // Bare model ID with unsupported 'medium' maps cleanly to supported 'high'
     const dshBareSel = resolveDshModelSelection(
@@ -413,16 +471,16 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
 
     // Explicit provider/model syntax
     const dshQualifiedSel = resolveDshModelSelection(
-      { modelId: 'custom-provider/example-model', thinkingLevel: 'low' },
+      { modelId: 'provider/beta-model', thinkingLevel: 'low' },
       dshModels,
     );
     expect(dshQualifiedSel).toEqual({
-      provider: 'custom-provider',
-      model: 'example-model',
+      provider: 'provider',
+      model: 'beta-model',
       reasoningEffort: 'low',
     });
-    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('provider: "custom-provider"');
-    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('model: "example-model"');
+    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('provider: "provider"');
+    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('model: "beta-model"');
     expect(
       buildDshArgs({ externalSessionId: 'session-123' }, 'Hello', {
         patchPath: '/tmp/patch.yml',
@@ -838,6 +896,39 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
       });
       expect(switched.session.harnessId).toBe('mock');
       expect(switched.session.modelId).toBe('mock-fast');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('persists builtin Tina systemPrompt via updateBot and injects it into buildTinaSystemPrompt', async () => {
+    const dir = await makeTempDir();
+    const store = new TinaStore({
+      dbPath: ':memory:',
+      dataDir: dir,
+      transcriptsDir: path.join(dir, 'transcripts'),
+    });
+
+    try {
+      const initial = store.getBot(TINA_SYSTEM_BOT_ID);
+      expect(initial?.isSystem).toBe(true);
+      expect(initial?.isBuiltin).toBe(true);
+
+      const updated = store.updateBot({
+        botId: TINA_SYSTEM_BOT_ID,
+        defaultHarnessId: 'agy',
+        defaultModelId: 'alpha-model',
+        defaultThinkingLevel: 'high',
+        systemPrompt: 'Summarize code changes in concise bullet points.',
+      });
+      expect(updated.defaultHarnessId).toBe('agy');
+      expect(updated.defaultModelId).toBe('alpha-model');
+      expect(updated.defaultThinkingLevel).toBe('high');
+      expect(updated.systemPrompt).toBe('Summarize code changes in concise bullet points.');
+
+      const prompt = buildTinaSystemPrompt({ bot: updated });
+      expect(prompt).toContain('## Custom Persona & Instructions');
+      expect(prompt).toContain('Summarize code changes in concise bullet points.');
     } finally {
       store.close();
     }

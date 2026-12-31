@@ -116,6 +116,9 @@ export class TinaStore {
       }
     };
 
+    ensureColumns('bots', [
+      { name: 'system_prompt', def: 'TEXT' },
+    ]);
     ensureColumns('sessions', [
       { name: 'repo_path', def: 'TEXT' },
       { name: 'base_ref', def: 'TEXT' },
@@ -161,6 +164,7 @@ export class TinaStore {
         name: 'Tina',
         role: 'coordinator',
         description: 'Built-in coordinator Bot of Tina ADE',
+        systemPrompt: null,
         avatar: null,
         defaultHarnessId: 'agy',
         defaultModelId: null,
@@ -279,6 +283,7 @@ export class TinaStore {
     name: string;
     role?: BotRole;
     description?: string | null;
+    systemPrompt?: string | null;
     avatar?: string | null;
     defaultHarnessId?: HarnessId | null;
     defaultModelId?: string | null;
@@ -299,6 +304,7 @@ export class TinaStore {
           name: input.name,
           role: input.role ?? 'specialist',
           description: input.description ?? null,
+          systemPrompt: input.systemPrompt ?? null,
           avatar: input.avatar ?? null,
           defaultHarnessId: input.defaultHarnessId ?? null,
           defaultModelId: input.defaultModelId ?? null,
@@ -344,6 +350,7 @@ export class TinaStore {
     botId: string;
     name?: string;
     description?: string | null;
+    systemPrompt?: string | null;
     defaultHarnessId?: HarnessId | null;
     defaultModelId?: string | null;
     defaultThinkingLevel?: ThinkingLevel;
@@ -362,6 +369,8 @@ export class TinaStore {
         name: input.name ?? existing.name,
         description:
           input.description === undefined ? existing.description : input.description,
+        systemPrompt:
+          input.systemPrompt === undefined ? existing.systemPrompt ?? null : input.systemPrompt,
         defaultHarnessId:
           input.defaultHarnessId === undefined
             ? existing.defaultHarnessId
@@ -1672,6 +1681,7 @@ function mapBot(row: BotRow): Bot {
     name: row.name,
     role: row.role as BotRole,
     description: row.description,
+    systemPrompt: row.systemPrompt ?? null,
     avatar: row.avatar,
     defaultHarnessId: row.defaultHarnessId as HarnessId | null,
     defaultModelId: row.defaultModelId,
@@ -1681,6 +1691,7 @@ function mapBot(row: BotRow): Bot {
     maxHops: row.maxHops,
     tokenBudget: row.tokenBudget,
     isSystem: row.isSystem,
+    isBuiltin: row.isSystem,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

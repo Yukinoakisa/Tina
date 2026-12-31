@@ -47,6 +47,7 @@ import {
   type ConnectionState,
   type TinaDaemonClientLike,
 } from '../lib/daemon-client.js';
+import { modelMatchesId } from '../lib/model-helpers.js';
 
 const THEME_STORAGE_KEY = 'tina.theme';
 const ACCENT_STORAGE_KEY = 'tina.accent';
@@ -193,6 +194,7 @@ export interface TinaStoreValue {
     slug: string;
     name: string;
     description?: string;
+    systemPrompt?: string | null;
     defaultHarnessId?: HarnessId | null;
     defaultModelId?: string | null;
     defaultThinkingLevel?: ThinkingLevel;
@@ -203,6 +205,7 @@ export interface TinaStoreValue {
     botId: string;
     name?: string;
     description?: string | null;
+    systemPrompt?: string | null;
     defaultHarnessId?: HarnessId | null;
     defaultModelId?: string | null;
     defaultThinkingLevel?: ThinkingLevel;
@@ -317,11 +320,10 @@ export interface TinaStoreValue {
 
 export type SettingsTabId =
   | 'appearance'
+  | 'tina'
   | 'harnesses'
-  | 'memory'
-  | 'usage'
-  | 'cron'
-  | 'channels';
+  | 'channels'
+  | 'cron';
 
 const TinaStoreContext = createContext<TinaStoreValue | null>(null);
 
@@ -380,7 +382,7 @@ export function resolvePreferredHarnessAndModel(
   if (
     trimmedModel &&
     trimmedModel !== 'default' &&
-    (models.length === 0 || models.some((m) => m.id === trimmedModel))
+    (models.length === 0 || models.some((m) => modelMatchesId(m, trimmedModel)))
   ) {
     return { harnessId, modelId: trimmedModel };
   }

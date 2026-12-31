@@ -17,15 +17,27 @@ export interface HarnessCapabilities {
   worktreeAware: boolean;
 }
 
+export interface HarnessModelEffortOption {
+  level: string;
+  label: string;
+  resolvedModelId?: string;
+}
+
 export interface HarnessModelDescriptor {
   id: string;
   harnessId: HarnessId;
+  /** Logical provider / harness group ID (e.g. 'agy', 'dsh', 'codex', 'claude', or provider key). */
+  providerId?: string;
+  /** Canonical base model ID shared across effort variants. */
+  baseModelId?: string;
   displayName: string;
   /** Optional provider identifier (used by multi-provider harnesses such as dsh). */
   provider?: string;
   contextWindow?: number;
   supportsThinking: boolean;
   defaultThinkingLevel?: ThinkingLevel;
+  /** Structured effort levels supported by this model (empty array when fixed/unsupported). */
+  efforts?: HarnessModelEffortOption[];
   /** Optional list of reasoning effort levels explicitly supported by this model. */
   supportedThinkingLevels?: string[];
   tags?: string[];

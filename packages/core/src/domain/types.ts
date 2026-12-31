@@ -13,7 +13,14 @@ export type IsoTimestamp = string;
 
 export type ThemeMode = 'light' | 'dark';
 export type AccentPalette = 'slate' | 'terracotta';
-export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+export type ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
 
 export type HarnessId = 'agy' | 'dsh' | 'claude' | 'codex' | 'mock' | (string & {});
 
@@ -97,6 +104,7 @@ export interface Bot {
   name: string;
   role: BotRole;
   description: string | null;
+  systemPrompt?: string | null;
   avatar: string | null;
   defaultHarnessId: HarnessId | null;
   defaultModelId: string | null;
@@ -106,6 +114,7 @@ export interface Bot {
   maxHops: number;
   tokenBudget: number;
   isSystem: boolean;
+  isBuiltin?: boolean;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }

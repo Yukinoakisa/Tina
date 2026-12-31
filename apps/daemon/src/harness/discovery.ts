@@ -8,6 +8,8 @@ import type {
   HarnessDescriptor,
   HarnessId,
   HarnessModelDescriptor,
+  HarnessModelEffortOption,
+  ThinkingLevel,
 } from '@tina/core';
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +23,94 @@ export const MACOS_DSH_APP_BINARY =
  * to reject the invocation with a conflicting model/effort error.
  */
 export const AGY_EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+const AGY_EFFORT_LABEL_SUFFIX_RE =
+  /\s*[(\[]\s*(minimal|low|medium|high|xhigh|max)\s*[)\]]\s*$/i;
+
+const CANONICAL_EFFORT_ORDER = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+export function formatEffortLabel(level: string): string {
+  const normalized = level.trim().toLowerCase();
+  if (EFFORT_LABELS[normalized]) {
+    return EFFORT_LABELS[normalized]!;
+  }
+  if (!normalized) return '';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+export function sortEffortOptions(
+  efforts: readonly HarnessModelEffortOption[],
+): HarnessModelEffortOption[] {
+  const seen = new Set<string>();
+  const deduped: HarnessModelEffortOption[] = [];
+  for (const item of efforts) {
+    const level = item.level.trim().toLowerCase();
+    if (!level || seen.has(level)) continue;
+    seen.add(level);
+    deduped.push({
+      level,
+      label: item.label?.trim() || formatEffortLabel(level),
+      ...(item.resolvedModelId ? { resolvedModelId: item.resolvedModelId } : {}),
+    });
+  }
+
+  return deduped.sort((a, b) => {
+    const idxA = CANONICAL_EFFORT_ORDER.indexOf(
+      a.level as (typeof CANONICAL_EFFORT_ORDER)[number],
+    );
+    const idxB = CANONICAL_EFFORT_ORDER.indexOf(
+      b.level as (typeof CANONICAL_EFFORT_ORDER)[number],
+    );
+    if (idxA === -1 && idxB === -1) return 0;
+    if (idxA === -1) return 1;
+    if (idxB === -1) return -1;
+    return idxA - idxB;
+  });
+}
+
+export function buildEffortOptions(
+  levels: readonly string[],
+): HarnessModelEffortOption[] {
+  return sortEffortOptions(
+    levels.map((level) => ({
+      level,
+      label: formatEffortLabel(level),
+    })),
+  );
+}
+
+export function pickDefaultThinkingLevel(
+  efforts: readonly HarnessModelEffortOption[],
+  preferred?: string | null,
+): ThinkingLevel | undefined {
+  if (efforts.length === 0) return undefined;
+  const normalizedPreferred = preferred?.trim().toLowerCase();
+  if (
+    normalizedPreferred &&
+    efforts.some((e) => e.level === normalizedPreferred)
+  ) {
+    return normalizedPreferred as ThinkingLevel;
+  }
+  if (efforts.some((e) => e.level === 'medium')) {
+    return 'medium';
+  }
+  return efforts[0]!.level as ThinkingLevel;
+}
 
 export interface HarnessScanOptions {
   searchPaths?: string[];
@@ -45,103 +135,127 @@ interface BuiltinHarnessSpec {
 export const BUILTIN_HARNESS_SPECS: readonly BuiltinHarnessSpec[] = [
   {
     id: 'agy',
-    name: 'agy CLI',
+    name: 'Antigravity',
     binaryName: 'agy',
     capabilities: {
       nativeResume: true,
       hotModelSwitch: true,
       streaming: true,
-      thinkingLevels: ['low', 'medium', 'high'],
+      thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       structuredEvents: true,
       worktreeAware: true,
     },
     defaultModels: [
       {
         id: 'default',
+        baseModelId: 'default',
         harnessId: 'agy',
-        displayName: 'agy Default',
+        providerId: 'agy',
+        displayName: 'Antigravity Default',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high']),
+        supportedThinkingLevels: ['low', 'medium', 'high'],
       },
     ],
   },
   {
     id: 'dsh',
-    name: 'dsh CLI',
+    name: 'DeepSeek Harness',
     binaryName: 'dsh',
     capabilities: {
       nativeResume: true,
       hotModelSwitch: true,
       streaming: true,
-      thinkingLevels: ['low', 'medium', 'high'],
+      thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       structuredEvents: true,
       worktreeAware: true,
     },
     defaultModels: [
       {
         id: 'default',
+        baseModelId: 'default',
         harnessId: 'dsh',
-        displayName: 'dsh Default',
+        providerId: 'dsh',
+        displayName: 'DeepSeek Harness Default',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high']),
+        supportedThinkingLevels: ['low', 'medium', 'high'],
       },
     ],
   },
   {
     id: 'claude',
-    name: 'Claude Code CLI',
+    name: 'Claude',
     binaryName: 'claude',
     capabilities: {
       nativeResume: true,
       hotModelSwitch: true,
       streaming: true,
-      thinkingLevels: ['off', 'low', 'medium', 'high'],
+      thinkingLevels: ['off', 'low', 'medium', 'high', 'max'],
       structuredEvents: true,
       worktreeAware: true,
     },
     defaultModels: [
       {
         id: 'claude-opus-4-1',
+        baseModelId: 'claude-opus-4-1',
         harnessId: 'claude',
+        providerId: 'claude',
         displayName: 'Claude Opus 4.1',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high', 'max']),
+        supportedThinkingLevels: ['low', 'medium', 'high', 'max'],
       },
       {
         id: 'claude-sonnet-4',
+        baseModelId: 'claude-sonnet-4',
         harnessId: 'claude',
+        providerId: 'claude',
         displayName: 'Claude Sonnet 4',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high']),
+        supportedThinkingLevels: ['low', 'medium', 'high'],
       },
     ],
   },
   {
     id: 'codex',
-    name: 'Codex CLI',
+    name: 'Codex',
     binaryName: 'codex',
     capabilities: {
       nativeResume: true,
       hotModelSwitch: true,
       streaming: true,
-      thinkingLevels: ['low', 'medium', 'high'],
+      thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
       structuredEvents: true,
       worktreeAware: true,
     },
     defaultModels: [
       {
         id: 'gpt-5-codex',
+        baseModelId: 'gpt-5-codex',
         harnessId: 'codex',
+        providerId: 'codex',
         displayName: 'GPT-5 Codex',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high']),
+        supportedThinkingLevels: ['low', 'medium', 'high'],
       },
       {
         id: 'o4-mini',
+        baseModelId: 'o4-mini',
         harnessId: 'codex',
+        providerId: 'codex',
         displayName: 'o4-mini',
         supportsThinking: true,
         defaultThinkingLevel: 'medium',
+        efforts: buildEffortOptions(['low', 'medium', 'high']),
+        supportedThinkingLevels: ['low', 'medium', 'high'],
       },
     ],
   },
@@ -275,8 +389,15 @@ export async function probeAgyModels(
 
 export function parseAgyModelsOutput(raw: string): HarnessModelDescriptor[] {
   const cleaned = stripAnsiAndCr(raw);
-  const parsedEntries: Array<{ id: string; displayName: string }> = [];
-  const baseIdsWithEffortVariants = new Set<string>();
+  const groups = new Map<
+    string,
+    {
+      baseModelId: string;
+      displayName: string;
+      hasBareEntry: boolean;
+      efforts: HarnessModelEffortOption[];
+    }
+  >();
 
   for (const line of cleaned.split('\n')) {
     const trimmed = line.trim();
@@ -289,47 +410,73 @@ export function parseAgyModelsOutput(raw: string): HarnessModelDescriptor[] {
     const displayName = match[2]?.trim();
     if (!id || !displayName) continue;
 
-    parsedEntries.push({ id, displayName });
-    if (AGY_EFFORT_SUFFIX_RE.test(id)) {
-      baseIdsWithEffortVariants.add(id.replace(AGY_EFFORT_SUFFIX_RE, ''));
+    const suffixMatch = AGY_EFFORT_SUFFIX_RE.exec(id);
+    if (suffixMatch?.[1]) {
+      const level = suffixMatch[1].toLowerCase();
+      const baseModelId = id.slice(0, id.length - suffixMatch[0].length);
+      if (!baseModelId) continue;
+
+      const cleanedDisplayName =
+        displayName.replace(AGY_EFFORT_LABEL_SUFFIX_RE, '').trim() || displayName;
+      let group = groups.get(baseModelId);
+      if (!group) {
+        group = {
+          baseModelId,
+          displayName: cleanedDisplayName,
+          hasBareEntry: false,
+          efforts: [],
+        };
+        groups.set(baseModelId, group);
+      }
+      group.efforts.push({
+        level,
+        label: formatEffortLabel(level),
+        resolvedModelId: id,
+      });
+      continue;
+    }
+
+    const existing = groups.get(id);
+    if (existing) {
+      existing.displayName = displayName;
+      existing.hasBareEntry = true;
+    } else {
+      groups.set(id, {
+        baseModelId: id,
+        displayName,
+        hasBareEntry: true,
+        efforts: [],
+      });
     }
   }
 
-  return parsedEntries.map(({ id, displayName }) => {
-    const suffixMatch = AGY_EFFORT_SUFFIX_RE.exec(id);
-    if (suffixMatch?.[1]) {
-      const suffix = suffixMatch[1].toLowerCase();
-      const defaultThinkingLevel =
-        suffix === 'low' || suffix === 'minimal'
-          ? 'low'
-          : suffix === 'medium'
-            ? 'medium'
-            : 'high';
+  return Array.from(groups.values()).map((group) => {
+    if (group.efforts.length > 0) {
+      const efforts = sortEffortOptions(group.efforts);
+      const defaultThinkingLevel = pickDefaultThinkingLevel(efforts);
       return {
-        id,
+        id: group.baseModelId,
+        baseModelId: group.baseModelId,
         harnessId: 'agy',
-        displayName,
+        providerId: 'agy',
+        displayName: group.displayName,
         supportsThinking: true,
-        defaultThinkingLevel,
-        tags: ['effort-embedded'],
-      };
-    }
-
-    if (baseIdsWithEffortVariants.has(id)) {
-      return {
-        id,
-        harnessId: 'agy',
-        displayName,
-        supportsThinking: true,
-        defaultThinkingLevel: 'medium',
+        ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+        efforts,
+        supportedThinkingLevels: efforts.map((e) => e.level),
+        tags: ['effort-variants'],
       };
     }
 
     return {
-      id,
+      id: group.baseModelId,
+      baseModelId: group.baseModelId,
       harnessId: 'agy',
-      displayName,
+      providerId: 'agy',
+      displayName: group.displayName,
       supportsThinking: false,
+      efforts: [],
+      supportedThinkingLevels: [],
       tags: ['fixed-effort'],
     };
   });
@@ -386,28 +533,41 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
       return;
     }
     if (!discovered.has(current.id)) {
-      const efforts =
-        current.reasoningEfforts && current.reasoningEfforts.length > 0
-          ? [...current.reasoningEfforts]
-          : undefined;
-      const defaultThinkingLevel = efforts
-        ? efforts.includes('medium')
-          ? 'medium'
-          : efforts.includes('high')
-            ? 'high'
-            : efforts.includes('low')
-              ? 'low'
-              : 'medium'
-        : 'medium';
+      let efforts: HarnessModelEffortOption[];
+      let supportsThinking: boolean;
+
+      if (current.supportsThinking === false) {
+        efforts = [];
+        supportsThinking = false;
+      } else if (current.reasoningEfforts && current.reasoningEfforts.length > 0) {
+        efforts = buildEffortOptions(current.reasoningEfforts);
+        supportsThinking = true;
+      } else if (current.supportsThinking === true) {
+        efforts = buildEffortOptions(['low', 'medium', 'high']);
+        supportsThinking = true;
+      } else {
+        efforts = [];
+        supportsThinking = false;
+      }
+
+      const defaultThinkingLevel = pickDefaultThinkingLevel(efforts);
+      const displayName =
+        current.name && current.name !== current.id
+          ? `${current.name} (${current.id})`
+          : current.id;
+
       discovered.set(current.id, {
         id: current.id,
+        baseModelId: current.id,
         harnessId: 'dsh',
-        displayName: current.name ? `${current.name} (${current.id})` : current.id,
+        providerId: current.provider ?? 'dsh',
+        displayName,
         ...(current.provider ? { provider: current.provider } : {}),
         ...(current.contextWindow ? { contextWindow: current.contextWindow } : {}),
-        supportsThinking: current.supportsThinking ?? true,
-        defaultThinkingLevel,
-        ...(efforts ? { supportedThinkingLevels: efforts } : {}),
+        supportsThinking,
+        ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+        efforts,
+        supportedThinkingLevels: efforts.map((e) => e.level),
       });
     }
     current = null;
@@ -537,6 +697,7 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
     if (existing) {
       if (!existing.provider && defaultProvider) {
         existing.provider = defaultProvider;
+        existing.providerId = defaultProvider;
       }
       // Keep the configured default model first in the returned list.
       discovered.delete(defaultModelId);
@@ -545,11 +706,14 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
     return [
       {
         id: defaultModelId,
+        baseModelId: defaultModelId,
         harnessId: 'dsh',
+        providerId: defaultProvider ?? 'dsh',
         displayName: defaultModelId,
         ...(defaultProvider ? { provider: defaultProvider } : {}),
-        supportsThinking: true,
-        defaultThinkingLevel: 'medium',
+        supportsThinking: false,
+        efforts: [],
+        supportedThinkingLevels: [],
       },
       ...Array.from(discovered.values()),
     ];
@@ -607,40 +771,44 @@ export function parseCodexModelsCache(raw: string): HarnessModelDescriptor[] {
           ? rec['context_window']
           : undefined;
 
-      const rawLevels = Array.isArray(rec['supported_reasoning_levels'])
-        ? rec['supported_reasoning_levels']
+      const hasExplicitLevels = Array.isArray(rec['supported_reasoning_levels']);
+      const rawLevels = hasExplicitLevels
+        ? (rec['supported_reasoning_levels'] as unknown[])
         : [];
-      const supportedThinkingLevels: string[] = [];
+      const parsedLevels: string[] = [];
       for (const lvl of rawLevels) {
         if (typeof lvl === 'string' && lvl.trim()) {
-          supportedThinkingLevels.push(lvl.trim());
+          parsedLevels.push(lvl.trim());
         } else if (lvl && typeof lvl === 'object' && !Array.isArray(lvl)) {
           const effort = (lvl as Record<string, unknown>)['effort'];
           if (typeof effort === 'string' && effort.trim()) {
-            supportedThinkingLevels.push(effort.trim());
+            parsedLevels.push(effort.trim());
           }
         }
       }
 
+      const efforts = hasExplicitLevels
+        ? buildEffortOptions(parsedLevels)
+        : buildEffortOptions(['low', 'medium', 'high']);
+      const supportsThinking = efforts.length > 0;
+
       const rawDefault =
         typeof rec['default_reasoning_level'] === 'string'
           ? rec['default_reasoning_level'].toLowerCase()
-          : 'medium';
-      const defaultThinkingLevel =
-        rawDefault === 'low' || rawDefault === 'minimal'
-          ? 'low'
-          : rawDefault === 'high' || rawDefault === 'xhigh' || rawDefault === 'max'
-            ? 'high'
-            : 'medium';
+          : undefined;
+      const defaultThinkingLevel = pickDefaultThinkingLevel(efforts, rawDefault);
 
       models.push({
         id: slug,
+        baseModelId: slug,
         harnessId: 'codex',
+        providerId: 'codex',
         displayName,
         ...(contextWindow ? { contextWindow } : {}),
-        supportsThinking: supportedThinkingLevels.length > 0 || rawLevels.length === 0,
-        defaultThinkingLevel,
-        ...(supportedThinkingLevels.length > 0 ? { supportedThinkingLevels } : {}),
+        supportsThinking,
+        ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+        efforts,
+        supportedThinkingLevels: efforts.map((e) => e.level),
       });
     }
     return models;

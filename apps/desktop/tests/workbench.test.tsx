@@ -51,6 +51,8 @@ function createMockDaemonClient() {
       maxHops: 6,
       tokenBudget: 120000,
       isSystem: true,
+      isBuiltin: true,
+      systemPrompt: 'Keep replies crisp and structured.',
       createdAt: now,
       updatedAt: now,
     },
@@ -62,13 +64,14 @@ function createMockDaemonClient() {
       description: 'Implementation specialist',
       avatar: null,
       defaultHarnessId: 'dsh',
-      defaultModelId: 'deepseek-reasoner',
+      defaultModelId: 'provider/beta-model',
       defaultThinkingLevel: 'high',
       soulPath: '/data/memory/bots/builder/SOUL.md',
       memoryPath: '/data/memory/bots/builder/MEMORY.md',
       maxHops: 6,
       tokenBudget: 120000,
       isSystem: false,
+      isBuiltin: false,
       createdAt: now,
       updatedAt: now,
     },
@@ -237,8 +240,52 @@ function createMockDaemonClient() {
 
   const harnesses: HarnessDescriptor[] = [
     {
+      id: 'agy',
+      name: 'Antigravity',
+      binaryPath: '/usr/local/bin/agy',
+      version: '2.0.0',
+      available: true,
+      capabilities: {
+        nativeResume: true,
+        hotModelSwitch: true,
+        streaming: true,
+        thinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+        structuredEvents: true,
+        worktreeAware: true,
+      },
+      models: [
+        {
+          id: 'alpha-model',
+          baseModelId: 'alpha-model',
+          harnessId: 'agy',
+          providerId: 'agy',
+          displayName: 'Alpha Model',
+          supportsThinking: true,
+          defaultThinkingLevel: 'medium',
+          efforts: [
+            { level: 'low', label: 'Low', resolvedModelId: 'alpha-model-low' },
+            { level: 'medium', label: 'Medium', resolvedModelId: 'alpha-model-medium' },
+            { level: 'high', label: 'High', resolvedModelId: 'alpha-model-high' },
+            { level: 'xhigh', label: 'XHigh', resolvedModelId: 'alpha-model-xhigh' },
+          ],
+          supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+        },
+        {
+          id: 'gamma-fixed',
+          baseModelId: 'gamma-fixed',
+          harnessId: 'agy',
+          providerId: 'agy',
+          displayName: 'Gamma Fixed',
+          supportsThinking: false,
+          efforts: [],
+          supportedThinkingLevels: [],
+        },
+      ],
+      scannedAt: now,
+    },
+    {
       id: 'dsh',
-      name: 'dsh CLI',
+      name: 'DeepSeek Harness',
       binaryPath: '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
       version: '0.3.0-rc.4',
       available: true,
@@ -246,24 +293,33 @@ function createMockDaemonClient() {
         nativeResume: true,
         hotModelSwitch: true,
         streaming: true,
-        thinkingLevels: ['low', 'medium', 'high'],
+        thinkingLevels: ['low', 'high', 'max'],
         structuredEvents: true,
         worktreeAware: true,
       },
       models: [
         {
-          id: 'deepseek-reasoner',
+          id: 'provider/beta-model',
+          baseModelId: 'provider/beta-model',
           harnessId: 'dsh',
-          displayName: 'DeepSeek Reasoner',
+          providerId: 'provider',
+          provider: 'provider',
+          displayName: 'Beta Model',
           supportsThinking: true,
           defaultThinkingLevel: 'high',
+          efforts: [
+            { level: 'low', label: 'Low' },
+            { level: 'high', label: 'High' },
+            { level: 'max', label: 'Max' },
+          ],
+          supportedThinkingLevels: ['low', 'high', 'max'],
         },
       ],
       scannedAt: now,
     },
     {
       id: 'mock',
-      name: 'Local Simulator (mock)',
+      name: 'Simulator',
       binaryPath: '/mock/bin/mock',
       version: '1.0.0-mock',
       available: true,
@@ -278,10 +334,18 @@ function createMockDaemonClient() {
       models: [
         {
           id: 'mock-pro',
+          baseModelId: 'mock-pro',
           harnessId: 'mock',
+          providerId: 'mock',
           displayName: 'Mock Pro',
           supportsThinking: true,
           defaultThinkingLevel: 'medium',
+          efforts: [
+            { level: 'low', label: 'Low' },
+            { level: 'medium', label: 'Medium' },
+            { level: 'high', label: 'High' },
+          ],
+          supportedThinkingLevels: ['low', 'medium', 'high'],
         },
       ],
       scannedAt: now,
@@ -369,7 +433,34 @@ function createMockDaemonClient() {
         case 'projects.list':
           return { projects } as RpcMethodMap[M]['result'];
         case 'bots.list':
-          return { bots } as RpcMethodMap[M]['result'];
+          return { bots: bots.map((b) => ({ ...b })) } as RpcMethodMap[M]['result'];
+        case 'bots.update': {
+          const p = params as {
+            botId: string;
+            name?: string;
+            description?: string | null;
+            systemPrompt?: string | null;
+            defaultHarnessId?: Bot['defaultHarnessId'];
+            defaultModelId?: string | null;
+            defaultThinkingLevel?: Bot['defaultThinkingLevel'];
+          };
+          const target = bots.find((b) => b.id === p.botId)!;
+          if (p.name !== undefined) target.name = p.name;
+          if (p.description !== undefined) target.description = p.description;
+          if (p.systemPrompt !== undefined) target.systemPrompt = p.systemPrompt;
+          if (p.defaultHarnessId !== undefined) target.defaultHarnessId = p.defaultHarnessId;
+          if (p.defaultModelId !== undefined) target.defaultModelId = p.defaultModelId;
+          if (p.defaultThinkingLevel !== undefined) {
+            target.defaultThinkingLevel = p.defaultThinkingLevel;
+          }
+          return { bot: { ...target } } as RpcMethodMap[M]['result'];
+        }
+        case 'bots.delete': {
+          const p = params as { botId: string };
+          const idx = bots.findIndex((b) => b.id === p.botId);
+          if (idx >= 0) bots.splice(idx, 1);
+          return { deleted: idx >= 0 } as RpcMethodMap[M]['result'];
+        }
         case 'sessions.list':
           return { sessions } as RpcMethodMap[M]['result'];
         case 'items.list':
@@ -388,6 +479,18 @@ function createMockDaemonClient() {
           } as RpcMethodMap[M]['result'];
         case 'cronJobs.list':
           return { jobs: [...cronJobs] } as RpcMethodMap[M]['result'];
+        case 'cronJobs.update': {
+          const p = params as { cronJobId: string; enabled?: boolean };
+          const job = cronJobs.find((j) => j.id === p.cronJobId)!;
+          if (p.enabled !== undefined) job.enabled = p.enabled;
+          return { job: { ...job } } as RpcMethodMap[M]['result'];
+        }
+        case 'cronJobs.delete': {
+          const p = params as { cronJobId: string };
+          const idx = cronJobs.findIndex((j) => j.id === p.cronJobId);
+          if (idx >= 0) cronJobs.splice(idx, 1);
+          return { deleted: idx >= 0 } as RpcMethodMap[M]['result'];
+        }
         case 'cronJobs.create': {
           const p = params as {
             name: string;
@@ -755,7 +858,7 @@ function createMockDaemonClient() {
     }),
   };
 
-  return { client, calls, emit };
+  return { client, calls, emit, cronJobs, sessions };
 }
 
 beforeEach(() => {
@@ -989,57 +1092,176 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
   });
 
-  it('triggers manual Home rollover from the minimal header button and switches seamlessly to the fresh Home session with active Items handoff', async () => {
-    const user = userEvent.setup();
-    const { client, calls } = createMockDaemonClient();
+  it('removes the Rollover button from the main header while preserving archived sessions in the left sidebar', async () => {
+    const { client, emit } = createMockDaemonClient();
     render(<App client={client} />);
 
     const center = await screen.findByTestId('center-chat-pane');
     await within(center).findByText('Tina · Main');
 
-    const rolloverBtn = within(center).getByRole('button', { name: 'Rollover session' });
-    await user.click(rolloverBtn);
+    // No Rollover button in the main header
+    expect(within(center).queryByRole('button', { name: /Rollover/i })).not.toBeInTheDocument();
+
+    // Background auto-rollover archives the previous session and switches to fresh Home session
+    // while keeping the archived session accessible in the left sidebar.
+    emit({
+      type: 'session.rolled_over',
+      archivedSession: {
+        id: 'sess_main',
+        botId: TINA_SYSTEM_BOT_ID,
+        itemId: null,
+        projectId: 'proj_1',
+        kind: 'bot_main',
+        title: 'Tina · Main',
+        harnessId: 'mock',
+        modelId: 'mock-pro',
+        thinkingLevel: 'medium',
+        worktreePath: '/workspace/tina',
+        branchName: 'main',
+        jsonlPath: '/data/transcripts/sess_main.jsonl',
+        parentSessionId: null,
+        forkFromTurnId: null,
+        externalSessionId: null,
+        status: 'archived',
+        createdAt: '2026-12-31T04:00:00.000Z',
+        updatedAt: '2026-12-31T04:00:00.000Z',
+        lastActivityAt: '2026-12-31T04:00:00.000Z',
+        archivedAt: '2026-12-31T04:05:00.000Z',
+      },
+      newSession: {
+        id: 'sess_main_rollover_2',
+        botId: TINA_SYSTEM_BOT_ID,
+        itemId: null,
+        projectId: 'proj_1',
+        kind: 'bot_main',
+        title: 'Tina · Main #2',
+        harnessId: 'mock',
+        modelId: 'mock-pro',
+        thinkingLevel: 'medium',
+        worktreePath: '/workspace/tina',
+        branchName: 'main',
+        jsonlPath: '/data/transcripts/sess_main_rollover_2.jsonl',
+        parentSessionId: 'sess_main',
+        forkFromTurnId: null,
+        externalSessionId: null,
+        handoffSummary: 'Active items carried over: SQLite WAL retention policy',
+        status: 'idle',
+        createdAt: '2026-12-31T04:05:00.000Z',
+        updatedAt: '2026-12-31T04:05:00.000Z',
+        lastActivityAt: '2026-12-31T04:05:00.000Z',
+      },
+      reason: 'max_turns',
+      activeItemsIncluded: 1,
+      handoffSummary: 'Active items carried over: SQLite WAL retention policy',
+    });
 
     await waitFor(() => {
-      expect(calls.some((c) => c.method === 'sessions.rollover')).toBe(true);
       expect(within(center).getByText('Tina · Main #2')).toBeInTheDocument();
     });
 
-    const handoffBanner = await within(center).findByTestId('rollover-handoff-banner');
-    expect(handoffBanner).toHaveTextContent('SQLite WAL retention policy');
-    expect(handoffBanner).toHaveTextContent('Verify Daemon SSE reconnect');
+    const left = screen.getByTestId('left-sidebar');
+    expect(within(left).getByText('Tina · Main')).toBeInTheDocument();
+    expect(within(left).getByText('Archived')).toBeInTheDocument();
   });
 
-  it('supports Settings Cron Jobs creation + Test now trigger and Message Proxy channel + simulator + reply draft copy without cluttering left sidebar', async () => {
+  it('constrains Settings to 5 calm tabs (no Memory tab, no Cron create form), supports Tina Lead config + minimal Cron list + Message Proxy', async () => {
     const user = userEvent.setup();
-    const { client, calls } = createMockDaemonClient();
+    const { client, calls, cronJobs } = createMockDaemonClient();
+    cronJobs.push({
+      id: 'cron_auto_1',
+      name: 'Morning Digest',
+      enabled: true,
+      scheduleExpr: '0 9 * * 1-5',
+      timezone: 'Asia/Shanghai',
+      botId: TINA_SYSTEM_BOT_ID,
+      projectId: null,
+      promptTemplate: 'Summarize open items',
+      lastRunAt: '2026-12-31T01:00:00.000Z',
+      nextRunAt: '2027-01-01T01:00:00.000Z',
+      lastStatus: 'succeeded',
+      lastError: null,
+      lastSessionId: null,
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T01:00:00.000Z',
+    });
+
     render(<App client={client} />);
 
     await screen.findByTestId('left-sidebar');
     await user.click(screen.getByRole('button', { name: 'Settings' }));
     const modal = await screen.findByTestId('settings-modal');
 
-    // 1. Settings -> Cron Jobs: create job & trigger "Test now"
-    await user.click(within(modal).getByRole('button', { name: 'Cron Jobs' }));
-    const cronPanel = await within(modal).findByTestId('settings-cron-panel');
-    await user.type(within(cronPanel).getByLabelText('Cron job name'), 'Morning Digest');
-    await user.type(
-      within(cronPanel).getByLabelText('Cron prompt template'),
-      'Summarize open items',
-    );
-    await user.click(within(cronPanel).getByRole('button', { name: /Add Job/i }));
+    // Verify strictly 5 tabs: 外观 / Tina 总管 / 模型与引擎 / 消息代理 / 定时任务
+    const nav = within(modal).getByTestId('settings-nav');
+    const navButtons = within(nav).getAllByRole('button');
+    expect(navButtons.map((b) => b.textContent?.trim())).toEqual([
+      '外观',
+      'Tina 总管',
+      '模型与引擎',
+      '消息代理',
+      '定时任务',
+    ]);
+    expect(within(nav).queryByText(/Memory|记忆/i)).not.toBeInTheDocument();
 
-    const jobCard = await within(cronPanel).findByTestId('cron-job-cron_1');
-    expect(jobCard).toHaveTextContent('Morning Digest');
+    // 1. Settings -> Tina 总管: update default engine, model, and systemPrompt via bots.update
+    await user.click(within(nav).getByTestId('settings-tab-tina'));
+    const tinaPanel = await within(modal).findByTestId('settings-tina-panel');
+    const promptInput = within(tinaPanel).getByLabelText('Tina system prompt');
+    await user.clear(promptInput);
+    await user.type(promptInput, 'Always respond concisely in Chinese.');
+    await user.click(within(tinaPanel).getByRole('button', { name: 'Save Tina settings' }));
 
-    await user.click(within(jobCard).getByRole('button', { name: /Test Morning Digest/i }));
     await waitFor(() => {
-      expect(calls.some((c) => c.method === 'cronJobs.trigger')).toBe(true);
-      expect(jobCard).toHaveTextContent('succeeded');
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'bots.update' &&
+            (c.params as { botId: string; systemPrompt?: string }).botId ===
+              TINA_SYSTEM_BOT_ID &&
+            (c.params as { systemPrompt?: string }).systemPrompt ===
+              'Always respond concisely in Chinese.',
+        ),
+      ).toBe(true);
     });
 
-    // 2. Settings -> Message Proxy: add Webhook channel & simulate inbound message
-    await user.click(within(modal).getByRole('button', { name: 'Message Proxy' }));
+    // 2. Settings -> 定时任务: no manual create form, only toggle + delete on existing jobs
+    await user.click(within(nav).getByTestId('settings-tab-cron'));
+    const cronPanel = await within(modal).findByTestId('settings-cron-panel');
+    expect(within(cronPanel).queryByLabelText('Cron schedule expression')).not.toBeInTheDocument();
+    expect(within(cronPanel).queryByRole('button', { name: /Add Job/i })).not.toBeInTheDocument();
+
+    const jobCard = await within(cronPanel).findByTestId('cron-job-cron_auto_1');
+    expect(jobCard).toHaveTextContent('Morning Digest');
+    expect(jobCard).toHaveTextContent('0 9 * * 1-5 · Asia/Shanghai');
+    expect(jobCard).toHaveTextContent('succeeded');
+
+    await user.click(within(jobCard).getByLabelText('Toggle Morning Digest'));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'cronJobs.update' &&
+            (c.params as { cronJobId: string; enabled: boolean }).cronJobId ===
+              'cron_auto_1' &&
+            (c.params as { enabled: boolean }).enabled === false,
+        ),
+      ).toBe(true);
+    });
+
+    await user.click(within(jobCard).getByLabelText('Delete Morning Digest'));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'cronJobs.delete' &&
+            (c.params as { cronJobId: string }).cronJobId === 'cron_auto_1',
+        ),
+      ).toBe(true);
+      expect(within(cronPanel).getByTestId('cron-empty-state')).toBeInTheDocument();
+    });
+
+    // 3. Settings -> 消息代理: add Webhook channel & simulate inbound message
+    await user.click(within(nav).getByTestId('settings-tab-channels'));
     const proxyPanel = await within(modal).findByTestId('settings-channels-panel');
     await user.type(within(proxyPanel).getByLabelText('Channel name'), 'Ops Webhook');
     await user.click(within(proxyPanel).getByRole('button', { name: /Add Channel/i }));
@@ -1048,7 +1270,6 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(chCard).toHaveTextContent('Ops Webhook');
     expect(chCard).toHaveTextContent('/ingress/webhook/chn_1');
 
-    // Simulate inbound message -> NEW_ITEM + copyable plain-text reply draft
     const simSection = await within(proxyPanel).findByTestId('ingress-simulator');
     await user.type(
       within(simSection).getByLabelText('Simulated message text'),
@@ -1065,7 +1286,6 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       expect(simResult).toHaveTextContent('Copied');
     });
 
-    // Left sidebar must NOT contain any Message Proxy session
     const left = screen.getByTestId('left-sidebar');
     expect(within(left).queryByText(/Message Proxy/i)).not.toBeInTheDocument();
     expect(within(left).queryByText(/Ops Webhook/i)).not.toBeInTheDocument();
@@ -1129,7 +1349,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(itemErr).toHaveTextContent('Item harness execution failed');
   });
 
-  it('keeps bottom Harness/Model/Thinking selector 100% synced with sessions.switchHarness, sessions.switchModel, and sessions.send', async () => {
+  it('groups models by Provider, dynamically adapts thinking efforts, hides thinking control for fixed models, and resolves agy resolvedModelId cleanly on send', async () => {
     const user = userEvent.setup();
     const { client, calls } = createMockDaemonClient();
     render(<App client={client} />);
@@ -1140,58 +1360,173 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const selectorBtn = within(center).getByRole('button', {
       name: 'Select harness and model',
     });
-    expect(selectorBtn).toHaveTextContent('mock');
+    expect(selectorBtn).toHaveTextContent('Simulator');
     expect(selectorBtn).toHaveTextContent('Mock Pro');
 
-    // Open Harness + Model popover and switch to dsh / DeepSeek Reasoner
+    // Open Provider-grouped popover -> switch to Antigravity tab -> choose aggregated Alpha Model
     await user.click(selectorBtn);
-    const dshModelOption = await screen.findByRole('button', {
-      name: /DeepSeek Reasoner/i,
-    });
-    await user.click(dshModelOption);
+    const tabs = await screen.findByTestId('model-provider-tabs');
+    await user.click(within(tabs).getByRole('tab', { name: /Antigravity/i }));
+    const alphaOption = await screen.findByRole('button', { name: /Alpha Model/i });
+    await user.click(alphaOption);
 
     await waitFor(() => {
-      expect(
-        calls.some(
-          (c) =>
-            c.method === 'sessions.switchHarness' &&
-            (c.params as { harnessId: string; modelId: string }).harnessId === 'dsh' &&
-            (c.params as { modelId: string }).modelId === 'deepseek-reasoner',
-        ),
-      ).toBe(true);
-      expect(selectorBtn).toHaveTextContent('dsh');
-      expect(selectorBtn).toHaveTextContent('DeepSeek Reasoner');
+      expect(selectorBtn).toHaveTextContent('Antigravity');
+      expect(selectorBtn).toHaveTextContent('Alpha Model');
     });
 
-    // Switch thinking depth to High
+    // Thinking depth dynamically shows all 4 efforts of Alpha Model (Low / Medium / High / XHigh)
     const thinkingGroup = within(center).getByRole('group', { name: 'Thinking depth' });
-    await user.click(within(thinkingGroup).getByRole('button', { name: 'High' }));
+    expect(within(thinkingGroup).getByRole('button', { name: 'XHigh' })).toBeInTheDocument();
+    await user.click(within(thinkingGroup).getByRole('button', { name: 'XHigh' }));
+
     await waitFor(() => {
       expect(
         calls.some(
           (c) =>
             c.method === 'sessions.switchModel' &&
             (c.params as { modelId: string; thinkingLevel: string }).modelId ===
-              'deepseek-reasoner' &&
-            (c.params as { thinkingLevel: string }).thinkingLevel === 'high',
+              'alpha-model-xhigh' &&
+            (c.params as { thinkingLevel: string }).thinkingLevel === 'xhigh',
         ),
       ).toBe(true);
     });
 
-    // Send message and verify backend receives the exact switched harness/model/thinkingLevel
+    // Send with agy effort-variant model: sends resolvedModelId without conflicting thinkingLevel
     const composer = within(center).getByLabelText('Message composer');
-    fireEvent.change(composer, { target: { value: 'Verify switched engine' } });
+    fireEvent.change(composer, { target: { value: 'Verify agy resolvedModelId' } });
     fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
 
     await waitFor(() => {
       const sendCall = calls.find((c) => c.method === 'sessions.send');
       expect(sendCall?.params).toMatchObject({
         sessionId: 'sess_main',
-        harnessId: 'dsh',
-        modelId: 'deepseek-reasoner',
-        thinkingLevel: 'high',
-        prompt: 'Verify switched engine',
+        harnessId: 'agy',
+        modelId: 'alpha-model-xhigh',
+        prompt: 'Verify agy resolvedModelId',
       });
+      expect((sendCall?.params as Record<string, unknown>)['thinkingLevel']).toBeUndefined();
     });
+
+    // Switch to fixed-effort model (efforts: []) -> thinking depth control automatically hides
+    await user.click(selectorBtn);
+    const gammaOption = await screen.findByRole('button', { name: /Gamma Fixed/i });
+    await user.click(gammaOption);
+
+    await waitFor(() => {
+      expect(within(center).queryByRole('group', { name: 'Thinking depth' })).not.toBeInTheDocument();
+    });
+
+    // Switch to DeepSeek Harness -> Beta Model (efforts: Low, High, Max; no Medium -> falls back to Low)
+    await user.click(selectorBtn);
+    const tabsAgain = await screen.findByTestId('model-provider-tabs');
+    await user.click(within(tabsAgain).getByRole('tab', { name: /DeepSeek Harness/i }));
+    const betaOption = await screen.findByRole('button', { name: /Beta Model/i });
+    await user.click(betaOption);
+
+    await waitFor(() => {
+      const dshThinking = within(center).getByRole('group', { name: 'Thinking depth' });
+      expect(within(dshThinking).getByRole('button', { name: 'Max' })).toBeInTheDocument();
+      expect(within(dshThinking).queryByRole('button', { name: 'Medium' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('enforces macOS traffic-light safe area, unique sidebar create action, protects builtin Tina from edit/delete, and supports native file pick + drag-drop + paste image', async () => {
+    const user = userEvent.setup();
+    const { client } = createMockDaemonClient();
+    const pickFilesMock = vi.fn(async () => [
+      {
+        name: 'spec.md',
+        path: '/workspace/spec.md',
+        kind: 'file' as const,
+        size: 2048,
+      },
+    ]);
+    const saveClipboardImageMock = vi.fn(async () => ({
+      name: 'pasted.png',
+      path: '/tmp/tina-attachments/pasted.png',
+      kind: 'image' as const,
+      size: 512,
+      mimeType: 'image/png',
+    }));
+    window.tina = {
+      platform: 'darwin',
+      getDaemonEndpoint: vi.fn(),
+      checkDaemonHealth: vi.fn(),
+      openExternal: vi.fn(),
+      windowControl: vi.fn(),
+      pickFiles: pickFilesMock,
+      saveClipboardImage: saveClipboardImageMock,
+      getPathForFile: (f: File) => `/dropped/${f.name}`,
+      invokeRpc: vi.fn(),
+      onDaemonEvent: vi.fn(() => () => undefined),
+    };
+
+    try {
+      render(<App client={client} />);
+
+      const left = await screen.findByTestId('left-sidebar');
+      // 1. Dedicated macOS traffic-light safe area & single unique create button (no duplicate New Bot + button)
+      expect(within(left).getByTestId('traffic-light-safe-area')).toBeInTheDocument();
+      expect(within(left).getByRole('button', { name: 'New session' })).toBeInTheDocument();
+      expect(within(left).queryByRole('button', { name: 'New Bot' })).not.toBeInTheDocument();
+
+      // 2. Builtin Tina has NO edit/delete buttons; specialist Builder retains edit/delete
+      const tinaRow = within(left).getByTestId('sidebar-bot-tina');
+      expect(within(tinaRow).queryByRole('button', { name: 'Edit Tina' })).not.toBeInTheDocument();
+      expect(within(tinaRow).queryByRole('button', { name: 'Delete Tina' })).not.toBeInTheDocument();
+
+      const builderRow = await within(left).findByTestId('sidebar-bot-builder');
+      expect(within(builderRow).getByRole('button', { name: 'Edit Builder' })).toBeInTheDocument();
+      expect(within(builderRow).getByRole('button', { name: 'Delete Builder' })).toBeInTheDocument();
+
+      // 3. Clicking + invokes native window.tina.pickFiles (no manual file-path text input)
+      const center = screen.getByTestId('center-chat-pane');
+      await user.click(within(center).getByRole('button', { name: 'Attach file' }));
+      await waitFor(() => {
+        expect(pickFilesMock).toHaveBeenCalledTimes(1);
+        expect(within(center).getByText('spec.md')).toBeInTheDocument();
+      });
+      expect(
+        within(center).queryByPlaceholderText(/Enter file path/i),
+      ).not.toBeInTheDocument();
+
+      // 4. Drag & drop file attaches directly to composer chips
+      const droppedFile = new File(['hello'], 'diagram.png', { type: 'image/png' });
+      fireEvent.dragEnter(center, {
+        dataTransfer: { types: ['Files'], files: [droppedFile] },
+      });
+      expect(within(center).getByTestId('file-drop-overlay')).toBeInTheDocument();
+      fireEvent.drop(center, {
+        dataTransfer: { types: ['Files'], files: [droppedFile] },
+      });
+      await waitFor(() => {
+        expect(within(center).queryByTestId('file-drop-overlay')).not.toBeInTheDocument();
+        expect(within(center).getByText('diagram.png')).toBeInTheDocument();
+      });
+
+      // 5. Paste clipboard image saves via Electron IPC and attaches image chip
+      const pastedFile = new File(['imgdata'], 'pasted.png', { type: 'image/png' });
+      const composer = within(center).getByLabelText('Message composer');
+      fireEvent.paste(composer, {
+        clipboardData: {
+          items: [
+            {
+              kind: 'file',
+              type: 'image/png',
+              getAsFile: () => pastedFile,
+            },
+          ],
+          files: [pastedFile],
+          getData: () => '',
+        },
+      });
+      await waitFor(() => {
+        expect(saveClipboardImageMock).toHaveBeenCalledTimes(1);
+        expect(within(center).getByText('pasted.png')).toBeInTheDocument();
+      });
+    } finally {
+      delete window.tina;
+    }
   });
 });
