@@ -295,6 +295,8 @@ export const cronJobs = sqliteTable(
     lastRunAt: text('last_run_at'),
     nextRunAt: text('next_run_at'),
     lastStatus: text('last_status').notNull().default('idle'),
+    lastError: text('last_error'),
+    lastSessionId: text('last_session_id'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -526,6 +528,8 @@ export const SQLITE_DDL_STATEMENTS = [
     last_run_at TEXT,
     next_run_at TEXT,
     last_status TEXT NOT NULL DEFAULT 'idle',
+    last_error TEXT,
+    last_session_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );`,

@@ -83,6 +83,18 @@ export class ControlPlane {
 
   constructor(private readonly deps: ControlPlaneDeps) {}
 
+  hasHarness(harnessId: HarnessId): boolean {
+    return this.deps.harnesses.has(harnessId);
+  }
+
+  resolveDefaultHarnessId(): HarnessId {
+    if (this.deps.harnesses.has('mock')) {
+      return 'mock';
+    }
+    const first = this.deps.harnesses.keys().next().value;
+    return (first ?? 'mock') as HarnessId;
+  }
+
   // ---------------------------------------------------------------------------
   // Deterministic Session Management, Dispatch & Main <-> Item Sync
   // ---------------------------------------------------------------------------

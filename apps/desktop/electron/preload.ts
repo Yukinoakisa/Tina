@@ -31,6 +31,7 @@ export interface TinaBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close'): Promise<boolean>;
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
+  onNavigateItem(listener: (payload: { itemId: string }) => void): () => void;
 }
 
 const tinaBridge: TinaBridge = {
@@ -57,6 +58,15 @@ const tinaBridge: TinaBridge = {
     ipcRenderer.on('tina:event', handler);
     return () => {
       ipcRenderer.removeListener('tina:event', handler);
+    };
+  },
+  onNavigateItem(listener: (payload: { itemId: string }) => void): () => void {
+    const handler = (_event: Electron.IpcRendererEvent, payload: { itemId: string }) => {
+      listener(payload);
+    };
+    ipcRenderer.on('tina:navigate-item', handler);
+    return () => {
+      ipcRenderer.removeListener('tina:navigate-item', handler);
     };
   },
 };

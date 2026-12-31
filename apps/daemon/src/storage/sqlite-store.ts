@@ -127,6 +127,10 @@ export class TinaStore {
       { name: 'repo_path', def: 'TEXT' },
       { name: 'base_ref', def: 'TEXT' },
     ]);
+    ensureColumns('cron_jobs', [
+      { name: 'last_error', def: 'TEXT' },
+      { name: 'last_session_id', def: 'TEXT' },
+    ]);
   }
 
   close(): void {
@@ -1225,6 +1229,15 @@ export class TinaStore {
     return mapChannel(row);
   }
 
+  getChannel(channelId: string): Channel | null {
+    const row = this.db
+      .select()
+      .from(channels)
+      .where(eq(channels.id, channelId))
+      .get();
+    return row ? mapChannel(row) : null;
+  }
+
   listChannels(): Channel[] {
     return this.db
       .select()
@@ -1344,6 +1357,8 @@ export class TinaStore {
     priority?: number;
     enabled?: boolean;
     matchPattern?: string | null;
+    senderAllowlistJson?: string | null;
+    chatAllowlistJson?: string | null;
     action?: FilterRuleAction;
     targetBotId?: string | null;
   }): FilterRule {
@@ -1365,6 +1380,14 @@ export class TinaStore {
         enabled: input.enabled ?? existing.enabled,
         matchPattern:
           input.matchPattern === undefined ? existing.matchPattern : input.matchPattern,
+        senderAllowlistJson:
+          input.senderAllowlistJson === undefined
+            ? existing.senderAllowlistJson
+            : input.senderAllowlistJson,
+        chatAllowlistJson:
+          input.chatAllowlistJson === undefined
+            ? existing.chatAllowlistJson
+            : input.chatAllowlistJson,
         action: input.action ?? existing.action,
         targetBotId:
           input.targetBotId === undefined ? existing.targetBotId : input.targetBotId,
@@ -1421,6 +1444,8 @@ export class TinaStore {
         lastRunAt: null,
         nextRunAt: null,
         lastStatus: 'idle',
+        lastError: null,
+        lastSessionId: null,
         createdAt: now,
         updatedAt: now,
       })
@@ -1429,6 +1454,15 @@ export class TinaStore {
     const row = this.db.select().from(cronJobs).where(eq(cronJobs.id, id)).get();
     if (!row) throw new TinaError('INTERNAL_ERROR', 'Failed to load created cron job');
     return mapCronJob(row);
+  }
+
+  getCronJob(cronJobId: string): CronJob | null {
+    const row = this.db
+      .select()
+      .from(cronJobs)
+      .where(eq(cronJobs.id, cronJobId))
+      .get();
+    return row ? mapCronJob(row) : null;
   }
 
   listCronJobs(): CronJob[] {
@@ -1445,11 +1479,15 @@ export class TinaStore {
     name?: string;
     scheduleExpr?: string;
     timezone?: string;
+    botId?: string;
+    projectId?: string | null;
     promptTemplate?: string;
     enabled?: boolean;
     lastRunAt?: string | null;
     nextRunAt?: string | null;
     lastStatus?: CronRunStatus;
+    lastError?: string | null;
+    lastSessionId?: string | null;
   }): CronJob {
     const existing = this.db
       .select()
@@ -1467,6 +1505,9 @@ export class TinaStore {
         name: input.name ?? existing.name,
         scheduleExpr: input.scheduleExpr ?? existing.scheduleExpr,
         timezone: input.timezone ?? existing.timezone,
+        botId: input.botId ?? existing.botId,
+        projectId:
+          input.projectId === undefined ? existing.projectId : input.projectId,
         promptTemplate: input.promptTemplate ?? existing.promptTemplate,
         enabled: input.enabled ?? existing.enabled,
         lastRunAt:
@@ -1474,6 +1515,12 @@ export class TinaStore {
         nextRunAt:
           input.nextRunAt === undefined ? existing.nextRunAt : input.nextRunAt,
         lastStatus: input.lastStatus ?? existing.lastStatus,
+        lastError:
+          input.lastError === undefined ? existing.lastError : input.lastError,
+        lastSessionId:
+          input.lastSessionId === undefined
+            ? existing.lastSessionId
+            : input.lastSessionId,
         updatedAt: now,
       })
       .where(eq(cronJobs.id, input.cronJobId))
@@ -1797,6 +1844,8 @@ function mapCronJob(row: CronJobRow): CronJob {
     lastRunAt: row.lastRunAt,
     nextRunAt: row.nextRunAt,
     lastStatus: row.lastStatus as CronRunStatus,
+    lastError: row.lastError,
+    lastSessionId: row.lastSessionId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

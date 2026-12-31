@@ -17,11 +17,14 @@ import {
   type Channel,
   type ChannelType,
   type CronJob,
+  type CronTriggerResult,
   type DaemonEventEnvelope,
   type FilterRule,
   type FilterRuleAction,
   type HarnessDescriptor,
   type HarnessId,
+  type IngressAggregateStats,
+  type IngressProcessResult,
   type Item,
   type ItemCloseResult,
   type ItemPriority,
@@ -36,6 +39,7 @@ import {
   type ThemeMode,
   type ThinkingLevel,
   type TranscriptTurnSummary,
+  type TriageResult,
   type UsageLedgerEntry,
 } from '@tina/core';
 import {
@@ -109,6 +113,8 @@ export interface TinaStoreValue {
   cronJobs: CronJob[];
   channels: Channel[];
   filterRules: FilterRule[];
+  ingressStats: IngressAggregateStats;
+  recentTriageResults: TriageResult[];
 
   // Active Navigation
   activeSessionId: string | null;
@@ -251,12 +257,24 @@ export interface TinaStoreValue {
   createCronJob: (params: {
     name: string;
     scheduleExpr: string;
+    timezone?: string;
     botId?: string;
+    projectId?: string | null;
     promptTemplate: string;
     enabled?: boolean;
-  }) => Promise<void>;
+  }) => Promise<CronJob | null>;
+  updateCronJob: (params: {
+    cronJobId: string;
+    name?: string;
+    scheduleExpr?: string;
+    timezone?: string;
+    botId?: string;
+    promptTemplate?: string;
+    enabled?: boolean;
+  }) => Promise<CronJob | null>;
   toggleCronJob: (job: CronJob) => Promise<void>;
   deleteCronJob: (cronJobId: string) => Promise<void>;
+  triggerCronJob: (cronJobId: string) => Promise<CronTriggerResult | null>;
 
   createChannel: (params: {
     name: string;
@@ -264,17 +282,36 @@ export interface TinaStoreValue {
     enabled?: boolean;
     configJson?: string;
     debounceMs?: number;
-  }) => Promise<void>;
+  }) => Promise<Channel | null>;
+  updateChannel: (params: {
+    channelId: string;
+    name?: string;
+    enabled?: boolean;
+    configJson?: string;
+    debounceMs?: number;
+  }) => Promise<Channel | null>;
   toggleChannel: (channel: Channel) => Promise<void>;
   deleteChannel: (channelId: string) => Promise<void>;
   createFilterRule: (params: {
     channelId: string;
     name: string;
     matchPattern?: string;
+    senderAllowlistJson?: string | null;
+    chatAllowlistJson?: string | null;
     action: FilterRuleAction;
     targetBotId?: string | null;
   }) => Promise<void>;
   deleteFilterRule: (filterRuleId: string) => Promise<void>;
+  simulateIngressMessage: (params: {
+    channelId: string;
+    conversationId?: string;
+    conversationName?: string;
+    senderId?: string;
+    senderName?: string;
+    text: string;
+    mentionsBot?: boolean;
+    bypassDebounce?: boolean;
+  }) => Promise<IngressProcessResult | null>;
 }
 
 export type SettingsTabId =
@@ -282,7 +319,8 @@ export type SettingsTabId =
   | 'harnesses'
   | 'memory'
   | 'usage'
-  | 'automation';
+  | 'cron'
+  | 'channels';
 
 const TinaStoreContext = createContext<TinaStoreValue | null>(null);
 
@@ -347,6 +385,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const [cronJobs, setCronJobs] = useState<CronJob[]>([]);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [filterRules, setFilterRules] = useState<FilterRule[]>([]);
+  const [ingressStats, setIngressStats] = useState<IngressAggregateStats>({
+    received: 0,
+    blocked: 0,
+    deduped: 0,
+    merged: 0,
+    passed: 0,
+    ignored: 0,
+    updatedItem: 0,
+    createdItem: 0,
+    byChannel: [],
+  });
+  const [recentTriageResults, setRecentTriageResults] = useState<TriageResult[]>([]);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -421,16 +471,24 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const refreshUsageAndAutomation = useCallback(async () => {
     try {
-      const [usageRes, cronRes, chanRes, ruleRes] = await Promise.all([
+      const [usageRes, cronRes, chanRes, ruleRes, statsRes, recentRes] = await Promise.all([
         client.call('usage.summary'),
         client.call('cronJobs.list'),
         client.call('channels.list'),
         client.call('filterRules.list'),
+        client.call('ingress.stats').catch(() => null),
+        client.call('ingress.recent', { limit: 20 }).catch(() => null),
       ]);
       setUsageSummary(usageRes);
       setCronJobs(cronRes.jobs);
       setChannels(chanRes.channels);
       setFilterRules(ruleRes.filterRules);
+      if (statsRes?.stats) {
+        setIngressStats(statsRes.stats);
+      }
+      if (recentRes?.results) {
+        setRecentTriageResults(recentRes.results);
+      }
     } catch {
       // Non-fatal during disconnected mode.
     }
@@ -749,6 +807,41 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                   : s,
               ),
             );
+            break;
+
+          case 'cron.triggered':
+          case 'cron.completed':
+            setCronJobs((prev) =>
+              prev.map((j) => (j.id === ev.job.id ? ev.job : j)),
+            );
+            if (ev.type === 'cron.completed') {
+              void client.call('sessions.list').then((res) => setSessions(res.sessions));
+            }
+            break;
+
+          case 'channel.status':
+            setChannels((prev) =>
+              prev.map((c) =>
+                c.id === ev.channelId
+                  ? { ...c, status: ev.status, lastError: ev.lastError ?? null }
+                  : c,
+              ),
+            );
+            break;
+
+          case 'ingress.triaged':
+            setRecentTriageResults((prev) => [ev.result, ...prev].slice(0, 30));
+            void client
+              .call('ingress.stats')
+              .then((res) => setIngressStats(res.stats))
+              .catch(() => undefined);
+            break;
+
+          case 'ingress.received':
+            void client
+              .call('ingress.stats')
+              .then((res) => setIngressStats(res.stats))
+              .catch(() => undefined);
             break;
 
           default:
@@ -1202,9 +1295,36 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const createCronJob = useCallback(
     async (params: Parameters<TinaStoreValue['createCronJob']>[0]) => {
-      const res = await client.call('cronJobs.create', params);
-      setCronJobs((prev) => [res.job, ...prev]);
-      notify(`Added cron job ${res.job.name}`, 'success');
+      try {
+        const res = await client.call('cronJobs.create', params);
+        setCronJobs((prev) => [res.job, ...prev]);
+        notify(`Added cron job ${res.job.name}`, 'success');
+        return res.job;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to create cron job',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
+  );
+
+  const updateCronJob = useCallback(
+    async (params: Parameters<TinaStoreValue['updateCronJob']>[0]) => {
+      try {
+        const res = await client.call('cronJobs.update', params);
+        setCronJobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
+        notify(`Updated cron job ${res.job.name}`, 'success');
+        return res.job;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to update cron job',
+          'error',
+        );
+        return null;
+      }
     },
     [client, notify],
   );
@@ -1228,11 +1348,67 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [client],
   );
 
+  const triggerCronJob = useCallback(
+    async (cronJobId: string): Promise<CronTriggerResult | null> => {
+      try {
+        const res = await client.call('cronJobs.trigger', { cronJobId });
+        setCronJobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
+        if (res.sessionId) {
+          const allSessions = await client.call('sessions.list');
+          setSessions(allSessions.sessions);
+        }
+        notify(
+          res.status === 'succeeded'
+            ? `Cron "${res.job.name}" executed`
+            : `Cron "${res.job.name}" failed: ${res.errorMessage ?? 'error'}`,
+          res.status === 'succeeded' ? 'success' : 'error',
+        );
+        return res;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to trigger cron job',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
+  );
+
   const createChannel = useCallback(
     async (params: Parameters<TinaStoreValue['createChannel']>[0]) => {
-      const res = await client.call('channels.create', params);
-      setChannels((prev) => [res.channel, ...prev]);
-      notify(`Added channel ${res.channel.name}`, 'success');
+      try {
+        const res = await client.call('channels.create', params);
+        setChannels((prev) => [res.channel, ...prev]);
+        notify(`Added channel ${res.channel.name}`, 'success');
+        return res.channel;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to create channel',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
+  );
+
+  const updateChannel = useCallback(
+    async (params: Parameters<TinaStoreValue['updateChannel']>[0]) => {
+      try {
+        const res = await client.call('channels.update', params);
+        setChannels((prev) =>
+          prev.map((c) => (c.id === res.channel.id ? res.channel : c)),
+        );
+        notify(`Updated channel ${res.channel.name}`, 'success');
+        return res.channel;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to update channel',
+          'error',
+        );
+        return null;
+      }
     },
     [client, notify],
   );
@@ -1273,6 +1449,38 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       setFilterRules((prev) => prev.filter((r) => r.id !== filterRuleId));
     },
     [client],
+  );
+
+  const simulateIngressMessage = useCallback(
+    async (
+      params: Parameters<TinaStoreValue['simulateIngressMessage']>[0],
+    ): Promise<IngressProcessResult | null> => {
+      try {
+        const res = await client.call('ingress.simulate', params);
+        const [statsRes, itemsRes, sessionsRes] = await Promise.all([
+          client.call('ingress.stats').catch(() => null),
+          client.call('items.list').catch(() => null),
+          client.call('sessions.list').catch(() => null),
+        ]);
+        if (statsRes?.stats) setIngressStats(statsRes.stats);
+        if (itemsRes?.items) setItems(itemsRes.items);
+        if (sessionsRes?.sessions) setSessions(sessionsRes.sessions);
+        if (res.triage) {
+          setRecentTriageResults((prev) => [res.triage!, ...prev].slice(0, 30));
+          if (res.triage.sessionId) {
+            await loadSessionHistory(res.triage.sessionId);
+          }
+        }
+        return res;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Simulation failed',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, loadSessionHistory, notify],
   );
 
   const readPreviewFile = useCallback(
@@ -1330,6 +1538,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     cronJobs,
     channels,
     filterRules,
+    ingressStats,
+    recentTriageResults,
     activeSessionId,
     activeSession,
     activeBot,
@@ -1384,13 +1594,17 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     rememberRedline,
     forgetMemory,
     createCronJob,
+    updateCronJob,
     toggleCronJob,
     deleteCronJob,
+    triggerCronJob,
     createChannel,
+    updateChannel,
     toggleChannel,
     deleteChannel,
     createFilterRule,
     deleteFilterRule,
+    simulateIngressMessage,
   };
 
   return createElement(TinaStoreContext.Provider, { value }, children);

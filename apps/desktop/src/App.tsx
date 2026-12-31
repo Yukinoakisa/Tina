@@ -16,6 +16,7 @@ function WorkbenchShell() {
   const {
     sidebarCollapsed,
     setSidebarCollapsed,
+    setSelectedItemId,
     setCommandPaletteOpen,
     openSettings,
     previewTabs,
@@ -28,6 +29,18 @@ function WorkbenchShell() {
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
 
   const hasPreview = previewTabs.length > 0;
+
+  // Native desktop notification click -> jump straight to the Item's right-pane thread
+  useEffect(() => {
+    const unsub = window.tina?.onNavigateItem?.(({ itemId }) => {
+      if (itemId) {
+        setSelectedItemId(itemId);
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [setSelectedItemId]);
 
   // Global keyboard shortcuts: ⌘\, ⌘K, ⌘,, Esc
   useEffect(() => {

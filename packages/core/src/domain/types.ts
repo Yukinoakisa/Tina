@@ -285,6 +285,8 @@ export interface CronJob {
   lastRunAt: IsoTimestamp | null;
   nextRunAt: IsoTimestamp | null;
   lastStatus: CronRunStatus;
+  lastError?: string | null;
+  lastSessionId?: string | null;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }
@@ -439,4 +441,85 @@ export interface ItemCloseResult {
   archivedSessions: Session[];
   worktreeCleanups: WorktreeCleanupResult[];
   distillation: MemoryDistillationResult;
+}
+
+export interface CronTriggerResult {
+  job: CronJob;
+  sessionId: string | null;
+  status: 'succeeded' | 'failed';
+  outputText: string | null;
+  errorMessage: string | null;
+  triggeredAt: IsoTimestamp;
+  nextRunAt: IsoTimestamp | null;
+}
+
+export type InboundPlatform = 'webhook' | 'feishu_ws' | 'local_cli';
+
+export interface InboundMessage {
+  channelId: string;
+  platform: InboundPlatform;
+  messageId: string;
+  conversationId: string;
+  conversationName?: string | null;
+  senderId: string;
+  senderName?: string | null;
+  text: string;
+  mentionsBot: boolean;
+  receivedAt: IsoTimestamp;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface CoalescedInboundMessage extends InboundMessage {
+  mergedCount: number;
+  mergedMessageIds: string[];
+}
+
+export type TriageDecision = 'IGNORE' | 'UPDATE_ITEM' | 'NEW_ITEM';
+
+export interface IngressPrefilterOutcome {
+  action: 'blocked' | 'deduped' | 'queued' | 'passed';
+  reason: string;
+  matchedRuleId?: string | null;
+}
+
+export interface TriageResult {
+  channelId: string;
+  messageId: string;
+  mergedCount: number;
+  decision: TriageDecision;
+  reason: string;
+  itemId: string | null;
+  sessionId: string | null;
+  replyDraft: string | null;
+  processedAt: IsoTimestamp;
+}
+
+export interface IngressProcessResult {
+  prefilter: IngressPrefilterOutcome;
+  triage: TriageResult | null;
+}
+
+export interface IngressChannelStats {
+  channelId: string;
+  received: number;
+  blocked: number;
+  deduped: number;
+  merged: number;
+  passed: number;
+  ignored: number;
+  updatedItem: number;
+  createdItem: number;
+  lastEventAt: IsoTimestamp | null;
+}
+
+export interface IngressAggregateStats {
+  received: number;
+  blocked: number;
+  deduped: number;
+  merged: number;
+  passed: number;
+  ignored: number;
+  updatedItem: number;
+  createdItem: number;
+  byChannel: IngressChannelStats[];
 }

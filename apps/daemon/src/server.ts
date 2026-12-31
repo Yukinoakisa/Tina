@@ -43,11 +43,14 @@ export class TinaDaemon {
         socketPath: this.config.socketPath,
         startedAt: this.services.startedAt,
       }),
+      (channelId, headers, rawBody) =>
+        this.services.ingress.handleWebhook(channelId, headers, rawBody),
     );
   }
 
   private registerHandlers(): void {
-    const { store, transcripts, memory, eventBus, controlPlane } = this.services;
+    const { store, transcripts, memory, eventBus, controlPlane, cronEngine, ingress } =
+      this.services;
 
     this.router
       // Daemon
@@ -232,17 +235,23 @@ export class TinaDaemon {
         models: await controlPlane.listHarnessModels(params?.harnessId),
       }))
 
-      // Channels, Filter Rules, Cron Jobs, Usage
+      // Channels, Filter Rules, Cron Jobs, Ingress, Usage
       .register('channels.list', () => ({ channels: store.listChannels() }))
-      .register('channels.create', (params) => ({
-        channel: store.createChannel(params),
-      }))
-      .register('channels.update', (params) => ({
-        channel: store.updateChannel(params),
-      }))
-      .register('channels.delete', (params) => ({
-        deleted: store.deleteChannel(params.channelId),
-      }))
+      .register('channels.create', async (params) => {
+        const channel = store.createChannel(params);
+        await ingress.syncChannels();
+        return { channel: store.getChannel(channel.id) ?? channel };
+      })
+      .register('channels.update', async (params) => {
+        const channel = store.updateChannel(params);
+        await ingress.syncChannels();
+        return { channel: store.getChannel(channel.id) ?? channel };
+      })
+      .register('channels.delete', async (params) => {
+        const deleted = store.deleteChannel(params.channelId);
+        await ingress.syncChannels();
+        return { deleted };
+      })
       .register('filterRules.list', (params) => ({
         filterRules: store.listFilterRules(params?.channelId),
       }))
@@ -256,14 +265,38 @@ export class TinaDaemon {
         deleted: store.deleteFilterRule(params.filterRuleId),
       }))
       .register('cronJobs.list', () => ({ jobs: store.listCronJobs() }))
-      .register('cronJobs.create', (params) => ({
-        job: store.createCronJob(params),
+      .register('cronJobs.create', (params) => {
+        cronEngine.validateSchedule(params.scheduleExpr, params.timezone ?? 'UTC');
+        const created = store.createCronJob(params);
+        const synced = cronEngine.syncJob(created.id) ?? created;
+        return { job: synced };
+      })
+      .register('cronJobs.update', (params) => {
+        const existing = store.getCronJob(params.cronJobId);
+        if (!existing) {
+          throw new TinaError('NOT_FOUND', `Cron job not found: ${params.cronJobId}`);
+        }
+        cronEngine.validateSchedule(
+          params.scheduleExpr ?? existing.scheduleExpr,
+          params.timezone ?? existing.timezone,
+        );
+        const updated = store.updateCronJob(params);
+        const synced = cronEngine.syncJob(updated.id) ?? updated;
+        return { job: synced };
+      })
+      .register('cronJobs.delete', (params) => {
+        cronEngine.removeJob(params.cronJobId);
+        return { deleted: store.deleteCronJob(params.cronJobId) };
+      })
+      .register('cronJobs.trigger', (params) =>
+        cronEngine.triggerJob(params.cronJobId, { manual: true }),
+      )
+      .register('ingress.stats', (params) => ({
+        stats: ingress.getStats(params?.channelId),
       }))
-      .register('cronJobs.update', (params) => ({
-        job: store.updateCronJob(params),
-      }))
-      .register('cronJobs.delete', (params) => ({
-        deleted: store.deleteCronJob(params.cronJobId),
+      .register('ingress.simulate', (params) => ingress.simulate(params))
+      .register('ingress.recent', (params) => ({
+        results: ingress.listRecentTriage(params),
       }))
       .register('usage.summary', (params) => store.getUsageSummary(params))
 
@@ -292,6 +325,8 @@ export class TinaDaemon {
   async start(): Promise<void> {
     await this.unixTransport.start();
     await this.httpTransport.start();
+    this.services.cronEngine.start();
+    await this.services.ingress.start();
 
     await fs.mkdir(path.dirname(this.config.runtimeInfoPath), { recursive: true });
     await fs.writeFile(
@@ -315,6 +350,8 @@ export class TinaDaemon {
   }
 
   async stop(): Promise<void> {
+    this.services.cronEngine.stop();
+    await this.services.ingress.stop();
     await Promise.all([this.unixTransport.stop(), this.httpTransport.stop()]);
     await fs.rm(this.config.runtimeInfoPath, { force: true }).catch(() => undefined);
     this.services.store.close();

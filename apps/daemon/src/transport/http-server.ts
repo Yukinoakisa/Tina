@@ -2,6 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createRpcError, JsonRpcErrorCode } from '@tina/core';
+import type { WebhookHttpResponse } from '../ingress/webhook-adapter.js';
 import type { RpcRouter } from '../rpc/router.js';
 import type { DaemonEventBus } from '../services/registry.js';
 
@@ -36,6 +37,11 @@ export class HttpTransport {
     private readonly router: RpcRouter,
     private readonly eventBus: DaemonEventBus,
     private readonly getHealthMeta?: () => Partial<HttpHealthPayload>,
+    private readonly onWebhookIngress?: (
+      channelId: string,
+      headers: http.IncomingHttpHeaders,
+      rawBody: string,
+    ) => Promise<WebhookHttpResponse>,
   ) {
     this.boundPort = port;
   }
@@ -147,7 +153,7 @@ export class HttpTransport {
     const corsHeaders: Record<string, string> = {
       'access-control-allow-origin': '*',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
-      'access-control-allow-headers': 'content-type, last-event-id',
+      'access-control-allow-headers': 'content-type, last-event-id, authorization, x-tina-token',
     };
 
     if (req.method === 'OPTIONS') {
@@ -198,6 +204,29 @@ export class HttpTransport {
         'content-type': 'application/json; charset=utf-8',
       });
       res.end(JSON.stringify(rpcResponse));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname.startsWith('/ingress/webhook/')) {
+      const channelId = decodeURIComponent(
+        url.pathname.slice('/ingress/webhook/'.length).replace(/\/+$/, ''),
+      );
+      if (!channelId || !this.onWebhookIngress) {
+        res.writeHead(404, {
+          ...corsHeaders,
+          'content-type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ ok: false, error: 'Webhook endpoint not configured' }));
+        return;
+      }
+
+      const raw = await readRequestBody(req);
+      const webhookRes = await this.onWebhookIngress(channelId, req.headers, raw);
+      res.writeHead(webhookRes.statusCode, {
+        ...corsHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify(webhookRes.body));
       return;
     }
 

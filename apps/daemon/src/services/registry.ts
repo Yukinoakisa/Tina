@@ -7,6 +7,10 @@ import type {
 import type { DaemonConfig } from '../config.js';
 import { createDefaultHarnessAdapters } from '../harness/adapters.js';
 import type { HarnessScanOptions } from '../harness/discovery.js';
+import type { FeishuWsClientFactory } from '../ingress/feishu-ws-adapter.js';
+import { IngressGateway } from '../ingress/gateway.js';
+import type { TriageClassifierFn } from '../ingress/triage-router.js';
+import { CronEngine } from '../scheduler/cron-engine.js';
 import { MemoryStore } from '../storage/memory-store.js';
 import { TinaStore } from '../storage/sqlite-store.js';
 import { TranscriptStore } from '../storage/transcript-store.js';
@@ -77,6 +81,8 @@ export interface DaemonServiceContainer {
   readonly eventBus: DaemonEventBus;
   readonly harnesses: Map<HarnessId, HarnessAdapter>;
   readonly controlPlane: ControlPlane;
+  readonly cronEngine: CronEngine;
+  readonly ingress: IngressGateway;
   readonly startedAt: string;
 }
 
@@ -87,6 +93,9 @@ export interface ServiceContainerOptions {
     maxTurns?: number;
     maxTokens?: number;
   };
+  feishuClientFactory?: FeishuWsClientFactory;
+  triageClassifier?: TriageClassifierFn;
+  cronClock?: () => Date;
 }
 
 export function createServiceContainer(
@@ -119,6 +128,21 @@ export function createServiceContainer(
       options?.homeRollover?.maxTokens ?? config.homeRolloverMaxTokens,
   });
 
+  const cronEngine = new CronEngine({
+    store,
+    controlPlane,
+    eventBus,
+    now: options?.cronClock,
+  });
+
+  const ingress = new IngressGateway({
+    store,
+    transcripts,
+    eventBus,
+    feishuClientFactory: options?.feishuClientFactory,
+    triageClassifier: options?.triageClassifier,
+  });
+
   return {
     config,
     store,
@@ -128,6 +152,8 @@ export function createServiceContainer(
     eventBus,
     harnesses,
     controlPlane,
+    cronEngine,
+    ingress,
     startedAt: new Date().toISOString(),
   };
 }

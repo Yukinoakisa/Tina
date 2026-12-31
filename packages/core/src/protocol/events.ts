@@ -2,7 +2,9 @@ import type {
   Approval,
   BotHop,
   ChannelStatus,
+  CronJob,
   HarnessId,
+  IngressPrefilterOutcome,
   Item,
   IsoTimestamp,
   MemoryDistillationWrite,
@@ -10,6 +12,7 @@ import type {
   Session,
   SessionRolloverReason,
   ThinkingLevel,
+  TriageResult,
   TurnDiffSummary,
   WorkerStatus,
   WorktreeCleanupResult,
@@ -171,6 +174,29 @@ export type DaemonEvent =
       channelId: string;
       status: ChannelStatus;
       lastError?: string | null;
+    }
+  | {
+      type: 'cron.triggered';
+      job: CronJob;
+      manual: boolean;
+    }
+  | {
+      type: 'cron.completed';
+      job: CronJob;
+      status: 'succeeded' | 'failed';
+      sessionId: string | null;
+      errorMessage?: string | null;
+    }
+  | {
+      type: 'ingress.received';
+      channelId: string;
+      messageId: string;
+      prefilterAction: IngressPrefilterOutcome['action'];
+      reason: string;
+    }
+  | {
+      type: 'ingress.triaged';
+      result: TriageResult;
     };
 
 export interface DaemonEventEnvelope {

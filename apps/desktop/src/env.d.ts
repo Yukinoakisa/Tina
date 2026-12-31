@@ -30,6 +30,7 @@ export interface TinaDesktopBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close'): Promise<boolean>;
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
+  onNavigateItem?(listener: (payload: { itemId: string }) => void): () => void;
 }
 
 declare global {

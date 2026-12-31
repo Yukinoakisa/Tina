@@ -13,6 +13,8 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
+    "dev": "node scripts/dev.mjs dev",
+    "start": "node scripts/dev.mjs start",
     "dev:daemon": "pnpm --filter @tina/daemon dev",
     "dev:desktop": "pnpm --filter @tina/desktop dev",
     "clean": "pnpm -r clean"

@@ -300,6 +300,49 @@ function createMockDaemonClient() {
     });
   };
 
+  const cronJobs: Array<{
+    id: string;
+    name: string;
+    enabled: boolean;
+    scheduleExpr: string;
+    timezone: string;
+    botId: string;
+    projectId: string | null;
+    promptTemplate: string;
+    lastRunAt: string | null;
+    nextRunAt: string | null;
+    lastStatus: 'idle' | 'running' | 'succeeded' | 'failed';
+    lastError?: string | null;
+    lastSessionId?: string | null;
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+
+  const channels: Array<{
+    id: string;
+    name: string;
+    type: 'feishu_ws' | 'webhook' | 'local_cli';
+    enabled: boolean;
+    configJson: string;
+    debounceMs: number;
+    status: 'disconnected' | 'connecting' | 'connected' | 'error';
+    lastError: string | null;
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+
+  const ingressStats = {
+    received: 0,
+    blocked: 0,
+    deduped: 0,
+    merged: 0,
+    passed: 0,
+    ignored: 0,
+    updatedItem: 0,
+    createdItem: 0,
+    byChannel: [] as Array<Record<string, unknown>>,
+  };
+
   const client: TinaDaemonClientLike = {
     httpUrl: 'http://127.0.0.1:17420',
     wsUrl: 'ws://127.0.0.1:17420/ws',
@@ -344,11 +387,126 @@ function createMockDaemonClient() {
             entries: [],
           } as RpcMethodMap[M]['result'];
         case 'cronJobs.list':
-          return { jobs: [] } as RpcMethodMap[M]['result'];
+          return { jobs: [...cronJobs] } as RpcMethodMap[M]['result'];
+        case 'cronJobs.create': {
+          const p = params as {
+            name: string;
+            scheduleExpr: string;
+            timezone?: string;
+            botId?: string;
+            promptTemplate: string;
+            enabled?: boolean;
+          };
+          const job = {
+            id: `cron_${cronJobs.length + 1}`,
+            name: p.name,
+            enabled: p.enabled ?? true,
+            scheduleExpr: p.scheduleExpr,
+            timezone: p.timezone ?? 'UTC',
+            botId: p.botId ?? TINA_SYSTEM_BOT_ID,
+            projectId: null,
+            promptTemplate: p.promptTemplate,
+            lastRunAt: null,
+            nextRunAt: '2027-01-01T01:00:00.000Z',
+            lastStatus: 'idle' as const,
+            lastError: null,
+            lastSessionId: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          cronJobs.unshift(job);
+          return { job } as RpcMethodMap[M]['result'];
+        }
+        case 'cronJobs.trigger': {
+          const p = params as { cronJobId: string };
+          const job = cronJobs.find((j) => j.id === p.cronJobId)!;
+          job.lastStatus = 'succeeded';
+          job.lastRunAt = now;
+          job.lastSessionId = 'sess_cron_1';
+          return {
+            job: { ...job },
+            sessionId: 'sess_cron_1',
+            status: 'succeeded',
+            outputText: 'Cron digest ready',
+            errorMessage: null,
+            triggeredAt: now,
+            nextRunAt: job.nextRunAt,
+          } as RpcMethodMap[M]['result'];
+        }
         case 'channels.list':
-          return { channels: [] } as RpcMethodMap[M]['result'];
+          return { channels: [...channels] } as RpcMethodMap[M]['result'];
+        case 'channels.create': {
+          const p = params as {
+            name: string;
+            type: 'feishu_ws' | 'webhook' | 'local_cli';
+            enabled?: boolean;
+            configJson?: string;
+            debounceMs?: number;
+          };
+          const channel = {
+            id: `chn_${channels.length + 1}`,
+            name: p.name,
+            type: p.type,
+            enabled: p.enabled ?? true,
+            configJson: p.configJson ?? '{}',
+            debounceMs: p.debounceMs ?? 5000,
+            status: 'connected' as const,
+            lastError: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          channels.unshift(channel);
+          return { channel } as RpcMethodMap[M]['result'];
+        }
         case 'filterRules.list':
           return { filterRules: [] } as RpcMethodMap[M]['result'];
+        case 'ingress.stats':
+          return { stats: { ...ingressStats } } as RpcMethodMap[M]['result'];
+        case 'ingress.recent':
+          return { results: [] } as RpcMethodMap[M]['result'];
+        case 'ingress.simulate': {
+          const p = params as {
+            channelId: string;
+            text: string;
+            senderName?: string;
+          };
+          ingressStats.received += 1;
+          ingressStats.passed += 1;
+          ingressStats.createdItem += 1;
+          const newItem: Item = {
+            id: `item_sim_${items.length + 1}`,
+            projectId: 'proj_1',
+            title: p.text.slice(0, 60),
+            summary: `Inbound from ${p.senderName ?? 'Tester'}`,
+            status: 'in_progress',
+            priority: 'high',
+            ownerBotId: TINA_SYSTEM_BOT_ID,
+            assigneeBotId: null,
+            parentItemId: null,
+            sourceChannel: p.channelId,
+            sourceRef: 'team-eng',
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+            completedAt: null,
+          };
+          items.unshift(newItem);
+          const replyDraft = `${p.senderName ?? 'Tester'}, got it — tracked under "${newItem.title}" (${newItem.id}).`;
+          return {
+            prefilter: { action: 'passed', reason: 'Bot mentioned (@me) force-allow' },
+            triage: {
+              channelId: p.channelId,
+              messageId: 'sim_1',
+              mergedCount: 1,
+              decision: 'NEW_ITEM',
+              reason: 'Bot mentioned with new actionable request',
+              itemId: newItem.id,
+              sessionId: 'sess_item_sim',
+              replyDraft,
+              processedAt: now,
+            },
+          } as RpcMethodMap[M]['result'];
+        }
         case 'sessions.history': {
           const p = params as { sessionId: string };
           return {
@@ -758,5 +916,66 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const handoffBanner = await within(center).findByTestId('rollover-handoff-banner');
     expect(handoffBanner).toHaveTextContent('SQLite WAL retention policy');
     expect(handoffBanner).toHaveTextContent('Verify Daemon SSE reconnect');
+  });
+
+  it('supports Settings Cron Jobs creation + Test now trigger and Message Proxy channel + simulator + reply draft copy without cluttering left sidebar', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    await screen.findByTestId('left-sidebar');
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    const modal = await screen.findByTestId('settings-modal');
+
+    // 1. Settings -> Cron Jobs: create job & trigger "Test now"
+    await user.click(within(modal).getByRole('button', { name: 'Cron Jobs' }));
+    const cronPanel = await within(modal).findByTestId('settings-cron-panel');
+    await user.type(within(cronPanel).getByLabelText('Cron job name'), 'Morning Digest');
+    await user.type(
+      within(cronPanel).getByLabelText('Cron prompt template'),
+      'Summarize open items',
+    );
+    await user.click(within(cronPanel).getByRole('button', { name: /Add Job/i }));
+
+    const jobCard = await within(cronPanel).findByTestId('cron-job-cron_1');
+    expect(jobCard).toHaveTextContent('Morning Digest');
+
+    await user.click(within(jobCard).getByRole('button', { name: /Test Morning Digest/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'cronJobs.trigger')).toBe(true);
+      expect(jobCard).toHaveTextContent('succeeded');
+    });
+
+    // 2. Settings -> Message Proxy: add Webhook channel & simulate inbound message
+    await user.click(within(modal).getByRole('button', { name: 'Message Proxy' }));
+    const proxyPanel = await within(modal).findByTestId('settings-channels-panel');
+    await user.type(within(proxyPanel).getByLabelText('Channel name'), 'Ops Webhook');
+    await user.click(within(proxyPanel).getByRole('button', { name: /Add Channel/i }));
+
+    const chCard = await within(proxyPanel).findByTestId('channel-card-chn_1');
+    expect(chCard).toHaveTextContent('Ops Webhook');
+    expect(chCard).toHaveTextContent('/ingress/webhook/chn_1');
+
+    // Simulate inbound message -> NEW_ITEM + copyable plain-text reply draft
+    const simSection = await within(proxyPanel).findByTestId('ingress-simulator');
+    await user.type(
+      within(simSection).getByLabelText('Simulated message text'),
+      'Please investigate login timeout in EU cluster',
+    );
+    await user.click(within(simSection).getByRole('button', { name: /Send Test/i }));
+
+    const simResult = await within(simSection).findByTestId('ingress-simulator-result');
+    expect(simResult).toHaveTextContent('NEW_ITEM');
+    expect(simResult).toHaveTextContent('Plain-text Reply Draft');
+
+    await user.click(within(simResult).getByRole('button', { name: 'Copy reply draft' }));
+    await waitFor(() => {
+      expect(simResult).toHaveTextContent('Copied');
+    });
+
+    // Left sidebar must NOT contain any Message Proxy session
+    const left = screen.getByTestId('left-sidebar');
+    expect(within(left).queryByText(/Message Proxy/i)).not.toBeInTheDocument();
+    expect(within(left).queryByText(/Ops Webhook/i)).not.toBeInTheDocument();
   });
 });

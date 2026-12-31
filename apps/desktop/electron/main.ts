@@ -1,8 +1,13 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
-import { createRpcError, JsonRpcErrorCode } from '@tina/core';
+import { app, BrowserWindow, ipcMain, Notification, shell } from 'electron';
+import {
+  createRpcError,
+  JsonRpcErrorCode,
+  type DaemonEventEnvelope,
+} from '@tina/core';
 import { DaemonManager, type DaemonEndpointInfo } from './daemon-manager.js';
+import { DesktopNotificationManager } from './notification-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_SERVER_URL = process.env['TINA_DESKTOP_DEV_URL'];
@@ -21,6 +26,92 @@ const daemonManager = new DaemonManager({
 });
 
 let cachedEndpoint: DaemonEndpointInfo = daemonManager.currentEndpoint;
+let mainWindow: BrowserWindow | null = null;
+let sseAbortController: AbortController | null = null;
+
+function focusMainWindowAndNavigateItem(itemId: string): void {
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : createMainWindow();
+  if (win.isMinimized()) {
+    win.restore();
+  }
+  win.show();
+  win.focus();
+  if (!win.webContents.isDestroyed()) {
+    win.webContents.send('tina:navigate-item', { itemId });
+  }
+}
+
+const notificationManager = new DesktopNotificationManager({
+  notificationFactory: {
+    isSupported: () => Notification.isSupported(),
+    create: (payload) => {
+      const n = new Notification({
+        title: payload.title,
+        body: payload.body,
+      });
+      return {
+        show: () => n.show(),
+        onClick: (handler) => {
+          n.on('click', handler);
+        },
+      };
+    },
+  },
+  onFocusAndNavigateItem: focusMainWindowAndNavigateItem,
+});
+
+function startDaemonNotificationStream(): void {
+  if (sseAbortController) {
+    sseAbortController.abort();
+  }
+  const controller = new AbortController();
+  sseAbortController = controller;
+
+  const connect = async (): Promise<void> => {
+    while (!controller.signal.aborted) {
+      try {
+        const res = await fetch(`${daemonManager.baseUrl}/events`, {
+          headers: { accept: 'text/event-stream' },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`SSE HTTP ${res.status}`);
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('data: '));
+            if (!dataLine) continue;
+            try {
+              const envelope = JSON.parse(
+                dataLine.slice('data: '.length),
+              ) as DaemonEventEnvelope;
+              notificationManager.handleDaemonEvent(envelope);
+            } catch {
+              // Ignore malformed SSE payload.
+            }
+          }
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+    }
+  };
+
+  void connect();
+}
 
 function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -44,6 +135,13 @@ function createMainWindow(): BrowserWindow {
   } else {
     void win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
 
   return win;
 }
@@ -140,6 +238,7 @@ void app.whenReady().then(async () => {
 
   registerIpcHandlers();
   createMainWindow();
+  startDaemonNotificationStream();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -152,6 +251,7 @@ void app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   daemonManager.onAllWindowsClosed();
   if (process.platform !== 'darwin') {
+    sseAbortController?.abort();
     app.quit();
   }
 });

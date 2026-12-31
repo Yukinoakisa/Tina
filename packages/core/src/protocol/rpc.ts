@@ -8,9 +8,12 @@ import type {
   Channel,
   ChannelType,
   CronJob,
+  CronTriggerResult,
   FilterRule,
   FilterRuleAction,
   HarnessId,
+  IngressAggregateStats,
+  IngressProcessResult,
   Item,
   ItemCloseResult,
   ItemPriority,
@@ -22,6 +25,7 @@ import type {
   SessionRolloverReason,
   SessionRolloverResult,
   ThinkingLevel,
+  TriageResult,
   TurnDiffSummary,
   UsageLedgerEntry,
   Worker,
@@ -679,6 +683,8 @@ export interface RpcMethodMap {
       priority?: number;
       enabled?: boolean;
       matchPattern?: string | null;
+      senderAllowlistJson?: string | null;
+      chatAllowlistJson?: string | null;
       action?: FilterRuleAction;
       targetBotId?: string | null;
     };
@@ -710,6 +716,8 @@ export interface RpcMethodMap {
       name?: string;
       scheduleExpr?: string;
       timezone?: string;
+      botId?: string;
+      projectId?: string | null;
       promptTemplate?: string;
       enabled?: boolean;
     };
@@ -718,6 +726,33 @@ export interface RpcMethodMap {
   'cronJobs.delete': {
     params: { cronJobId: string };
     result: { deleted: boolean };
+  };
+  'cronJobs.trigger': {
+    params: { cronJobId: string };
+    result: CronTriggerResult;
+  };
+  'ingress.stats': {
+    params: { channelId?: string } | undefined;
+    result: { stats: IngressAggregateStats };
+  };
+  'ingress.simulate': {
+    params: {
+      channelId: string;
+      messageId?: string;
+      conversationId?: string;
+      conversationName?: string;
+      senderId?: string;
+      senderName?: string;
+      text: string;
+      mentionsBot?: boolean;
+      bypassDebounce?: boolean;
+      metadata?: Record<string, unknown>;
+    };
+    result: IngressProcessResult;
+  };
+  'ingress.recent': {
+    params: { channelId?: string; limit?: number } | undefined;
+    result: { results: TriageResult[] };
   };
   'usage.summary': {
     params:

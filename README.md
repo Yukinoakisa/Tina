@@ -2,21 +2,39 @@
 
 > **Bot-first, item-isolated Agentic Development Environment.**
 
-Tina is a local-first desktop Agentic Development Environment (ADE) built around a single coordinator Bot (**Tina**) orchestrating specialized coding and research Bots. Every task (**Item**) deterministically isolates its work per Bot, while results, decisions, and diffs flow cleanly back to one calm workspace.
+Tina is a local-first desktop Agentic Development Environment (ADE) built around a single coordinator Bot (**Tina**) orchestrating specialized coding and research Bots. Every task (**Item**) deterministically isolates its work per Bot in its own Git worktree and JSONL transcript, while results, decisions, and diffs flow cleanly back to one calm workspace.
 
 ---
 
 ## Design Philosophy — The Microwave Principle
 
-Complex engineering belongs inside the daemon, not on the canvas. Tina keeps the foreground radically quiet and places all configuration (message channels, cron schedules, harness discovery, three-layer memory, usage ledgers, and circuit breakers) behind a single **Settings** entry.
+Complex engineering belongs inside the daemon, not on the canvas. Tina keeps the foreground radically quiet and places all configuration (Cron schedules, Message Proxy channels, harness discovery, three-layer Markdown memory, usage ledgers, and circuit breakers) behind a single **Settings** entry.
 
-### Workspace Layout
+### Core Capabilities (Phase 1 Complete)
 
-- **Left Pane — Bots & Sessions**: Only Bots and their isolated sessions, with a quiet **Settings** entry anchored at the bottom.
-- **Center Pane — Pure Conversation + Bottom Composer**: Clean, borderless conversation stream with a floating multi-line composer at the bottom (Harness, Model, and Thinking Depth pickers live inside the composer). `Needs you` approval cards never interrupt the main stream.
-- **Right Pane — Pure Items Board**: Dedicated solely to Items (`Needs you` → `In progress` → `Waiting` → `Done`). Clicking any Item opens its dedicated left/right bubble thread in place—including its scoped `Needs you` decision cards. Messages sent in the main chat that belong to an Item sync automatically into that Item's thread.
-- **On-Demand Preview Split Pane**: Hidden by default. Clicking a code diff, local file/Markdown/image, or URL in any session slides out a unified, resizable preview pane (`diff` via `@pierre/diffs`, `file` viewer, or `url` webview). Diffs bind strictly to the active session's Git worktree or turn commit—never mixed globally into the Items board.
-- **Visual System**: Default **Warm Paper** light mode with one-click toggle to **Graphite** dark mode, plus restrained **Slate Blue** (default) and **Terracotta** accent palettes. Hierarchy relies on subtle tonal planes and whitespace rather than dense wireframe borders.
+- **Minimal Three-Pane Workbench (`apps/desktop`)**:
+  - **Left Pane — Bots & Sessions**: Only Bots and their isolated sessions, with a quiet **Settings** entry anchored at the bottom. Background services like the Message Proxy never clutter the left sidebar.
+  - **Center Pane — Pure Conversation + Bottom Composer**: Borderless conversation stream (`streamdown` + `shiki`) with a floating bottom composer (Harness, Model, and Thinking Depth pickers live inside the composer), plus a restrained **Rollover** action in Tina's Home header.
+  - **Right Pane — Pure Items Board**: Grouped by `Needs you` → `In progress` → `Waiting` → `Done`. Clicking an Item opens its dedicated left/right bubble thread in place—including Item-scoped `Needs you` decision cards.
+- **On-Demand Preview Split Pane (`@pierre/diffs`)**:
+  - Hidden by default. Clicking an auto-attached structured Diff summary chip (`N files · +X -Y`), local file/Markdown/image link, or URL slides out a unified multi-tab preview pane.
+  - `preview.readDiff` supports live worktree diffs (tracked edits + synthesized untracked new files) and exact single-commit diffs (`commitSha`).
+- **Real Git Worktree Isolation**:
+  - Creates isolated Git worktrees on `tina/<itemId>-<slug>` branches with collision resolution so parallel Workers never overwrite one another.
+  - Safe cleanup removes worktree directories and prunes Git metadata while **preserving unmerged branches by default**.
+- **Three-Layer Markdown Memory & Home Rollover**:
+  - Automatically injects Global `MEMORY.md`, Bot `SOUL.md` & `MEMORY.md`, and Project `.tina/context.md` into specialist and worker prompts.
+  - Closing an Item (`items.close` / marking `done`) archives child sessions (preserving JSONL history), safely cleans managed worktrees, and runs a zero-LLM deterministic memory distiller with date-prefixed deduplicated write-back.
+  - Tina Home supports automatic (`maxTurns` / `maxTokens`) and manual (`sessions.rollover`) rollover, archiving the old Home session and carrying active Items into a fresh Home session.
+- **Built-in Cron Scheduler (`apps/daemon/src/scheduler`)**:
+  - Standard 5-field cron expressions (`min hour dom month dow`) with IANA timezone conversion (`Asia/Shanghai`, `UTC`, `America/Los_Angeles`, etc.), persisted run telemetry, and one-click manual **Test now** (`cronJobs.trigger`).
+- **Generic Message Proxy Gateway (`apps/daemon/src/ingress`)**:
+  - **Generic Local HTTP Webhook** (`POST /ingress/webhook/:channelId`) with optional `Authorization: Bearer` / `X-Tina-Token` secret verification.
+  - **Official Feishu OpenAPI WebSocket Long Connection** (`feishu_ws`, outbound connection via official `appId` + `appSecret`, no public IP required, zero external card bidirectional sync).
+  - **Stage 1 (Zero-Token Pre-filter + 5s Debounce Coalescer)**: Conversation blacklists/whitelists, keyword rules, `@me` force-allow, bounded `messageId` deduplication, and rapid burst coalescing.
+  - **Stage 2 (Silent Background Triage)**: Routes into `IGNORE`, `UPDATE_ITEM`, or `NEW_ITEM` (writing directly into the right-pane Item thread) with a copyable plain-text reply draft and a built-in Settings simulator.
+- **Native Desktop Notifications**:
+  - Electron native OS notifications fire on new `Needs you` approvals and cross-Bot circuit breaker trips; clicking focuses the window and opens the exact Item thread.
 
 ---
 
@@ -25,8 +43,8 @@ Complex engineering belongs inside the daemon, not on the canvas. Tina keeps the
 ```mermaid
 flowchart TB
   L1["1. Desktop UI Layer — Electron + React 19 + Tailwind CSS v4 + Base UI"]
-  L2["2. Transport Adapter Layer — Unix Socket JSON-RPC 2.0 + HTTP/SSE/WS"]
-  L3["3. Daemon Control Plane — Deterministic Router, Zero-Token Hard Ops, Circuit Breaker, Cron, Channel Gateway"]
+  L2["2. Transport Adapter Layer — Unix Socket JSON-RPC 2.0 + HTTP/SSE/WS + Webhook Ingress"]
+  L3["3. Daemon Control Plane — Router, Worktree Manager, Cron Engine, Ingress Gateway, Circuit Breaker"]
   L4["4. Three-Tier Storage Layer — SQLite WAL (11 Tables) + Append-Only JSONL + 3-Layer Markdown Memory"]
   L5["5. Harness Execution Layer — Auto-Discovered CLI Adapters (agy, dsh, claude, codex) + Cross-Engine Handoff"]
 
@@ -46,7 +64,7 @@ For full engineering details—including the 11-table Drizzle schema, optimistic
 Tina/
 ├── package.json                 # Workspace root scripts & engine constraints (Node >= 22)
 ├── pnpm-workspace.yaml          # Workspace package definitions
-├── tsconfig.base.json           # Shared strict TypeScript configuration
+├── scripts/dev.mjs              # One-command local launcher (Daemon + Desktop)
 ├── docs/
 │   └── ARCHITECTURE.md          # Full system engineering design specification
 ├── packages/
@@ -54,54 +72,56 @@ Tina/
 │                                # JSON-RPC/SSE contracts, HarnessAdapter, memory & JSONL helpers
 └── apps/
     ├── daemon/                  # @tina/daemon — headless Node/TS control-plane daemon
-    │                            # (Unix Socket + HTTP/SSE transport & service container)
+    │                            # (worktrees, cron engine, ingress gateway, RPC/SSE/WS)
     └── desktop/                 # @tina/desktop — Electron + React 19 + Vite + Tailwind v4
-                                 # + Base UI desktop client with Warm Paper / Graphite tokens
+                                 # + Base UI desktop workbench & native notifications
 ```
 
 ---
 
-## Local Development
+## Quick Start
 
 ### Prerequisites
 
 - **Node.js** `>= 22.0.0`
 - **pnpm** `>= 10.0.0`
 
-### Commands
+### Install, Build & Run
 
 ```bash
-# Install dependencies
+# 1. Install dependencies
 pnpm install
 
-# Run strict TypeScript typecheck across all packages
-pnpm typecheck
-
-# Run unit tests
-pnpm test
-
-# Build all packages
+# 2. Build all packages (@tina/core, @tina/daemon, @tina/desktop)
 pnpm build
 
-# Start headless daemon in watch mode
-pnpm dev:daemon
+# 3. Start Daemon + Desktop renderer together in development mode
+pnpm dev
 
-# Start desktop renderer dev server
+# Or launch the compiled Daemon + Electron desktop app
+pnpm start
+```
+
+### Individual Commands
+
+```bash
+# Typecheck all packages
+pnpm typecheck
+
+# Run the full unit & integration test suite
+pnpm test
+
+# Run daemon or desktop dev servers independently
+pnpm dev:daemon
 pnpm dev:desktop
 ```
 
----
+### Configuring Inbound Channels
 
-## Roadmap
-
-- **M1 — Foundation & Engineering Blueprint** *(current)*
-  - Monorepo scaffold (`@tina/core`, `@tina/daemon`, `@tina/desktop`), 11-table Drizzle SQLite WAL schema, JSON-RPC 2.0 + SSE contracts, `HarnessAdapter` interfaces, Warm Paper / Graphite design tokens, and full architecture specification.
-- **M2 — Local Control Plane & Harness Runtime**
-  - SQLite WAL migration runner with optimistic locking, deterministic `(bot_id, item_id)` session router, append-only JSONL store with rewind/fork, three-layer Markdown memory injection/distillation, structured adapters for `agy`, `dsh`, `claude`, and `codex`, atomic zero-token cancellation, and cross-bot circuit breaker.
-- **M3 — Full Desktop Experience & Preview Split Pane**
-  - Live Electron IPC ↔ Daemon socket bridge, streaming Markdown (`streamdown` + `shiki`), in-place Item threads with `Needs you` resolution cards, on-demand Preview Split Pane (`@pierre/diffs` worktree/turn diff, file & URL preview), command palette (`⌘K`), and Settings workbench.
-- **M4 — Inbound Channels, Automation & Relay**
-  - Official Feishu OpenAPI WebSocket channel adapter, generic local Webhook ingress with hard-coded pre-filter + 5-second debounce coalescing + triage Bot, built-in Cron scheduler, and optional encrypted remote Relay for multi-machine access.
+1. Open **Settings → Message Proxy**.
+2. **Generic Webhook**: Select *Generic Local HTTP Webhook*, set an optional secret, and POST JSON payloads (`{ "text": "...", "senderId": "...", "conversationId": "...", "mentionsBot": true }`) to `POST http://127.0.0.1:17420/ingress/webhook/<channelId>` with `Authorization: Bearer <secret>` (or `X-Tina-Token: <secret>`).
+3. **Official Feishu OpenAPI WebSocket**: Select *Official Feishu OpenAPI WebSocket*, enter your official Feishu app `appId` and `appSecret`, and enable the channel. Tina establishes an outbound long connection to official Feishu OpenAPI servers without requiring a public IP.
+4. Use the built-in **Simulate Inbound Message** panel in Settings to verify pre-filter rules, triage routing (`IGNORE` / `UPDATE_ITEM` / `NEW_ITEM`), and plain-text reply drafts immediately.
 
 ---
 
