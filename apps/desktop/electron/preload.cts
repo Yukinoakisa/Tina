@@ -32,6 +32,11 @@ export interface TinaPickedFile {
   mimeType?: string;
 }
 
+export type TinaMenuAction =
+  | 'open-settings'
+  | 'toggle-command-palette'
+  | 'toggle-sidebar';
+
 export interface TinaBridge {
   readonly platform: NodeJS.Platform;
   getDaemonEndpoint(): Promise<TinaDaemonEndpoint>;
@@ -48,6 +53,7 @@ export interface TinaBridge {
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
   onNavigateItem(listener: (payload: { itemId: string }) => void): () => void;
+  onMenuAction(listener: (payload: { action: TinaMenuAction }) => void): () => void;
 }
 
 const tinaBridge: TinaBridge = {
@@ -108,6 +114,18 @@ const tinaBridge: TinaBridge = {
     ipcRenderer.on('tina:navigate-item', handler);
     return () => {
       ipcRenderer.removeListener('tina:navigate-item', handler);
+    };
+  },
+  onMenuAction(listener: (payload: { action: TinaMenuAction }) => void): () => void {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { action: TinaMenuAction },
+    ) => {
+      listener(payload);
+    };
+    ipcRenderer.on('tina:menu-action', handler);
+    return () => {
+      ipcRenderer.removeListener('tina:menu-action', handler);
     };
   },
 };

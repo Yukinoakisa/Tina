@@ -1,9 +1,19 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  shell,
+} from 'electron';
 import {
   createRpcError,
   JsonRpcErrorCode,
@@ -14,16 +24,46 @@ import {
   resolveDefaultDaemonEntryPath,
   type DaemonEndpointInfo,
 } from './daemon-manager.js';
+import {
+  buildDesktopMenuTemplate,
+  type DesktopMenuAction,
+} from './menu.js';
 import { DesktopNotificationManager } from './notification-manager.js';
 
+const APP_BRAND_NAME = 'Tina';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_SERVER_URL = process.env['TINA_DESKTOP_DEV_URL']?.trim() || undefined;
 const IS_SMOKE_MODE = process.env['TINA_ELECTRON_SMOKE'] === '1';
+const SMOKE_SCREENSHOT_PATH = process.env['TINA_ELECTRON_SMOKE_SCREENSHOT']?.trim() || undefined;
+
+// Set native application name immediately so macOS Dock & menu bar always display "Tina"
+// even in `pnpm dev` / `pnpm start` runs.
+app.setName(APP_BRAND_NAME);
 
 // In headless smoke verification mode, hide from macOS Dock before app ready so
 // Electron never activates or steals foreground window focus.
 if (IS_SMOKE_MODE && process.platform === 'darwin') {
   app.dock?.hide();
+}
+
+function resolveAppIconPath(): string | null {
+  const candidates = [
+    path.resolve(__dirname, '..', 'assets', 'icon.png'),
+    path.resolve(__dirname, '..', 'assets', 'icon-512.png'),
+  ];
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function loadAppIconImage(): Electron.NativeImage | null {
+  const iconPath = resolveAppIconPath();
+  if (!iconPath) return null;
+  const img = nativeImage.createFromPath(iconPath);
+  return img.isEmpty() ? null : img;
 }
 
 const defaultDaemonEntry = resolveDefaultDaemonEntryPath(__dirname);
@@ -107,6 +147,12 @@ interface SmokeReport {
   ok: boolean;
   mode: 'dev' | 'start';
   target: string;
+  branding: {
+    appName: string;
+    iconLoaded: boolean;
+    menuLabels: string[];
+  };
+  screenshotPath?: string;
   preloadErrors: Array<{ path: string; message: string }>;
   didFailLoad: Array<{ code: number; desc: string; url: string; isMainFrame: boolean }>;
   resourceErrors: Array<{ url: string; error: string; resourceType: string }>;
@@ -126,6 +172,63 @@ function focusMainWindowAndNavigateItem(itemId: string): void {
   if (!win.webContents.isDestroyed()) {
     win.webContents.send('tina:navigate-item', { itemId });
   }
+}
+
+function dispatchMenuAction(action: DesktopMenuAction): void {
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : createMainWindow();
+  if (!IS_SMOKE_MODE) {
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    if (!win.isVisible()) {
+      win.show();
+    }
+    win.focus();
+  }
+  const sendAction = () => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('tina:menu-action', { action });
+    }
+  };
+  if (win.webContents.isLoadingMainFrame()) {
+    win.webContents.once('did-finish-load', sendAction);
+  } else {
+    sendAction();
+  }
+}
+
+function installDesktopBrandingAndMenu(): {
+  appName: string;
+  iconLoaded: boolean;
+  menuLabels: string[];
+} {
+  app.setName(APP_BRAND_NAME);
+  const iconImage = loadAppIconImage();
+
+  if (process.platform === 'darwin') {
+    app.setAboutPanelOptions({
+      applicationName: APP_BRAND_NAME,
+      applicationVersion: app.getVersion(),
+      copyright: 'MIT © Yukinoakisa',
+    });
+    if (!IS_SMOKE_MODE && iconImage) {
+      app.dock?.setIcon(iconImage);
+    }
+  }
+
+  const template = buildDesktopMenuTemplate({
+    platform: process.platform,
+    appName: APP_BRAND_NAME,
+    onAction: dispatchMenuAction,
+  });
+  const menu = Menu.buildFromTemplate(template);
+  Menu.setApplicationMenu(menu);
+
+  return {
+    appName: app.getName(),
+    iconLoaded: iconImage !== null,
+    menuLabels: menu.items.map((item) => item.label),
+  };
 }
 
 const notificationManager = new DesktopNotificationManager({
@@ -216,13 +319,16 @@ function getTargetEntry(): { mode: 'dev' | 'start'; target: string } {
 }
 
 function createMainWindow(): BrowserWindow {
+  const iconImage = loadAppIconImage();
   const win = new BrowserWindow({
+    title: APP_BRAND_NAME,
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
     show: !IS_SMOKE_MODE,
     backgroundColor: '#faf9f6',
+    ...(iconImage ? { icon: iconImage } : {}),
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 13 } : undefined,
     webPreferences: {
@@ -315,7 +421,11 @@ const SMOKE_INSPECT_SCRIPT = `(async () => {
         present: right.present,
         width: right.width,
         height: right.height,
-        hasItemsHeading: Boolean(right.el && /Items/i.test(right.el.textContent || '')),
+        hasItemsHeading: Boolean(
+          right.el &&
+            (right.el.querySelector('[data-testid="right-items-heading"]') ||
+              /Items|待办/i.test(right.el.textContent || '')),
+        ),
       },
     },
   };
@@ -345,12 +455,16 @@ function isSmokeDomReady(dom: SmokeDomSnapshot | null): boolean {
   );
 }
 
-async function runSmokeCheck(win: BrowserWindow): Promise<void> {
+async function runSmokeCheck(
+  win: BrowserWindow,
+  branding: { appName: string; iconLoaded: boolean; menuLabels: string[] },
+): Promise<void> {
   const entry = getTargetEntry();
   const report: SmokeReport = {
     ok: false,
     mode: entry.mode,
     target: entry.target,
+    branding,
     preloadErrors: [],
     didFailLoad: [],
     resourceErrors: [],
@@ -419,6 +533,17 @@ async function runSmokeCheck(win: BrowserWindow): Promise<void> {
             SMOKE_INSPECT_SCRIPT,
             true,
           )) as SmokeDomSnapshot;
+          if (SMOKE_SCREENSHOT_PATH) {
+            try {
+              const image = await win.webContents.capturePage();
+              await fs.mkdir(path.dirname(SMOKE_SCREENSHOT_PATH), { recursive: true });
+              await fs.writeFile(SMOKE_SCREENSHOT_PATH, image.toPNG());
+              report.screenshotPath = SMOKE_SCREENSHOT_PATH;
+            } catch (captureErr) {
+              report.error =
+                captureErr instanceof Error ? captureErr.message : String(captureErr);
+            }
+          }
         }
         break;
       }
@@ -648,12 +773,13 @@ void app.whenReady().then(async () => {
     );
   }
 
+  const branding = installDesktopBrandingAndMenu();
   registerIpcHandlers();
   const win = createMainWindow();
   startDaemonNotificationStream();
 
   if (IS_SMOKE_MODE) {
-    await runSmokeCheck(win);
+    await runSmokeCheck(win, branding);
     return;
   }
 

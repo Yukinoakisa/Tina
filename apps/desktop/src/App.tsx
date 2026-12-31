@@ -47,6 +47,22 @@ function WorkbenchShell() {
     };
   }, [setSelectedItemId]);
 
+  // Native application menu bar actions (Settings / Command Palette / Toggle Sidebar)
+  useEffect(() => {
+    const unsub = window.tina?.onMenuAction?.(({ action }) => {
+      if (action === 'open-settings') {
+        openSettings('appearance');
+      } else if (action === 'toggle-command-palette') {
+        setCommandPaletteOpen((v) => !v);
+      } else if (action === 'toggle-sidebar') {
+        setSidebarCollapsed((v) => !v);
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [openSettings, setCommandPaletteOpen, setSidebarCollapsed]);
+
   // Global keyboard shortcuts: ⌘\, ⌘K, ⌘,, and priority-ordered Esc
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

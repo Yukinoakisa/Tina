@@ -9,6 +9,7 @@
     "build:web": "vite build",
     "build:electron": "tsc -p tsconfig.node.json && tsc -p tsconfig.preload.json",
     "build": "pnpm build:web && pnpm build:electron",
+    "icons:generate": "node scripts/generate-icons.mjs",
     "typecheck": "tsc -p tsconfig.web.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.preload.json --noEmit",
     "test": "vitest run --passWithNoTests",
     "clean": "rm -rf dist dist-electron *.tsbuildinfo"

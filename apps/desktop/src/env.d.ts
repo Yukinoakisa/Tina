@@ -31,6 +31,11 @@ export interface TinaPickedFile {
   mimeType?: string;
 }
 
+export type TinaMenuAction =
+  | 'open-settings'
+  | 'toggle-command-palette'
+  | 'toggle-sidebar';
+
 export interface TinaDesktopBridge {
   readonly platform: NodeJS.Platform;
   getDaemonEndpoint(): Promise<TinaDaemonEndpoint>;
@@ -47,6 +52,7 @@ export interface TinaDesktopBridge {
   invokeRpc<R = unknown>(request: JsonRpcRequest): Promise<JsonRpcResponse<R>>;
   onDaemonEvent(listener: (envelope: DaemonEventEnvelope) => void): () => void;
   onNavigateItem?(listener: (payload: { itemId: string }) => void): () => void;
+  onMenuAction?(listener: (payload: { action: TinaMenuAction }) => void): () => void;
 }
 
 declare global {
