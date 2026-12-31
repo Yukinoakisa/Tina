@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Bot } from '@tina/core';
+import { useImeGuard } from '../lib/ime-guard.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 
@@ -29,6 +30,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
     openSettings,
     setCommandPaletteOpen,
     createSession,
+    renameSession,
     deleteSession,
     deleteBot,
     streamingBySessionId,
@@ -37,6 +39,34 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
   const [collapsedBots, setCollapsedBots] = useState<Record<string, boolean>>({});
   const [pendingDeleteBot, setPendingDeleteBot] = useState<Bot | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const renameSettledRef = useRef(false);
+  const renameIme = useImeGuard();
+
+  const startRenameSession = (sessionId: string, currentTitle: string) => {
+    renameSettledRef.current = false;
+    setEditingSessionId(sessionId);
+    setEditingTitle(currentTitle);
+  };
+
+  const cancelRenameSession = () => {
+    renameSettledRef.current = true;
+    setEditingSessionId(null);
+    setEditingTitle('');
+  };
+
+  const commitRenameSession = async (sessionId: string, originalTitle: string) => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    const trimmed = editingTitle.trim();
+    setEditingSessionId(null);
+    setEditingTitle('');
+    if (!trimmed || trimmed === originalTitle.trim()) {
+      return;
+    }
+    await renameSession(sessionId, trimmed);
+  };
 
   // Automatically expand the owning Bot in the sidebar whenever activeSessionId jumps to one of its sessions.
   useEffect(() => {
@@ -271,6 +301,9 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                       const hasNeedsYou =
                         session.itemId !== null && needsYouItemIds.has(session.itemId);
 
+                      const isEditing = editingSessionId === session.id;
+                      const currentLabel = session.title || session.id;
+
                       return (
                         <div
                           key={session.id}
@@ -285,42 +318,89 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
                           {isActive && (
                             <span className="absolute left-3 top-1/2 h-3 w-[3px] -translate-y-1/2 rounded-full bg-accent" />
                           )}
-                          <button
-                            type="button"
-                            onClick={() => setActiveSessionId(session.id)}
-                            className="min-w-0 flex-1 truncate text-left"
-                          >
-                            {session.title || session.id}
-                          </button>
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              data-testid={`rename-session-input-${session.id}`}
+                              aria-label="重命名会话"
+                              value={editingTitle}
+                              onChange={(e) => setEditingTitle(e.target.value)}
+                              onCompositionStart={renameIme.onCompositionStart}
+                              onCompositionEnd={renameIme.onCompositionEnd}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  cancelRenameSession();
+                                  return;
+                                }
+                                if (renameIme.shouldSubmitOnEnter(e, { allowShift: true })) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void commitRenameSession(session.id, currentLabel);
+                                }
+                              }}
+                              onBlur={() => {
+                                void commitRenameSession(session.id, currentLabel);
+                              }}
+                              className="min-w-0 flex-1 rounded-xs border border-accent bg-surface px-1.5 py-0.5 text-[12.5px] font-normal text-ink focus:outline-none"
+                            />
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setActiveSessionId(session.id)}
+                                onDoubleClick={() => startRenameSession(session.id, currentLabel)}
+                                title={currentLabel}
+                                className="min-w-0 flex-1 truncate text-left"
+                              >
+                                {currentLabel}
+                              </button>
 
-                          <div className="flex shrink-0 items-center gap-1">
-                            {isArchived && !isStreaming && (
-                              <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1 py-0.5 text-[10px] text-ink-muted group-hover:hidden">
-                                Archived
-                              </span>
-                            )}
-                            {isStreaming && (
-                              <span
-                                className="h-1.5 w-1.5 rounded-full bg-running"
-                                title="Generating"
-                              />
-                            )}
-                            {hasNeedsYou && !isStreaming && (
-                              <span
-                                className="h-1.5 w-1.5 rounded-full bg-needs-you group-hover:hidden"
-                                title="Needs you"
-                              />
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => void deleteSession(session.id)}
-                              title="Delete session"
-                              aria-label={`Delete session ${session.title || session.id}`}
-                              className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
-                            >
-                              <Trash2 size={13} strokeWidth={1.5} />
-                            </button>
-                          </div>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                {isArchived && !isStreaming && (
+                                  <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1 py-0.5 text-[10px] text-ink-muted group-hover:hidden">
+                                    Archived
+                                  </span>
+                                )}
+                                {isStreaming && (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full bg-running"
+                                    title="Generating"
+                                  />
+                                )}
+                                {hasNeedsYou && !isStreaming && (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full bg-needs-you group-hover:hidden"
+                                    title="Needs you"
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  data-testid={`rename-session-btn-${session.id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startRenameSession(session.id, currentLabel);
+                                  }}
+                                  title="重命名会话"
+                                  aria-label={`Rename session ${currentLabel}`}
+                                  className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
+                                >
+                                  <Pencil size={12} strokeWidth={1.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void deleteSession(session.id)}
+                                  title="Delete session"
+                                  aria-label={`Delete session ${currentLabel}`}
+                                  className="hidden group-hover:inline-flex h-5 w-5 items-center justify-center rounded-xs text-ink-muted hover:bg-[var(--bg-active)] hover:text-ink"
+                                >
+                                  <Trash2 size={13} strokeWidth={1.5} />
+                                </button>
+                              </div>
+                            </>
+                          )}
                         </div>
                       );
                     })

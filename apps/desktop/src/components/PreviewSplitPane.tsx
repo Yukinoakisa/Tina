@@ -1,4 +1,4 @@
-import { Component, useEffect, useState, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { PatchDiff } from '@pierre/diffs/react';
 import {
   Code2,
@@ -124,22 +124,29 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
       {/* Diff sub-toolbar: branch / file stats + Unified / Split toggle */}
       <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2 text-[12px]">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           {diffData?.branchName && (
-            <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+            <span className="shrink-0 whitespace-nowrap rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
               {diffData.branchName}
             </span>
           )}
           {diffData?.commitSha && (
-            <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
+            <span className="shrink-0 whitespace-nowrap rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
               {diffData.commitSha.slice(0, 8)}
             </span>
           )}
           {diffData && (
-            <span className="tabular-nums font-mono text-[11.5px] text-ink-muted">
+            <span
+              data-testid="preview-diff-stats"
+              className="shrink-0 whitespace-nowrap tabular-nums font-mono text-[11.5px] text-ink-muted"
+            >
               {diffData.filesChanged} {diffData.filesChanged === 1 ? 'file' : 'files'} ·{' '}
-              <span className="text-[var(--diff-add-fg)]">+{diffData.totalAdditions}</span>{' '}
-              <span className="text-[var(--diff-del-fg)]">-{diffData.totalDeletions}</span>
+              <span className="whitespace-nowrap text-[var(--diff-add-fg)]">
+                +{diffData.totalAdditions}
+              </span>{' '}
+              <span className="whitespace-nowrap text-[var(--diff-del-fg)]">
+                -{diffData.totalDeletions}
+              </span>
             </span>
           )}
           {diffData && diffData.files.length > 1 && (
@@ -147,7 +154,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
               aria-label="Select diff file"
               value={selectedFileIdx}
               onChange={(e) => setSelectedFileIdx(Number(e.target.value))}
-              className="max-w-[200px] truncate rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11.5px] text-ink"
+              className="max-w-[200px] min-w-0 truncate rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11.5px] text-ink"
             >
               {diffData.files.map((f, idx) => (
                 <option key={f.path} value={idx}>
@@ -161,7 +168,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
         <div
           role="group"
           aria-label="Diff layout"
-          className="inline-flex items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
+          className="inline-flex shrink-0 items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
         >
           <button
             type="button"
@@ -455,6 +462,21 @@ function UrlPreviewBody({ tab }: { tab: PreviewTab }) {
   );
 }
 
+function getPreviewTabTooltip(tab: PreviewTab): string {
+  if (tab.target.kind === 'file') {
+    return tab.target.path;
+  }
+  if (tab.target.kind === 'url') {
+    return tab.target.url;
+  }
+  const parts = [
+    tab.target.filePath,
+    tab.target.commitSha ? `commit ${tab.target.commitSha}` : null,
+    tab.target.worktreePath,
+  ].filter((p): p is string => Boolean(p && p.trim().length > 0));
+  return parts.length > 0 ? parts.join(' · ') : tab.title;
+}
+
 /**
  * On-demand Universal Preview Split Pane.
  * Completely hidden when no preview tab is open; slides in smoothly next to
@@ -470,8 +492,18 @@ export function PreviewSplitPane() {
     closeAllPreviews,
   } = useTinaStore();
 
+  const tabRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   const activeTab =
     previewTabs.find((t) => t.id === activePreviewTabId) ?? previewTabs[0] ?? null;
+
+  useEffect(() => {
+    if (!activeTab) return;
+    const el = tabRefs.current[activeTab.id];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeTab?.id, previewTabs.length]);
 
   if (!activeTab) return null;
 
@@ -500,11 +532,20 @@ export function PreviewSplitPane() {
         >
           {previewTabs.map((tab) => {
             const selected = tab.id === activeTab.id;
+            const tooltip = getPreviewTabTooltip(tab);
             return (
               <div
                 key={tab.id}
+                ref={(node) => {
+                  if (node) {
+                    tabRefs.current[tab.id] = node;
+                  } else {
+                    delete tabRefs.current[tab.id];
+                  }
+                }}
                 role="tab"
                 aria-selected={selected}
+                title={tooltip}
                 className={`group inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-sm px-2 text-[12px] transition-colors ${
                   selected
                     ? 'bg-[var(--bg-active)] font-medium text-ink'
@@ -513,6 +554,7 @@ export function PreviewSplitPane() {
               >
                 <button
                   type="button"
+                  title={tooltip}
                   onClick={() => selectPreviewTab(tab.id)}
                   className="flex min-w-0 items-center gap-1.5 text-left"
                 >

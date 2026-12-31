@@ -357,12 +357,21 @@ export async function readPreviewDiff(input: {
   const cwd = path.resolve(input.worktreePath);
   const isGitRepo = await checkIsGitWorktree(cwd);
   if (!isGitRepo) {
+    if (input.commitSha) {
+      if (!/^[a-fA-F0-9]{4,40}$/.test(input.commitSha)) {
+        throw new TinaError('VALIDATION_ERROR', `Invalid commit SHA: ${input.commitSha}`);
+      }
+      throw new TinaError(
+        'NOT_FOUND',
+        `Commit not found (not a Git repository): ${input.commitSha}`,
+      );
+    }
     return {
       worktreePath: cwd,
       branchName: null,
       isGitRepo: false,
-      mode: input.commitSha ? 'commit' : 'worktree',
-      commitSha: input.commitSha ?? null,
+      mode: 'worktree',
+      commitSha: null,
       filesChanged: 0,
       additions: 0,
       deletions: 0,
@@ -385,13 +394,26 @@ export async function readPreviewDiff(input: {
     if (!/^[a-fA-F0-9]{4,40}$/.test(input.commitSha)) {
       throw new TinaError('VALIDATION_ERROR', `Invalid commit SHA: ${input.commitSha}`);
     }
+    const verifiedSha = await runGitSafe(
+      ['rev-parse', '--verify', '--quiet', `${input.commitSha}^{commit}`],
+      repoTop,
+    );
+    if (!verifiedSha || !verifiedSha.trim()) {
+      throw new TinaError('NOT_FOUND', `Commit not found: ${input.commitSha}`);
+    }
     mode = 'commit';
-    resolvedCommitSha = input.commitSha;
-    unifiedDiff =
-      (await runGitSafe(
-        ['show', '--format=', '--patch', input.commitSha, ...fileArgs],
-        repoTop,
-      )) ?? '';
+    resolvedCommitSha = verifiedSha.trim();
+    const showOut = await runGitSafe(
+      ['show', '--format=', '--patch', resolvedCommitSha, ...fileArgs],
+      repoTop,
+    );
+    if (showOut === null) {
+      throw new TinaError(
+        'NOT_FOUND',
+        `Unable to read diff for commit: ${input.commitSha}`,
+      );
+    }
+    unifiedDiff = showOut;
   } else {
     // 1. Tracked changes (working tree + index vs HEAD, or cached + unstaged on unborn branch).
     const hasHead = (await runGitSafe(['rev-parse', '--verify', 'HEAD'], repoTop)) !== null;

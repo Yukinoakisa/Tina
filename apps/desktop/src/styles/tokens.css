@@ -598,7 +598,7 @@ body,
   text-decoration: underline;
   text-underline-offset: 2px;
   overflow-wrap: anywhere;
-  word-break: break-word;
+  word-break: break-all;
 }
 
 /* Compact Markdown prose for third-pane Item bubbles */
@@ -665,11 +665,10 @@ body,
    ========================================================================== */
 .tina-prose .tina-md-table-wrapper {
   position: relative;
-  margin: 0.85em 0;
+  margin: 0.55em 0 0.85em;
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  overflow: hidden;
 }
 
 .tina-prose .tina-md-table-scroll {

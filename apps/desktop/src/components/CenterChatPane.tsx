@@ -1114,15 +1114,15 @@ export function CenterChatPane() {
             />
 
             {/* Bottom toolbar */}
-            <div className="flex items-center justify-between gap-2 pt-1.5">
-              <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-end justify-between gap-2 pt-1.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
                 {/* Native file/image picker trigger */}
                 <button
                   type="button"
                   onClick={() => void handlePickFilesClick()}
                   title="Attach files or images"
                   aria-label="Attach file"
-                  className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                 >
                   <Plus size={16} strokeWidth={1.5} />
                 </button>
@@ -1134,12 +1134,12 @@ export function CenterChatPane() {
                 >
                   <Popover.Trigger
                     aria-label="Select harness and model"
-                    className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+                    className="inline-flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-sm px-2 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
                   >
-                    <span className="font-medium text-ink">{currentHarnessName}</span>
-                    <span className="text-ink-muted">·</span>
-                    <span className="max-w-[180px] truncate">{currentModelLabel}</span>
-                    <ChevronDown size={13} strokeWidth={1.5} className="text-ink-muted" />
+                    <span className="shrink-0 font-medium text-ink">{currentHarnessName}</span>
+                    <span className="shrink-0 text-ink-muted">·</span>
+                    <span className="max-w-[160px] truncate">{currentModelLabel}</span>
+                    <ChevronDown size={13} strokeWidth={1.5} className="shrink-0 text-ink-muted" />
                   </Popover.Trigger>
                   <Popover.Portal>
                     <Popover.Positioner side="top" align="start" sideOffset={8}>
@@ -1262,7 +1262,7 @@ export function CenterChatPane() {
                     role="group"
                     aria-label="Thinking depth"
                     data-testid="thinking-depth-control"
-                    className="inline-flex h-7 items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
+                    className="inline-flex min-h-7 max-w-full flex-wrap items-center rounded-sm bg-[var(--bg-surface-soft)] p-0.5"
                   >
                     {activeModelEfforts.map((opt) => {
                       const active = activeEffort?.level === opt.level;
@@ -1272,7 +1272,9 @@ export function CenterChatPane() {
                           type="button"
                           aria-pressed={active}
                           onClick={() => void handleSelectEffort(opt)}
-                          className={`h-6 rounded-[4px] px-2 text-[11.5px] transition-colors ${
+                          className={`h-6 whitespace-nowrap rounded-[4px] ${
+                            activeModelEfforts.length >= 5 ? 'px-1.5' : 'px-2'
+                          } text-[11.5px] transition-colors ${
                             active
                               ? 'bg-surface font-medium text-ink shadow-[var(--shadow-card)]'
                               : 'text-ink-muted hover:text-ink-secondary'
@@ -1288,14 +1290,14 @@ export function CenterChatPane() {
 
               {/* High-contrast monochrome Send / Queue Send + Atomic Stop buttons */}
               {isStreaming && activeSession ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     data-testid="stop-generation-btn"
                     onClick={() => void stopSession(activeSession.id)}
                     aria-label="Stop generation"
                     title="停止生成"
-                    className={`flex h-7 w-7 items-center justify-center rounded-[7px] transition-all ${
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all ${
                       hasOutgoingContent
                         ? 'bg-[var(--bg-surface-soft)] text-ink hover:bg-[var(--status-error-soft)] hover:text-danger'
                         : 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
@@ -1310,7 +1312,7 @@ export function CenterChatPane() {
                       onClick={() => void handleSend()}
                       aria-label="Queue message"
                       title="排队发送 (Enter)"
-                      className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
                     >
                       <ArrowUp size={16} strokeWidth={1.75} />
                     </button>
@@ -1324,7 +1326,7 @@ export function CenterChatPane() {
                   disabled={!activeSession || !hasOutgoingContent}
                   aria-label="Send message"
                   title="Send message (Enter)"
-                  className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"
                 >
                   <ArrowUp size={16} strokeWidth={1.75} />
                 </button>

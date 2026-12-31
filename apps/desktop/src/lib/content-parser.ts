@@ -17,6 +17,49 @@ const FILE_EXT_PATTERN =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|html|yml|yaml|sh|py|go|rs|sql|toml|txt|png|jpg|jpeg|gif|webp|svg)$/i;
 
 /**
+ * Strips fenced code blocks (```...``` / ~~~...~~~) and inline code spans (`...`)
+ * so example URLs inside code snippets are never mis-extracted as preview chips.
+ */
+function stripCodeBlocksAndInlineCode(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const outsideFenceLines: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      const openMatch = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (openMatch && openMatch[1]) {
+        const marker = openMatch[1];
+        const ch = marker[0] as '`' | '~';
+        // Backtick info strings cannot contain backticks in CommonMark
+        const rest = line.slice(openMatch[0].length);
+        if (ch === '~' || !rest.includes('`')) {
+          fenceChar = ch;
+          fenceLen = marker.length;
+          continue;
+        }
+      }
+      outsideFenceLines.push(line);
+    } else {
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[1] &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+
+  const withoutFences = outsideFenceLines.join('\n');
+  return withoutFences.replace(/(`+)([\s\S]*?)\1/g, ' ');
+}
+
+/**
  * Extracts clickable preview references (Diff, local file/Markdown/image, URL)
  * from a conversation turn and optional attachments so clicking any reference
  * slides open the unified Preview Split Pane.
@@ -165,9 +208,10 @@ export function extractPreviewChips(input: {
     });
   }
 
-  // 5. HTTP/HTTPS URLs
+  // 5. HTTP/HTTPS URLs (ignoring URLs inside fenced code blocks or inline code)
+  const urlSearchContent = stripCodeBlocksAndInlineCode(input.content);
   const urlRegex = /\bhttps?:\/\/[^\s)>"'`]+/g;
-  while ((match = urlRegex.exec(input.content)) !== null) {
+  while ((match = urlRegex.exec(urlSearchContent)) !== null) {
     const rawUrl = match[0].replace(/[.,;!?]+$/, '');
     let host = rawUrl;
     try {

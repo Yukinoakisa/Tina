@@ -242,7 +242,15 @@ export class TinaDaemon {
         session: await controlPlane.createSession(params),
       }))
       .register('sessions.update', (params) => {
-        const session = store.updateSession(params);
+        if ('title' in params && params.title !== undefined) {
+          if (typeof params.title !== 'string' || params.title.trim().length === 0) {
+            throw new TinaError('VALIDATION_ERROR', 'Session title cannot be empty');
+          }
+        }
+        const session = store.updateSession({
+          ...params,
+          ...(typeof params.title === 'string' ? { title: params.title.trim() } : {}),
+        });
         eventBus.publish(
           { type: 'session.updated', session },
           {

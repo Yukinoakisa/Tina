@@ -609,6 +609,7 @@ export interface TinaStoreValue {
   refreshUsageAndAutomation: () => Promise<void>;
   selectBot: (botId: string) => Promise<Session>;
   createSession: (botId: string, title?: string) => Promise<Session>;
+  renameSession: (sessionId: string, title: string) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   sendMessage: (params: {
     sessionId: string;
@@ -2390,6 +2391,36 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [createSession],
   );
 
+  const renameSession = useCallback(
+    async (sessionId: string, title: string): Promise<Session | null> => {
+      const trimmed = title.trim();
+      if (!trimmed) {
+        notify('会话标题不能为空', 'warning');
+        return null;
+      }
+      try {
+        const res = await client.call('sessions.update', {
+          sessionId,
+          title: trimmed,
+        });
+        const updated = res.session;
+        setSessions((prev) => {
+          const next = prev.map((s) => (s.id === updated.id ? updated : s));
+          sessionsRef.current = next;
+          return next;
+        });
+        return updated;
+      } catch (err) {
+        notify(
+          err instanceof Error ? `重命名失败：${err.message}` : '重命名会话失败',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
+  );
+
   const deleteSession = useCallback(
     async (sessionId: string): Promise<void> => {
       const target = sessionsRef.current.find((s) => s.id === sessionId) ?? null;
@@ -3406,6 +3437,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     refreshUsageAndAutomation,
     selectBot,
     createSession,
+    renameSession,
     deleteSession,
     sendMessage,
     sendItemMessage,

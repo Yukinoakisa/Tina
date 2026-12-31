@@ -14,7 +14,6 @@ import {
   defaultRehypePlugins,
   extractTableDataFromElement,
   tableDataToCSV,
-  tableDataToMarkdown,
   type BundledLanguage,
   type CodeHighlighterPlugin,
   type Components,
@@ -254,6 +253,125 @@ async function copyPlainText(text: string): Promise<boolean> {
   }
 }
 
+type TableColumnAlignment = 'left' | 'center' | 'right' | null;
+
+function wrapInlineCodeForMarkdown(rawCode: string): string {
+  const normalized = rawCode.replace(/\r?\n/g, ' ');
+  const backtickRuns = normalized.match(/`+/g);
+  const maxRun = backtickRuns
+    ? backtickRuns.reduce((max, run) => Math.max(max, run.length), 0)
+    : 0;
+  const fence = '`'.repeat(maxRun + 1);
+  const needsPadding =
+    normalized.startsWith('`') ||
+    normalized.endsWith('`') ||
+    (normalized.startsWith(' ') && normalized.endsWith(' ') && normalized.trim().length > 0);
+  return needsPadding ? `${fence} ${normalized} ${fence}` : `${fence}${normalized}${fence}`;
+}
+
+function serializeCellNodeToMarkdown(node: Node): string {
+  if (node.nodeType === 3) {
+    return (node.textContent ?? '').replace(/\r?\n+/g, ' ');
+  }
+  if (node.nodeType !== 1) {
+    return '';
+  }
+  const el = node as HTMLElement;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'CODE') {
+    return wrapInlineCodeForMarkdown(el.textContent ?? '');
+  }
+  if (tag === 'BR') {
+    return '<br>';
+  }
+  let out = '';
+  for (const child of Array.from(el.childNodes)) {
+    out += serializeCellNodeToMarkdown(child);
+  }
+  return out;
+}
+
+function serializeTableCellToMarkdown(cell: HTMLElement): string {
+  let raw = '';
+  for (const child of Array.from(cell.childNodes)) {
+    raw += serializeCellNodeToMarkdown(child);
+  }
+  return raw
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim()
+    .replace(/\|/g, '\\|');
+}
+
+function detectCellAlignment(cell: HTMLElement | undefined): TableColumnAlignment {
+  if (!cell) return null;
+  const attr = (cell.getAttribute('align') ?? '').trim().toLowerCase();
+  const styleAlign = (cell.style?.textAlign ?? '').trim().toLowerCase();
+  const value = attr || styleAlign;
+  if (value === 'center') return 'center';
+  if (value === 'right') return 'right';
+  if (value === 'left') return 'left';
+  return null;
+}
+
+function alignmentToSeparator(align: TableColumnAlignment): string {
+  if (align === 'center') return ':---:';
+  if (align === 'right') return '---:';
+  if (align === 'left') return ':---';
+  return '---';
+}
+
+/**
+ * Serializes a rendered HTML table into GFM Markdown while preserving column
+ * alignment (`:---`, `:---:`, `---:`) and inline code backticks (`` `code` ``).
+ */
+export function serializeHtmlTableToMarkdown(tableEl: HTMLTableElement): string {
+  const theadRow = tableEl.querySelector('thead tr');
+  const allRows = Array.from(tableEl.querySelectorAll('tr'));
+  const headerRow = theadRow ?? allRows[0] ?? null;
+  if (!headerRow) return '';
+
+  const headerCells = Array.from(headerRow.children).filter(
+    (c): c is HTMLElement => c.tagName === 'TH' || c.tagName === 'TD',
+  );
+  if (headerCells.length === 0) return '';
+
+  const bodyRows = Array.from(tableEl.querySelectorAll('tbody tr'));
+  const effectiveBodyRows =
+    bodyRows.length > 0
+      ? bodyRows
+      : allRows.filter((row) => row !== headerRow);
+
+  const firstBodyCells = effectiveBodyRows[0]
+    ? Array.from(effectiveBodyRows[0].children).filter(
+        (c): c is HTMLElement => c.tagName === 'TD' || c.tagName === 'TH',
+      )
+    : [];
+
+  const colCount = headerCells.length;
+  const headers = headerCells.map(serializeTableCellToMarkdown);
+  const separators = headerCells.map((cell, idx) =>
+    alignmentToSeparator(detectCellAlignment(cell) ?? detectCellAlignment(firstBodyCells[idx])),
+  );
+
+  const lines: string[] = [
+    `| ${headers.join(' | ')} |`,
+    `| ${separators.join(' | ')} |`,
+  ];
+
+  for (const row of effectiveBodyRows) {
+    const cells = Array.from(row.children).filter(
+      (c): c is HTMLElement => c.tagName === 'TD' || c.tagName === 'TH',
+    );
+    const serialized: string[] = [];
+    for (let i = 0; i < colCount; i += 1) {
+      serialized.push(cells[i] ? serializeTableCellToMarkdown(cells[i]!) : '');
+    }
+    lines.push(`| ${serialized.join(' | ')} |`);
+  }
+
+  return lines.join('\n');
+}
+
 type TableProps = ComponentProps<'table'> & { node?: unknown };
 
 function MarkdownTable({ children, className, node: _node, ...rest }: TableProps) {
@@ -272,9 +390,10 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
   const handleCopy = async (format: 'md' | 'csv') => {
     const tableEl = tableRef.current;
     if (!tableEl) return;
-    const data = extractTableDataFromElement(tableEl);
     const payload =
-      format === 'csv' ? tableDataToCSV(data) : tableDataToMarkdown(data);
+      format === 'csv'
+        ? tableDataToCSV(extractTableDataFromElement(tableEl))
+        : serializeHtmlTableToMarkdown(tableEl);
     const ok = await copyPlainText(payload);
     if (ok) {
       setCopiedFormat(format);
@@ -293,40 +412,42 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
       data-streamdown="table-wrapper"
       className="tina-md-table-wrapper group/table w-full max-w-full min-w-0"
     >
-      <div
-        data-testid="markdown-table-toolbar"
-        className="pointer-events-none absolute right-2 top-1.5 z-10 flex items-center gap-0.5 rounded-md border border-[var(--table-border)] bg-[var(--bg-elevated)]/95 p-0.5 shadow-[var(--shadow-card)] opacity-0 transition-opacity duration-150 group-hover/table:pointer-events-auto group-hover/table:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100"
-      >
-        <button
-          type="button"
-          data-testid="markdown-table-copy-md"
-          aria-label="Copy table as Markdown"
-          title="Copy Markdown"
-          onClick={() => void handleCopy('md')}
-          className="inline-flex h-6 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+      <div className="mb-1 flex h-6 items-center justify-end">
+        <div
+          data-testid="markdown-table-toolbar"
+          className="pointer-events-none inline-flex items-center gap-0.5 rounded-md border border-[var(--table-border)] bg-[var(--bg-elevated)]/95 p-0.5 shadow-[var(--shadow-card)] opacity-0 transition-opacity duration-150 group-hover/table:pointer-events-auto group-hover/table:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100"
         >
-          {copiedFormat === 'md' ? (
-            <Check size={12} strokeWidth={2} className="text-done" />
-          ) : (
-            <Copy size={12} strokeWidth={1.6} />
-          )}
-          <span>{copiedFormat === 'md' ? 'Copied' : 'MD'}</span>
-        </button>
-        <button
-          type="button"
-          data-testid="markdown-table-copy-csv"
-          aria-label="Copy table as CSV"
-          title="Copy CSV"
-          onClick={() => void handleCopy('csv')}
-          className="inline-flex h-6 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
-        >
-          {copiedFormat === 'csv' ? (
-            <Check size={12} strokeWidth={2} className="text-done" />
-          ) : (
-            <TableIcon size={12} strokeWidth={1.6} />
-          )}
-          <span>{copiedFormat === 'csv' ? 'Copied' : 'CSV'}</span>
-        </button>
+          <button
+            type="button"
+            data-testid="markdown-table-copy-md"
+            aria-label="Copy table as Markdown"
+            title="Copy Markdown"
+            onClick={() => void handleCopy('md')}
+            className="inline-flex h-5 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+          >
+            {copiedFormat === 'md' ? (
+              <Check size={12} strokeWidth={2} className="text-done" />
+            ) : (
+              <Copy size={12} strokeWidth={1.6} />
+            )}
+            <span>{copiedFormat === 'md' ? 'Copied' : 'MD'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="markdown-table-copy-csv"
+            aria-label="Copy table as CSV"
+            title="Copy CSV"
+            onClick={() => void handleCopy('csv')}
+            className="inline-flex h-5 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink transition-colors"
+          >
+            {copiedFormat === 'csv' ? (
+              <Check size={12} strokeWidth={2} className="text-done" />
+            ) : (
+              <TableIcon size={12} strokeWidth={1.6} />
+            )}
+            <span>{copiedFormat === 'csv' ? 'Copied' : 'CSV'}</span>
+          </button>
+        </div>
       </div>
 
       <div
@@ -481,7 +602,7 @@ function MarkdownLink({
         data-file-path={localFilePath}
         title={localFilePath}
         onClick={handleFileClick}
-        className={`cursor-pointer font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
+        className={`cursor-pointer break-all font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
         {...rest}
       >
         {children}
@@ -503,7 +624,7 @@ function MarkdownLink({
         target="_blank"
         rel="noopener noreferrer"
         onClick={handleExternalClick}
-        className={`cursor-pointer font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
+        className={`cursor-pointer break-all font-medium text-accent underline decoration-accent/55 underline-offset-2 hover:decoration-accent ${className ?? ''}`.trim()}
         {...rest}
       >
         {children}

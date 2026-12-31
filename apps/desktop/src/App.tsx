@@ -149,8 +149,8 @@ function WorkbenchShell() {
           <>
             <Panel
               id="tina-left-sidebar"
-              defaultSize={240}
-              minSize={200}
+              defaultSize={220}
+              minSize={170}
               maxSize={320}
               className="h-full min-h-0 min-w-0 overflow-hidden"
               style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
@@ -164,7 +164,7 @@ function WorkbenchShell() {
         {/* Center Pane: Pure Conversation + Mainstream Bottom Composer */}
         <Panel
           id="tina-center-chat"
-          minSize={340}
+          minSize={280}
           className="h-full min-h-0 min-w-0 overflow-hidden"
           style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
         >
@@ -177,8 +177,8 @@ function WorkbenchShell() {
             <Separator className="tina-resize-handle" />
             <Panel
               id="tina-preview-split"
-              defaultSize={480}
-              minSize={300}
+              defaultSize={340}
+              minSize={230}
               maxSize={720}
               className="h-full min-h-0 min-w-0 overflow-hidden"
               style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}
@@ -204,8 +204,8 @@ function WorkbenchShell() {
         {/* Right Pane: Pure Items Board (click Item -> in-place bubble chat + Needs you cards) */}
         <Panel
           id="tina-right-items"
-          defaultSize={324}
-          minSize={260}
+          defaultSize={290}
+          minSize={220}
           maxSize={460}
           className="h-full min-h-0 min-w-0 overflow-hidden"
           style={{ overflow: 'hidden', minWidth: 0, minHeight: 0 }}

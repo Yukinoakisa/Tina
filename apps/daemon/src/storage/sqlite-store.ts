@@ -1015,6 +1015,15 @@ export class TinaStore {
       throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
     }
 
+    let nextTitle: string | null | undefined = input.title;
+    if (typeof input.title === 'string') {
+      const trimmed = input.title.trim();
+      if (trimmed.length === 0) {
+        throw new TinaError('VALIDATION_ERROR', 'Session title cannot be empty');
+      }
+      nextTitle = trimmed;
+    }
+
     const now = new Date().toISOString();
     const nextStatus = input.status ?? existing.status;
     const nextArchivedAt =
@@ -1027,7 +1036,7 @@ export class TinaStore {
     this.db
       .update(sessions)
       .set({
-        title: input.title === undefined ? existing.title : input.title,
+        title: nextTitle === undefined ? existing.title : nextTitle,
         harnessId:
           input.harnessId === undefined ? existing.harnessId : input.harnessId,
         modelId: input.modelId === undefined ? existing.modelId : input.modelId,
