@@ -323,6 +323,13 @@ describe('UI polish: collapsed turn activity, Markdown tables, streamlined Chine
     render(<App client={client} />);
 
     const turn = await screen.findByTestId('assistant-turn-turn_multi_tools');
+    const outerToggle = within(turn).getByTestId('turn-timeline-toggle');
+    expect(outerToggle).toHaveTextContent('过程记录 · 2 步（思考 1 次 · 工具 4 次）');
+    expect(outerToggle).toHaveTextContent('1 失败');
+    expect(within(turn).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+
+    // Expand outer single row -> reveals chronological steps (both collapsed by default)
+    await user.click(outerToggle);
     const reasoningBtn = within(turn).getByTestId('step-toggle-step_1');
     const toolsBtn = within(turn).getByTestId('step-toggle-step_2');
 
@@ -505,7 +512,7 @@ describe('UI polish: collapsed turn activity, Markdown tables, streamlined Chine
       stepId: 'step_1',
       text: 'Thinking before cancel...',
     });
-    await within(center).findByTestId('step-toggle-step_1');
+    await within(center).findByTestId('turn-timeline-toggle');
 
     // Click Stop button
     await user.click(within(center).getByRole('button', { name: 'Stop generation' }));

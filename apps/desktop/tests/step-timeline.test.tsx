@@ -397,8 +397,20 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     render(<App client={client} />);
     const center = await screen.findByTestId('center-chat-pane');
 
-    // First verify token-only step & multi-tool step on persisted turn
+    // First verify persisted multi-tool turn collapses to ONLY 1 outer summary row by default
     const multiTurn = await within(center).findByTestId('assistant-turn-turn_parallel_multi');
+    const multiOuterToggle = within(multiTurn).getByTestId('turn-timeline-toggle');
+    expect(multiOuterToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(multiOuterToggle).toHaveTextContent('过程记录 · 2 步（思考 1 次 · 工具 2 次）');
+    expect(multiOuterToggle).toHaveTextContent('1 失败');
+    expect(multiOuterToggle).toHaveTextContent('0.9s');
+    expect(within(multiTurn).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+    expect(within(multiTurn).queryByTestId('step-row-step_1')).not.toBeInTheDocument();
+    expect(within(multiTurn).queryByTestId('step-toggle-step_2')).not.toBeInTheDocument();
+
+    // Expanding outer row reveals inner chronological timeline
+    await user.click(multiOuterToggle);
+    expect(within(multiTurn).getByTestId('turn-timeline-panel')).toBeInTheDocument();
     expect(within(multiTurn).getByTestId('step-row-step_1')).toHaveTextContent(
       '思考 · 0.7s · 193 tokens',
     );
@@ -413,7 +425,7 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     await user.click(within(within(multiTurn).getByTestId('tool-call-card-tc_m2')).getByRole('button'));
     expect(within(multiTurn).getByTestId('tool-call-detail-tc_m2')).toHaveTextContent('No such file');
 
-    // Now send a live message and verify 0ms placeholder -> 4 interleaved steps
+    // Now send a live message and verify 0ms placeholder -> single outer row -> 4 interleaved steps inside
     const composer = within(center).getByLabelText('Message composer');
     fireEvent.change(composer, { target: { value: 'Inspect repo in 4 steps' } });
     fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
@@ -422,7 +434,7 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     expect(within(liveTurn).getByTestId('live-status-bar')).toBeInTheDocument();
     expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('正在思考…');
 
-    // Step 1 arrives -> replaces placeholder seamlessly (NO double placeholder!)
+    // Step 1 arrives -> replaces placeholder seamlessly with single outer bar (NO double rows!)
     emit({
       type: 'session.reasoning',
       sessionId: 'sess_main_steps',
@@ -430,11 +442,19 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
       stepId: 'step_1',
       text: '第一步思考：先列出项目目录确认文件清单。',
     });
-    const liveStep1 = await within(liveTurn).findByTestId('step-toggle-step_1');
+    const liveOuterToggle = await within(liveTurn).findByTestId('turn-timeline-toggle');
     expect(within(liveTurn).queryByTestId('live-status-bar')).not.toBeInTheDocument();
-    expect(within(liveTurn).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
+    expect(liveOuterToggle).toHaveTextContent('正在思考… · 1 步');
+    expect(liveOuterToggle).toHaveAttribute(
+      'data-timeline-key',
+      'sess_main_steps:turn_live_4steps:timeline',
+    );
+    expect(within(liveTurn).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
 
-    // User expands Step 1 during streaming
+    // User expands outer timeline and then Step 1 during streaming
+    await user.click(liveOuterToggle);
+    const liveStep1 = await within(liveTurn).findByTestId('step-toggle-step_1');
+    expect(within(liveTurn).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
     await user.click(liveStep1);
     expect(within(liveTurn).getByTestId('step-detail-step_1')).toHaveTextContent(
       '第一步思考：先列出项目目录确认文件清单。',
@@ -450,6 +470,11 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
       toolName: 'run_command',
       inputSummary: 'ls -la',
       rawInput: { CommandLine: 'ls -la' },
+    });
+    await waitFor(() => {
+      expect(within(liveTurn).getByTestId('turn-timeline-toggle')).toHaveTextContent(
+        '正在执行 run_command · 2 步',
+      );
     });
     emit({
       type: 'session.tool_result',
@@ -494,8 +519,8 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     });
 
     await waitFor(() => {
-      const activity = within(liveTurn).getByTestId('live-turn-activity');
-      const renderedSteps = Array.from(activity.querySelectorAll('[data-step-kind]')).map(
+      const panel = within(liveTurn).getByTestId('turn-timeline-panel');
+      const renderedSteps = Array.from(panel.querySelectorAll('[data-step-kind]')).map(
         (el) => `${el.getAttribute('data-testid')}:${el.getAttribute('data-step-kind')}`,
       );
       expect(renderedSteps).toEqual([
@@ -506,7 +531,7 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
       ]);
     });
 
-    // Step 1 stays sticky-open, while Steps 2, 3, 4 are all collapsed by default!
+    // Outer timeline and Step 1 stay sticky-open, while Steps 2, 3, 4 are collapsed by default
     expect(within(liveTurn).getByTestId('step-detail-step_1')).toBeInTheDocument();
     expect(within(liveTurn).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
     expect(within(liveTurn).queryByTestId('step-detail-step_3')).not.toBeInTheDocument();
@@ -520,7 +545,7 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     expect(within(liveTurn).queryByTestId('step-detail-step_3')).not.toBeInTheDocument();
     expect(within(liveTurn).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
 
-    // Streaming body arrives + turn completes -> Step 1 & Step 2 MUST stay expanded (never auto-collapsed!), Step 3 & 4 stay collapsed
+    // Streaming body arrives + turn completes -> outer timeline + Step 1 & Step 2 MUST stay expanded (sticky!), Step 3 & 4 stay collapsed
     emit({
       type: 'session.delta',
       sessionId: 'sess_main_steps',
@@ -536,6 +561,10 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     });
 
     const persistedTurn = await within(center).findByTestId('assistant-turn-turn_live_4steps');
+    expect(within(persistedTurn).getByTestId('turn-timeline-toggle')).toHaveTextContent(
+      '过程记录 · 4 步（思考 2 次 · 工具 2 次）',
+    );
+    expect(within(persistedTurn).getByTestId('turn-timeline-toggle')).toHaveTextContent('2.0s');
     expect(within(persistedTurn).getByTestId('step-toggle-step_1')).toHaveTextContent('思考 · 0.7s');
     expect(within(persistedTurn).getByTestId('step-toggle-step_2')).toHaveTextContent(
       '工具调用 · run_command ls -la · 0.1s',
@@ -555,10 +584,16 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     expect(within(persistedTurn).queryByTestId('step-detail-step_3')).not.toBeInTheDocument();
     expect(within(persistedTurn).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
 
-    // RightItemsPane parity check: open Item -> 4 interleaved rows, default all collapsed, clicking step 3 only expands step 3
+    // RightItemsPane parity check: open Item -> single outer row collapsed by default, clicking opens 4 interleaved steps
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('Verify timeline steps'));
     const itemActivity = await within(right).findByTestId('turn-activity-item-turn_item_4steps');
+    const itemOuterToggle = within(itemActivity).getByTestId('turn-timeline-toggle');
+    expect(itemOuterToggle).toHaveTextContent('过程记录 · 4 步（思考 2 次 · 工具 2 次）');
+    expect(itemOuterToggle).toHaveTextContent('2.0s');
+    expect(within(itemActivity).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+
+    await user.click(itemOuterToggle);
     const itemKinds = Array.from(itemActivity.querySelectorAll('[data-step-kind]')).map(
       (el) => el.getAttribute('data-step-kind'),
     );
@@ -574,5 +609,62 @@ describe('Chronological per-step timeline UI (CenterChatPane + RightItemsPane)',
     );
     expect(within(itemActivity).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
     expect(within(itemActivity).queryByTestId('step-detail-step_4')).not.toBeInTheDocument();
+  });
+
+  it('merges a 14-step multi-minute turn into a single compact outer row (4m 27s) and expands chronologically on click', async () => {
+    const user = userEvent.setup();
+    const { PersistedTurnActivity } = await import('../src/components/TurnActivityStream.js');
+    const baseMs = Date.parse('2026-12-31T08:00:00.000Z');
+    const fourteenSteps: TurnStep[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const thinkStart = baseMs + i * 38_000;
+      const thinkEnd = thinkStart + 12_000;
+      fourteenSteps.push({
+        id: `step_${i * 2 + 1}`,
+        kind: 'thinking',
+        content: `第 ${i + 1} 轮思考分析`,
+        startedAt: new Date(thinkStart).toISOString(),
+        endedAt: new Date(thinkEnd).toISOString(),
+        durationMs: 12_000,
+        status: 'completed',
+      });
+      const toolsEnd = i === 6 ? baseMs + 267_000 : thinkEnd + 26_000;
+      const callCount = i < 4 ? 3 : 2; // 4*3 + 3*2 = 18 tools
+      fourteenSteps.push({
+        id: `step_${i * 2 + 2}`,
+        kind: 'tools',
+        toolCalls: Array.from({ length: callCount }, (_, k) => ({
+          toolCallId: `tc_${i}_${k}`,
+          toolName: k === 0 ? 'edit_file' : 'read_file',
+          status: 'completed' as const,
+          ok: true,
+          inputSummary: `file_${i}_${k}.ts`,
+          durationMs: 500,
+        })),
+        startedAt: new Date(thinkEnd).toISOString(),
+        endedAt: new Date(toolsEnd).toISOString(),
+        durationMs: toolsEnd - thinkEnd,
+        status: 'completed',
+      });
+    }
+
+    render(
+      <PersistedTurnActivity
+        sessionId="sess_14"
+        turnId="turn_14"
+        turnKey="turn_14"
+        steps={fourteenSteps}
+      />,
+    );
+
+    const outer = screen.getByTestId('turn-timeline-toggle');
+    expect(outer).toHaveAttribute('aria-expanded', 'false');
+    expect(outer).toHaveTextContent('过程记录 · 14 步（思考 7 次 · 工具 18 次）');
+    expect(outer).toHaveTextContent('4m 27s');
+    expect(screen.queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+
+    await user.click(outer);
+    const panel = screen.getByTestId('turn-timeline-panel');
+    expect(panel.querySelectorAll('[data-step-kind]')).toHaveLength(14);
   });
 });

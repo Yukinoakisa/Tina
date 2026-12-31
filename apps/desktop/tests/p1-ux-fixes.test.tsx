@@ -385,6 +385,10 @@ describe('P1 #4, #5, #6, #7, #8 frontend UX & reliability fixes', () => {
       />,
     );
 
+    const outer = screen.getByTestId('turn-timeline-toggle');
+    expect(outer).toHaveTextContent('已中断');
+    await user.click(outer);
+
     const toggle = screen.getByTestId('step-toggle-step_1');
     expect(toggle).toHaveTextContent('已中断');
 

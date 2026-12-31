@@ -396,8 +396,12 @@ describe('Layout overflow guards and real-time bot/item refresh', () => {
     // Bottom composer anchored shrink-0
     expect(composerShell).toHaveClass('shrink-0', 'min-w-0');
 
-    // Long tool step row and thinking step row strictly constrained to single-line truncate
+    // Outer timeline toggle + inner long tool/thinking step rows strictly constrained to single-line truncate
     const turn = await within(center).findByTestId('assistant-turn-turn_long_cmd');
+    const outerToggle = within(turn).getByTestId('turn-timeline-toggle');
+    expect(outerToggle).toHaveClass('w-full', 'max-w-full', 'min-w-0', 'overflow-hidden');
+    await user.click(outerToggle);
+
     const thinkToggle = within(turn).getByTestId('step-toggle-step_think_1');
     const toolToggle = within(turn).getByTestId('step-toggle-step_long_tool');
 

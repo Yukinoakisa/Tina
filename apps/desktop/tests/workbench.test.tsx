@@ -1950,7 +1950,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('正在思考…');
     expect(within(liveTurn).getByTestId('live-status-timer')).toHaveTextContent(/\d+\.\ds/);
 
-    // 2. Live reasoning stream arrives -> collapsed by default as step_1 (no double placeholder), expands on click
+    // 2. Live reasoning stream arrives -> collapsed into single outer row (no double placeholder), expands on click
     emit({
       type: 'session.reasoning',
       sessionId: 'sess_main',
@@ -1958,8 +1958,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       stepId: 'step_1',
       text: 'Need to inspect directory contents first.',
     });
-    const liveReasoningToggle = await within(liveTurn).findByTestId('step-toggle-step_1');
+    const liveOuterToggle = await within(liveTurn).findByTestId('turn-timeline-toggle');
     expect(within(liveTurn).queryByTestId('live-status-bar')).not.toBeInTheDocument();
+    expect(within(liveTurn).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
+    await user.click(liveOuterToggle);
+    const liveReasoningToggle = await within(liveTurn).findByTestId('step-toggle-step_1');
     expect(within(liveTurn).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
     await user.click(liveReasoningToggle);
     expect(within(liveTurn).getByTestId('step-detail-step_1')).toHaveTextContent(
@@ -2007,7 +2010,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       expect(within(liveTurn).getByTestId('step-toggle-step_2')).toHaveTextContent('0.3s');
     });
 
-    // 5. Live text delta arrives -> manually opened step 1 & step 2 remain sticky-open
+    // 5. Live text delta arrives -> manually opened outer timeline + step 1 & step 2 remain sticky-open
     emit({
       type: 'session.delta',
       sessionId: 'sess_main',
@@ -2020,7 +2023,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       expect(within(liveTurn).getByTestId('tool-call-detail-tc_live_1')).toBeInTheDocument();
     });
 
-    // 6. Complete turn -> sticky user-expanded step 1 & step 2 remain open on persisted turn; token-only row displays tokens
+    // 6. Complete turn -> sticky user-expanded outer timeline + step 1 & step 2 remain open on persisted turn; token-only turn expands to show tokens
     resolveMainSend?.(undefined);
     emit({
       type: 'session.turn_completed',
@@ -2042,11 +2045,12 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(within(persistedTurn).getByTestId('tool-call-detail-tc_live_1')).toHaveTextContent('README.md');
 
     const tokenOnlyTurn = within(center).getByTestId('assistant-turn-turn_tokens_only');
+    await user.click(within(tokenOnlyTurn).getByTestId('turn-timeline-toggle'));
     expect(within(tokenOnlyTurn).getByTestId('step-row-step_1')).toHaveTextContent(
       '思考 · 2.1s · 445 tokens',
     );
 
-    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and collapsed-by-default step rows
+    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and single outer collapsed row by default
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('SQLite WAL retention policy'));
     const itemComposer = await within(right).findByLabelText('Reply in this Item');
@@ -2074,13 +2078,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       inputSummary: 'wal.ts',
     });
     await waitFor(() => {
-      // Both remain collapsed by default in Item thread too (never expanded automatically)
-      expect(within(itemLive).getByTestId('step-toggle-step_1')).toBeInTheDocument();
-      expect(within(itemLive).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
-      expect(within(itemLive).getByTestId('step-toggle-step_2')).toHaveTextContent(
-        /工具调用.*read_file.*wal\.ts/,
+      // Single outer collapsed bar in Item thread too (never auto-expanded)
+      expect(within(itemLive).getByTestId('turn-timeline-toggle')).toHaveTextContent(
+        /正在执行\s*read_file\s*·\s*2 步/,
       );
-      expect(within(itemLive).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
+      expect(within(itemLive).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
     });
 
     resolveItemDispatch?.(undefined);
@@ -2092,10 +2094,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
     await waitFor(() => {
       expect(within(right).getByText('Item tool run complete.')).toBeInTheDocument();
-      expect(within(right).getByTestId('step-toggle-step_1')).toHaveTextContent('思考 · 1.2s');
+      expect(within(right).getByTestId('turn-timeline-toggle')).toHaveTextContent(
+        '过程记录 · 2 步（思考 1 次 · 工具 1 次）',
+      );
       // Since user never clicked open, stays collapsed after completion too!
-      expect(within(right).queryByTestId('step-detail-step_1')).not.toBeInTheDocument();
-      expect(within(right).queryByTestId('step-detail-step_2')).not.toBeInTheDocument();
+      expect(within(right).queryByTestId('turn-timeline-panel')).not.toBeInTheDocument();
     });
   });
 });
