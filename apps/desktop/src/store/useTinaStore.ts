@@ -675,7 +675,8 @@ export interface TinaStoreValue {
   closeItem: (itemId: string) => Promise<ItemCloseResult | null>;
   resolveApproval: (params: {
     approvalId: string;
-    selectedOptionId: string;
+    selectedOptionId?: string;
+    selectedOptionIds?: string[];
     userNote?: string;
   }) => Promise<{ ok: boolean; conflict?: boolean; message?: string }>;
 
@@ -848,21 +849,36 @@ function isApprovalConflictError(err: unknown): boolean {
   return false;
 }
 
+export function isCronSession(
+  session: Pick<Session, 'id' | 'kind' | 'title'>,
+  cronSessionIds?: ReadonlySet<string>,
+): boolean {
+  if (cronSessionIds?.has(session.id)) return true;
+  if (session.kind === 'direct') return true;
+  if (typeof session.title === 'string' && /^Cron\s*[·:]/i.test(session.title.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export function findLatestActiveSessionForBot(
   sessionList: readonly Session[],
   botId: string,
+  cronSessionIds?: ReadonlySet<string>,
 ): Session | null {
   const active = sessionList.filter(
     (s) =>
       s.botId === botId &&
       s.status !== 'archived' &&
+      !isCronSession(s, cronSessionIds) &&
       !(s.kind === 'item_primary' && s.botId === TINA_SYSTEM_BOT_ID),
   );
   if (active.length === 0) return null;
   active.sort((a, b) => {
-    const aIsItemPrimary = a.kind === 'item_primary' ? 1 : 0;
-    const bIsItemPrimary = b.kind === 'item_primary' ? 1 : 0;
-    if (aIsItemPrimary !== bIsItemPrimary) return aIsItemPrimary - bIsItemPrimary;
+    // Strictly prefer `bot_main` sessions (especially for Tina) over forks/item sessions
+    const aRank = a.kind === 'bot_main' ? 0 : a.kind === 'item_primary' ? 2 : 1;
+    const bRank = b.kind === 'bot_main' ? 0 : b.kind === 'item_primary' ? 2 : 1;
+    if (aRank !== bRank) return aRank - bRank;
     return b.updatedAt.localeCompare(a.updatedAt);
   });
   return active[0] ?? null;
@@ -1331,7 +1347,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
           const preferredMain =
             findLatestActiveSessionForBot(nextSessions, TINA_SYSTEM_BOT_ID) ??
-            nextSessions.find((s) => s.status !== 'archived' && s.kind !== 'item_primary') ??
+            nextSessions.find(
+              (s) => s.status !== 'archived' && s.kind !== 'item_primary' && !isCronSession(s),
+            ) ??
+            nextSessions.find((s) => s.status !== 'archived' && !isCronSession(s)) ??
             nextSessions.find((s) => s.status !== 'archived') ??
             null;
 
@@ -3050,7 +3069,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const resolveApproval = useCallback(
     async (params: {
       approvalId: string;
-      selectedOptionId: string;
+      selectedOptionId?: string;
+      selectedOptionIds?: string[];
       userNote?: string;
     }): Promise<{ ok: boolean; conflict?: boolean; message?: string }> => {
       try {

@@ -33,6 +33,7 @@ import {
   type ThinkingLevel,
 } from '@tina/core';
 import {
+  filterVisibleHarnessesForUi,
   findModelDescriptor,
   getHarnessDisplayName,
   getModelEfforts,
@@ -158,13 +159,24 @@ export function SettingsModal() {
   const [simResult, setSimResult] = useState<IngressProcessResult | null>(null);
   const [copiedDraft, setCopiedDraft] = useState(false);
 
+  const visibleHarnesses = useMemo(
+    () => filterVisibleHarnessesForUi(harnesses),
+    [harnesses],
+  );
+
   // Sync Tina coordinator form when opening Settings or switching to Tina tab
   useEffect(() => {
     if (!settingsOpen || !tinaBot) return;
+    const tinaDefaultAvailable = Boolean(
+      tinaBot.defaultHarnessId &&
+        visibleHarnesses.some(
+          (h) => String(h.id) === String(tinaBot.defaultHarnessId) && h.available,
+        ),
+    );
     const defaultHarness =
-      tinaBot.defaultHarnessId ??
-      harnesses.find((h) => h.available)?.id ??
-      harnesses[0]?.id ??
+      (tinaDefaultAvailable ? tinaBot.defaultHarnessId : null) ??
+      visibleHarnesses.find((h) => h.available)?.id ??
+      visibleHarnesses[0]?.id ??
       'agy';
     const harnessObj = harnesses.find((h) => h.id === defaultHarness);
     const matchedModel =
@@ -173,7 +185,7 @@ export function SettingsModal() {
     setTinaModelId(matchedModel?.baseModelId ?? matchedModel?.id ?? tinaBot.defaultModelId ?? '');
     setTinaThinkingLevel(tinaBot.defaultThinkingLevel ?? 'medium');
     setTinaSystemPrompt(tinaBot.systemPrompt ?? '');
-  }, [settingsOpen, tinaBot, harnesses]);
+  }, [settingsOpen, tinaBot, harnesses, visibleHarnesses]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -215,8 +227,11 @@ export function SettingsModal() {
   );
 
   const handleTinaHarnessChange = (nextHarnessId: string) => {
-    setTinaHarnessId(nextHarnessId);
     const nextHarness = harnesses.find((h) => String(h.id) === nextHarnessId);
+    if (nextHarness && !nextHarness.available) {
+      return;
+    }
+    setTinaHarnessId(nextHarnessId);
     const firstModel = nextHarness?.models[0];
     const nextModelId = firstModel?.baseModelId ?? firstModel?.id ?? '';
     setTinaModelId(nextModelId);
@@ -653,8 +668,8 @@ export function SettingsModal() {
                           onChange={(e) => handleTinaHarnessChange(e.target.value)}
                           className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12.5px] text-ink focus:outline-none"
                         >
-                          {harnesses.map((h) => (
-                            <option key={h.id} value={h.id}>
+                          {visibleHarnesses.map((h) => (
+                            <option key={h.id} value={h.id} disabled={!h.available}>
                               {getHarnessDisplayName(h)}
                               {h.available ? '' : ' (未安装)'}
                             </option>
@@ -871,7 +886,7 @@ export function SettingsModal() {
                   </div>
 
                   <div className="space-y-2.5">
-                    {harnesses.map((h) => (
+                    {visibleHarnesses.map((h) => (
                       <div
                         key={h.id}
                         className="rounded-md bg-surface p-3.5 shadow-[var(--shadow-card)] space-y-2"

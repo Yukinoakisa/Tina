@@ -274,7 +274,7 @@ export type ApprovalKind =
 
 export type ApprovalStatus = 'pending' | 'resolved' | 'cancelled';
 
-export type ApprovalSelectionMode = 'single' | 'multi';
+export type ApprovalSelectionMode = 'single' | 'multi' | 'multiple';
 
 export interface ApprovalOption {
   id: string;

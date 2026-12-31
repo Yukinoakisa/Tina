@@ -34,6 +34,21 @@ export function getHarnessDisplayName(
   return harness?.name || id;
 }
 
+/**
+ * Hides the internal `mock` (Simulator) harness in UI selectors whenever at
+ * least one real local engine (`agy`/`dsh`/`codex`/`claude`) is installed and
+ * available, keeping `mock` visible only when 0 real engines are available.
+ */
+export function filterVisibleHarnessesForUi(
+  harnesses: readonly HarnessDescriptor[],
+): HarnessDescriptor[] {
+  const hasRealAvailable = harnesses.some((h) => h.id !== 'mock' && h.available);
+  if (!hasRealAvailable) {
+    return [...harnesses];
+  }
+  return harnesses.filter((h) => h.id !== 'mock');
+}
+
 export function formatEffortLabel(level: string): string {
   const key = level.trim().toLowerCase();
   if (EFFORT_LABELS[key]) return EFFORT_LABELS[key]!;

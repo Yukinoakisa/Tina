@@ -69,6 +69,30 @@ import {
 } from './preview.js';
 import type { DaemonEventBus } from './registry.js';
 
+/**
+ * Filters scanned harness descriptors for user-facing exposure (B1):
+ * In normal production runtime, hides the internal `mock` (Simulator) harness
+ * whenever at least one real CLI engine (`agy`/`dsh`/`codex`/`claude`) is
+ * available, unless explicitly enabled via `TINA_ENABLE_MOCK=1` or running
+ * under an automated test environment.
+ */
+export function filterVisibleHarnesses(
+  descriptors: readonly HarnessDescriptor[],
+  env: NodeJS.ProcessEnv = process.env,
+): HarnessDescriptor[] {
+  const rawFlag = env['TINA_ENABLE_MOCK']?.trim().toLowerCase();
+  const explicitEnable = rawFlag === '1' || rawFlag === 'true';
+  const explicitDisable = rawFlag === '0' || rawFlag === 'false';
+  const isTestEnv =
+    !explicitDisable && (Boolean(env['VITEST']) || env['NODE_ENV'] === 'test');
+  const hasRealAvailable = descriptors.some((d) => d.id !== 'mock' && d.available);
+
+  if (explicitEnable || isTestEnv || !hasRealAvailable) {
+    return [...descriptors];
+  }
+  return descriptors.filter((d) => d.id !== 'mock');
+}
+
 type CancelKind = 'manual_stop' | 'interrupt_now' | 'system';
 
 interface ActiveRun {
@@ -3877,6 +3901,35 @@ export class ControlPlane {
     return updated;
   }
 
+  /**
+   * Validates that a target harness is both registered and currently installed/available.
+   * Uses the registered adapter's `probe()` (so unit tests injecting mock adapters stay
+   * available without requiring real CLI binaries on disk).
+   */
+  async assertHarnessAvailable(harnessId: HarnessId): Promise<HarnessDescriptor> {
+    const adapter = this.deps.harnesses.get(harnessId);
+    if (!adapter) {
+      throw new TinaError(
+        'HARNESS_UNAVAILABLE',
+        `Target harness "${harnessId}" is not registered`,
+      );
+    }
+
+    const cached = this.cachedHarnesses?.find((d) => d.id === harnessId);
+    if (cached?.available) {
+      return cached;
+    }
+
+    const probed = await adapter.probe();
+    if (!probed.available) {
+      throw new TinaError(
+        'VALIDATION_ERROR',
+        `Target harness "${harnessId}" is not installed or unavailable`,
+      );
+    }
+    return probed;
+  }
+
   async switchHarness(input: {
     sessionId: string;
     harnessId: HarnessId;
@@ -3890,12 +3943,7 @@ export class ControlPlane {
     if (!existing) {
       throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
     }
-    if (!this.deps.harnesses.has(input.harnessId)) {
-      throw new TinaError(
-        'HARNESS_UNAVAILABLE',
-        `Target harness "${input.harnessId}" is not registered`,
-      );
-    }
+    await this.assertHarnessAvailable(input.harnessId);
 
     const bot = this.deps.store.getBot(existing.botId);
     const project = existing.projectId
@@ -3958,8 +4006,9 @@ export class ControlPlane {
   // ---------------------------------------------------------------------------
 
   async scanHarnesses(forceRescan = false): Promise<HarnessDescriptor[]> {
+    const filterEnv = this.deps.scanOptions?.env ?? process.env;
     if (!forceRescan && this.cachedHarnesses) {
-      return this.cachedHarnesses;
+      return filterVisibleHarnesses(this.cachedHarnesses, filterEnv);
     }
 
     const scanned = await scanLocalHarnesses(this.deps.scanOptions);
@@ -3974,7 +4023,7 @@ export class ControlPlane {
     }
 
     this.cachedHarnesses = Array.from(byId.values());
-    return this.cachedHarnesses;
+    return filterVisibleHarnesses(this.cachedHarnesses, filterEnv);
   }
 
   async listHarnessModels(harnessId?: HarnessId): Promise<HarnessModelDescriptor[]> {

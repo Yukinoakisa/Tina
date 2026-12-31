@@ -40,6 +40,7 @@ import type {
 import { extractPreviewChips, type MessagePreviewChip } from '../lib/content-parser.js';
 import { useImeGuard } from '../lib/ime-guard.js';
 import {
+  filterVisibleHarnessesForUi,
   findModelDescriptor,
   getHarnessDisplayName,
   getModelEfforts,
@@ -238,7 +239,9 @@ export function CenterChatPane() {
   }, [activeModelDescriptor, currentModelId]);
 
   const providerHarnesses = useMemo(() => {
-    return harnesses.filter((h) => h.models.length > 0 || h.available);
+    return filterVisibleHarnessesForUi(harnesses).filter(
+      (h) => h.models.length > 0 || h.available,
+    );
   }, [harnesses]);
 
   // Keep active provider tab synced with current harness when opening popover
@@ -553,6 +556,8 @@ export function CenterChatPane() {
     model: HarnessModelDescriptor,
   ) => {
     if (!activeSession) return;
+    const targetHarness = harnesses.find((h) => h.id === harnessId);
+    if (!targetHarness?.available) return;
     setModelPopoverOpen(false);
     setModelSearch('');
 
@@ -903,13 +908,40 @@ export function CenterChatPane() {
                   interrupted={turn.interrupted}
                 />
 
-                {/* Borderless, bubbleless AI Markdown body */}
-                <MarkdownContent
-                  content={turn.content}
-                  theme={theme}
-                  sessionId={activeSession?.id}
-                  baseDir={activeSessionBaseDir}
-                />
+                {/* Borderless, bubbleless AI Markdown body (with quiet placeholder if completed reply is empty) */}
+                {(() => {
+                  const hasSteps = Boolean(
+                    (turn.steps && turn.steps.length > 0) ||
+                      turn.reasoning?.trim() ||
+                      (turn.thinkingTokens && turn.thinkingTokens > 0) ||
+                      (turn.toolCalls && turn.toolCalls.length > 0),
+                  );
+                  const isEmptyCompletedReply =
+                    !turn.aborted &&
+                    !turn.interrupted &&
+                    turn.content.trim().length === 0 &&
+                    !hasSteps;
+
+                  if (isEmptyCompletedReply) {
+                    return (
+                      <p
+                        data-testid={`empty-reply-placeholder-${turn.turnId}`}
+                        className="text-[12.5px] italic text-ink-muted"
+                      >
+                        （模型未返回内容）
+                      </p>
+                    );
+                  }
+
+                  return (
+                    <MarkdownContent
+                      content={turn.content}
+                      theme={theme}
+                      sessionId={activeSession?.id}
+                      baseDir={activeSessionBaseDir}
+                    />
+                  );
+                })()}
 
                 {/* Interactive Diff / File / URL cards that slide out the Preview Split Pane */}
                 {chips.length > 0 && (

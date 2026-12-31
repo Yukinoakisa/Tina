@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -189,10 +190,13 @@ export function RightItemsPane() {
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [creatingItem, setCreatingItem] = useState(false);
   const [newItemTitle, setNewItemTitle] = useState('');
-  const [itemDraft, setItemDraft] = useState('');
+  const [itemDraftsById, setItemDraftsById] = useState<Record<string, string>>({});
   const [attachments, setAttachments] = useState<ItemComposerAttachment[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [multiSelectByApprovalId, setMultiSelectByApprovalId] = useState<
+    Record<string, string[]>
+  >({});
   const [approvalNotice, setApprovalNotice] = useState<string | null>(null);
 
   const itemThreadRef = useRef<HTMLDivElement | null>(null);
@@ -224,6 +228,7 @@ export function RightItemsPane() {
 
   const grouped = useMemo(() => {
     const needsYou: Item[] = [];
+    const failed: Item[] = [];
     const inProgress: Item[] = [];
     const waiting: Item[] = [];
     const done: Item[] = [];
@@ -231,6 +236,8 @@ export function RightItemsPane() {
     for (const item of filteredItems) {
       if (item.status === 'needs_you') {
         needsYou.push(item);
+      } else if (item.status === 'failed') {
+        failed.push(item);
       } else if (item.status === 'in_progress') {
         inProgress.push(item);
       } else if (item.status === 'waiting') {
@@ -239,7 +246,7 @@ export function RightItemsPane() {
         done.push(item);
       }
     }
-    return { needsYou, inProgress, waiting, done };
+    return { needsYou, failed, inProgress, waiting, done };
   }, [filteredItems]);
 
   const activeItemEvents = selectedItemId
@@ -252,6 +259,7 @@ export function RightItemsPane() {
   const activeItemError = selectedItemId
     ? itemErrorsByItemId[selectedItemId]
     : undefined;
+  const itemDraft = selectedItemId ? (itemDraftsById[selectedItemId] ?? '') : '';
   const hasItemDraft = itemDraft.trim().length > 0;
 
   useEffect(() => {
@@ -511,10 +519,16 @@ export function RightItemsPane() {
       path: a.path,
       ...(a.mimeType ? { mimeType: a.mimeType } : {}),
     }));
-    setItemDraft('');
+    const targetItemId = selectedItem.id;
+    setItemDraftsById((prev) => {
+      if (!(targetItemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetItemId];
+      return next;
+    });
     setAttachments([]);
     await commentOnItem(
-      selectedItem.id,
+      targetItemId,
       text,
       outgoingAttachments.length > 0 ? outgoingAttachments : undefined,
     );
@@ -527,6 +541,17 @@ export function RightItemsPane() {
     }
   };
 
+  const toggleMultiOption = (approvalId: string, optionId: string) => {
+    setMultiSelectByApprovalId((prev) => {
+      const current = prev[approvalId] ?? [];
+      const exists = current.includes(optionId);
+      const next = exists
+        ? current.filter((id) => id !== optionId)
+        : [...current, optionId];
+      return { ...prev, [approvalId]: next };
+    });
+  };
+
   const handleDecisionClick = async (approval: Approval, optionId: string) => {
     setResolvingId(approval.id);
     try {
@@ -535,6 +560,36 @@ export function RightItemsPane() {
         selectedOptionId: optionId,
       });
       if (result && !result.ok && result.message) {
+        showApprovalNotice(result.message);
+      }
+    } catch (err) {
+      showApprovalNotice(
+        err instanceof Error
+          ? err.message
+          : '该决策已被其他窗口处理，已为你刷新最新状态',
+      );
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const handleMultiDecisionSubmit = async (approval: Approval) => {
+    const selectedIds = multiSelectByApprovalId[approval.id] ?? [];
+    if (selectedIds.length === 0) return;
+    setResolvingId(approval.id);
+    try {
+      const result = await resolveApproval({
+        approvalId: approval.id,
+        selectedOptionId: selectedIds[0],
+        selectedOptionIds: selectedIds,
+      });
+      if (result?.ok) {
+        setMultiSelectByApprovalId((prev) => {
+          const next = { ...prev };
+          delete next[approval.id];
+          return next;
+        });
+      } else if (result && !result.ok && result.message) {
         showApprovalNotice(result.message);
       }
     } catch (err) {
@@ -588,11 +643,11 @@ export function RightItemsPane() {
         </header>
 
         <div className="shrink-0 min-w-0 px-4 pb-2.5">
-          <h2 className="break-words text-[14px] font-semibold leading-snug text-ink">
+          <h2 className="break-words [overflow-wrap:anywhere] text-[14px] font-semibold leading-snug text-ink">
             {selectedItem.title}
           </h2>
           {selectedItem.summary && (
-            <p className="mt-0.5 break-words text-[12px] text-ink-secondary">
+            <p className="mt-0.5 whitespace-pre-line break-words [overflow-wrap:anywhere] text-[12px] text-ink-secondary">
               {selectedItem.summary}
             </p>
           )}
@@ -802,15 +857,41 @@ export function RightItemsPane() {
           {/* Needs you decision cards render EXCLUSIVELY inside the opened Item thread */}
           {activeItemApprovals.map((approval) => {
             const isPending = approval.status === 'pending';
+            const isMulti =
+              approval.selectionMode === 'multi' ||
+              approval.selectionMode === 'multiple';
+            const selectedMultiIds = multiSelectByApprovalId[approval.id] ?? [];
+            const resolvedIds =
+              approval.selectedOptionIds && approval.selectedOptionIds.length > 0
+                ? approval.selectedOptionIds
+                : approval.selectedOptionId
+                  ? [approval.selectedOptionId]
+                  : [];
+            const resolvedLabelText =
+              resolvedIds.length > 0
+                ? resolvedIds
+                    .map(
+                      (id) =>
+                        approval.options.find((o) => o.id === id)?.label ?? id,
+                    )
+                    .join('、')
+                : approval.status;
+
             return (
               <div
                 key={approval.id}
                 data-testid={`needs-you-card-${approval.id}`}
+                data-selection-mode={approval.selectionMode}
                 className="rounded-md bg-surface p-3 shadow-[var(--shadow-card)] border-l-2 border-needs-you space-y-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-needs-you">
-                    Needs you
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-needs-you">
+                    <span>Needs you</span>
+                    {isPending && isMulti && (
+                      <span className="rounded-xs bg-[var(--status-needs-you-soft)] px-1.5 py-0.5 text-[10px] font-medium normal-case">
+                        可多选
+                      </span>
+                    )}
                   </span>
                   {!isPending && (
                     <span
@@ -825,44 +906,99 @@ export function RightItemsPane() {
                 </div>
 
                 <div className="space-y-1">
-                  <p className="text-[13px] font-medium text-ink">{approval.title}</p>
-                  <p className="text-[12.5px] leading-relaxed text-ink-secondary">
+                  <p className="break-words [overflow-wrap:anywhere] text-[13px] font-medium text-ink">
+                    {approval.title}
+                  </p>
+                  <p className="whitespace-pre-line break-words [overflow-wrap:anywhere] text-[12.5px] leading-relaxed text-ink-secondary">
                     {approval.prompt}
                   </p>
                 </div>
 
                 {isPending ? (
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
-                    {approval.options.map((opt) => {
-                      const isRecommended =
-                        opt.id === approval.recommendedOptionId ||
-                        opt.style === 'primary';
-                      return (
+                  isMulti ? (
+                    <div className="space-y-2 pt-0.5">
+                      <div className="flex flex-col gap-1.5">
+                        {approval.options.map((opt) => {
+                          const checked = selectedMultiIds.includes(opt.id);
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="checkbox"
+                              aria-checked={checked}
+                              data-testid={`needs-you-option-${approval.id}-${opt.id}`}
+                              disabled={resolvingId === approval.id}
+                              onClick={() => toggleMultiOption(approval.id, opt.id)}
+                              className={`flex w-full items-center gap-2 rounded-sm border px-2.5 py-1.5 text-left text-[12px] transition-colors disabled:opacity-50 ${
+                                checked
+                                  ? 'border-accent bg-[var(--accent-soft)] font-medium text-ink'
+                                  : 'border-transparent bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+                              }`}
+                            >
+                              <span
+                                className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                                  checked
+                                    ? 'border-accent bg-accent text-white'
+                                    : 'border-[var(--border-strong)] bg-surface'
+                                }`}
+                              >
+                                {checked && <Check size={11} strokeWidth={2.25} />}
+                              </span>
+                              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                {opt.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px] text-ink-muted tabular-nums">
+                          已选 {selectedMultiIds.length} 项
+                        </span>
                         <button
-                          key={opt.id}
                           type="button"
-                          disabled={resolvingId === approval.id}
-                          onClick={() => void handleDecisionClick(approval, opt.id)}
-                          className={`rounded-sm px-2.5 py-1.5 text-[12px] font-medium transition-opacity disabled:opacity-50 ${
-                            isRecommended
-                              ? 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
-                              : opt.style === 'danger'
-                                ? 'bg-[var(--status-error-soft)] text-danger hover:opacity-90'
-                                : 'bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
-                          }`}
+                          data-testid={`needs-you-submit-${approval.id}`}
+                          disabled={
+                            selectedMultiIds.length === 0 || resolvingId === approval.id
+                          }
+                          onClick={() => void handleMultiDecisionSubmit(approval)}
+                          className="rounded-sm bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] transition-opacity hover:opacity-90 disabled:opacity-40"
                         >
-                          {opt.label}
+                          确认提交
                         </button>
-                      );
-                    })}
-                  </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {approval.options.map((opt) => {
+                        const isRecommended =
+                          opt.id === approval.recommendedOptionId ||
+                          opt.style === 'primary';
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={resolvingId === approval.id}
+                            onClick={() => void handleDecisionClick(approval, opt.id)}
+                            className={`rounded-sm px-2.5 py-1.5 text-[12px] font-medium transition-opacity disabled:opacity-50 ${
+                              isRecommended
+                                ? 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
+                                : opt.style === 'danger'
+                                  ? 'bg-[var(--status-error-soft)] text-danger hover:opacity-90'
+                                  : 'bg-[var(--bg-surface-soft)] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
                 ) : (
                   <div className="rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 text-[12px] text-ink-secondary">
                     Chosen:{' '}
                     <span className="font-medium text-ink">
-                      {approval.options.find((o) => o.id === approval.selectedOptionId)?.label ??
-                        approval.selectedOptionId ??
-                        approval.status}
+                      {resolvedLabelText}
                     </span>
                   </div>
                 )}
@@ -947,7 +1083,11 @@ export function RightItemsPane() {
             </button>
             <textarea
               value={itemDraft}
-              onChange={(e) => setItemDraft(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                if (!selectedItemId) return;
+                setItemDraftsById((prev) => ({ ...prev, [selectedItemId]: nextVal }));
+              }}
               onKeyDown={handleItemKeyDown}
               onPaste={handlePaste}
               onCompositionStart={itemComposerIme.onCompositionStart}
@@ -997,7 +1137,7 @@ export function RightItemsPane() {
           </span>
         </div>
         {item.summary && (
-          <p className="line-clamp-2 text-[12px] text-ink-secondary">
+          <p className="line-clamp-2 whitespace-pre-line break-words [overflow-wrap:anywhere] text-[12px] text-ink-secondary">
             {item.summary}
           </p>
         )}
@@ -1070,7 +1210,8 @@ export function RightItemsPane() {
             <button
               type="button"
               onClick={() => void handleCreateItem()}
-              className="rounded-xs bg-[var(--action-primary-bg)] px-2 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)]"
+              disabled={!newItemTitle.trim()}
+              className="rounded-xs bg-[var(--action-primary-bg)] px-2 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-40"
             >
               Add
             </button>
@@ -1087,6 +1228,17 @@ export function RightItemsPane() {
               <span className="tabular-nums">{grouped.needsYou.length}</span>
             </div>
             <div className="space-y-2">{grouped.needsYou.map(renderItemCard)}</div>
+          </section>
+        )}
+
+        {/* 2. Failed (always visible prominently, never buried inside collapsed Done) */}
+        {grouped.failed.length > 0 && (
+          <section data-testid="items-group-failed" className="space-y-2">
+            <div className="flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-danger">
+              <span>Failed</span>
+              <span className="tabular-nums">{grouped.failed.length}</span>
+            </div>
+            <div className="space-y-2">{grouped.failed.map(renderItemCard)}</div>
           </section>
         )}
 

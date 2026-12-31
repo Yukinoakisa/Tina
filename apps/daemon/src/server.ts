@@ -241,11 +241,14 @@ export class TinaDaemon {
       .register('sessions.create', async (params) => ({
         session: await controlPlane.createSession(params),
       }))
-      .register('sessions.update', (params) => {
+      .register('sessions.update', async (params) => {
         if ('title' in params && params.title !== undefined) {
           if (typeof params.title !== 'string' || params.title.trim().length === 0) {
             throw new TinaError('VALIDATION_ERROR', 'Session title cannot be empty');
           }
+        }
+        if (params.harnessId) {
+          await controlPlane.assertHarnessAvailable(params.harnessId);
         }
         const session = store.updateSession({
           ...params,

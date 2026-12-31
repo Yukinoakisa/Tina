@@ -8,6 +8,7 @@ import {
   type ThinkingLevel,
 } from '@tina/core';
 import {
+  filterVisibleHarnessesForUi,
   findModelDescriptor,
   getHarnessDisplayName,
   getModelEfforts,
@@ -48,15 +49,23 @@ export function BotEditorModal({
   const [deleting, setDeleting] = useState(false);
 
   const selectableHarnesses = useMemo(() => {
-    const list = harnesses.filter((h) => h.models.length > 0 || h.available);
-    return list.length > 0 ? list : harnesses;
+    const visible = filterVisibleHarnessesForUi(harnesses);
+    const list = visible.filter((h) => h.models.length > 0 || h.available);
+    return list.length > 0 ? list : visible;
   }, [harnesses]);
 
   useEffect(() => {
     if (!open) return;
 
+    const editingHarnessAvailable = Boolean(
+      editingBot?.defaultHarnessId &&
+        selectableHarnesses.some(
+          (h) => String(h.id) === String(editingBot.defaultHarnessId) && h.available,
+        ),
+    );
     const preferredHarnessId = editingBot
-      ? editingBot.defaultHarnessId ??
+      ? (editingHarnessAvailable ? editingBot.defaultHarnessId : null) ??
+        selectableHarnesses.find((h) => h.available && h.id !== 'mock')?.id ??
         selectableHarnesses.find((h) => h.available)?.id ??
         selectableHarnesses[0]?.id ??
         'mock'
@@ -107,8 +116,11 @@ export function BotEditorModal({
   );
 
   const handleHarnessChange = (nextHarnessId: string) => {
-    setHarnessId(nextHarnessId);
     const nextHarness = harnesses.find((h) => String(h.id) === nextHarnessId);
+    if (nextHarness && !nextHarness.available) {
+      return;
+    }
+    setHarnessId(nextHarnessId);
     const firstModel = nextHarness?.models[0];
     const nextModelId = firstModel?.baseModelId ?? firstModel?.id ?? '';
     setModelId(nextModelId);
@@ -229,7 +241,7 @@ export function BotEditorModal({
                   className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-2 text-ink focus:outline-none"
                 >
                   {selectableHarnesses.map((h) => (
-                    <option key={h.id} value={h.id}>
+                    <option key={h.id} value={h.id} disabled={!h.available}>
                       {getHarnessDisplayName(h)}
                       {h.available ? '' : ' (未安装)'}
                     </option>

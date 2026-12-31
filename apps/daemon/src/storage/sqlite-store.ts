@@ -605,6 +605,11 @@ export class TinaStore {
     sourceChannel?: string | null;
     sourceRef?: string | null;
   }): Item {
+    const trimmedTitle = typeof input.title === 'string' ? input.title.trim() : '';
+    if (!trimmedTitle) {
+      throw new TinaError('VALIDATION_ERROR', 'Item title cannot be empty');
+    }
+
     const id = input.id ?? makeId('item');
     const now = new Date().toISOString();
     const ownerBotId = input.ownerBotId ?? TINA_SYSTEM_BOT_ID;
@@ -614,7 +619,7 @@ export class TinaStore {
       .values({
         id,
         projectId: input.projectId ?? null,
-        title: input.title,
+        title: trimmedTitle,
         summary: input.summary ?? null,
         status: input.status ?? 'in_progress',
         priority: input.priority ?? 'normal',

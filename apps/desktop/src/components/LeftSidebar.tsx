@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Bot } from '@tina/core';
 import { useImeGuard } from '../lib/ime-guard.js';
-import { useTinaStore } from '../store/useTinaStore.js';
+import { isCronSession, useTinaStore } from '../store/useTinaStore.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 
 interface LeftSidebarProps {
@@ -24,6 +24,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
     bots,
     sessions,
     items,
+    cronJobs,
     activeSessionId,
     setActiveSessionId,
     setSidebarCollapsed,
@@ -99,11 +100,22 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
     });
   }, [bots]);
 
-  // Show Bot-level & forked sessions in the left sidebar (including archived history so rolled-over chats never vanish).
+  const cronSessionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const job of cronJobs) {
+      if (job.lastSessionId) set.add(job.lastSessionId);
+    }
+    return set;
+  }, [cronJobs]);
+
+  // Show Bot-level & forked sessions in the left sidebar (excluding Cron direct sessions and Tina item_primary sessions).
   const sidebarSessionsByBot = useMemo(() => {
     const map = new Map<string, typeof sessions>();
     for (const s of sessions) {
       if (s.kind === 'item_primary' && s.botId === TINA_SYSTEM_BOT_ID) {
+        continue;
+      }
+      if (isCronSession(s, cronSessionIds)) {
         continue;
       }
       const list = map.get(s.botId) ?? [];
@@ -120,7 +132,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
       map.set(botId, list);
     }
     return map;
-  }, [sessions]);
+  }, [sessions, cronSessionIds]);
 
   const needsYouItemIds = useMemo(
     () => new Set(items.filter((i) => i.status === 'needs_you').map((i) => i.id)),
