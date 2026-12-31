@@ -203,4 +203,64 @@ describe('@tina/core schema & primitives', () => {
     expect(text).toContain('M src/server.ts');
     expect(text).toContain('Add optimistic lock check');
   });
+
+  it('preserves error-level system_note entries in reconstructActiveTurns while excluding them from handoff prompts', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        id: 'e1',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:00.000Z',
+        type: 'turn_user',
+        turnId: 't1',
+        content: 'Hello',
+      },
+      {
+        id: 'e2',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:01.000Z',
+        type: 'system_note',
+        level: 'info',
+        message: 'Background info note',
+      },
+      {
+        id: 'e3',
+        sessionId: 's1',
+        timestamp: '2026-12-31T00:00:02.000Z',
+        type: 'system_note',
+        level: 'error',
+        message: 'error: invalid model selection',
+      },
+    ];
+
+    const active = reconstructActiveTurns(
+      parseTranscriptJsonl(entries.map(serializeTranscriptEntry).join('')),
+    );
+    expect(active).toHaveLength(2);
+    expect(active[1]).toMatchObject({
+      turnId: 'e3',
+      role: 'system',
+      level: 'error',
+      content: 'error: invalid model selection',
+    });
+
+    const handoff = formatCrossEngineHandoffPrompt({
+      sessionId: 's1',
+      previousHarnessId: 'agy',
+      targetHarnessId: 'dsh',
+      worktreePath: null,
+      branchName: null,
+      gitStatusSummary: null,
+      gitDiffStat: null,
+      recentTurns: active,
+      memory: {
+        globalMemory: null,
+        botSoul: null,
+        botMemory: null,
+        projectContext: null,
+      },
+      generatedAt: '2026-12-31T00:00:03.000Z',
+    });
+    expect(handoff).toContain('Hello');
+    expect(handoff).not.toContain('invalid model selection');
+  });
 });

@@ -70,6 +70,14 @@ export type DaemonEvent =
       reason: string;
     }
   | {
+      type: 'session.error';
+      sessionId: string;
+      turnId?: string;
+      workerId?: string;
+      level: 'error';
+      message: string;
+    }
+  | {
       type: 'session.model_switched';
       session: Session;
       previousModelId: string | null;

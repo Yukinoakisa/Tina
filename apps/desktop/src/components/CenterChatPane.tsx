@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Popover } from '@base-ui/react/popover';
 import {
+  AlertCircle,
   ArrowUp,
   BookmarkPlus,
   Brain,
@@ -298,6 +299,33 @@ export function CenterChatPane() {
                   attachments: turn.attachments,
                 })
               : [];
+
+            if (turn.role === 'system') {
+              const isError = turn.level === 'error';
+              return (
+                <div
+                  key={key}
+                  role={isError ? 'alert' : 'status'}
+                  data-testid={isError ? 'session-error-note' : 'session-system-note'}
+                  data-level={turn.level ?? 'info'}
+                  className={`flex items-start gap-2.5 rounded-md border-l-2 px-3.5 py-2.5 text-[12.5px] leading-relaxed ${
+                    isError
+                      ? 'border-danger bg-[var(--status-error-soft)] text-danger'
+                      : 'border-accent bg-[var(--bg-surface-soft)] text-ink-secondary'
+                  }`}
+                >
+                  <AlertCircle size={15} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-[11.5px] font-semibold tracking-tight">
+                      {isError ? 'Execution error' : 'System notice'}
+                    </div>
+                    <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed">
+                      {turn.content}
+                    </p>
+                  </div>
+                </div>
+              );
+            }
 
             if (turn.role === 'user') {
               return (
@@ -680,11 +708,14 @@ export function CenterChatPane() {
                                   <button
                                     key={`${h.id}:${m.id}`}
                                     type="button"
+                                    disabled={!h.available}
                                     onClick={() => void handleSelectModel(h.id, m.id)}
                                     className={`flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left transition-colors ${
-                                      selected
-                                        ? 'bg-[var(--bg-active)] text-ink font-medium'
-                                        : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
+                                      !h.available
+                                        ? 'cursor-not-allowed opacity-45 text-ink-muted'
+                                        : selected
+                                          ? 'bg-[var(--bg-active)] text-ink font-medium'
+                                          : 'text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink'
                                     }`}
                                   >
                                     <span className="truncate">{m.displayName}</span>

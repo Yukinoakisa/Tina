@@ -1,5 +1,6 @@
 import { useMemo, useState, type KeyboardEvent } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowUp,
   CheckCircle2,
@@ -62,6 +63,8 @@ export function RightItemsPane() {
     approvals,
     sessions,
     turnsBySessionId,
+    streamingBySessionId,
+    itemErrorsByItemId,
     selectedItemId,
     selectedItem,
     setSelectedItemId,
@@ -77,6 +80,7 @@ export function RightItemsPane() {
   const [creatingItem, setCreatingItem] = useState(false);
   const [newItemTitle, setNewItemTitle] = useState('');
   const [itemDraft, setItemDraft] = useState('');
+  const [sendingItem, setSendingItem] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
 
   const filteredItems = useMemo(() => {
@@ -121,6 +125,14 @@ export function RightItemsPane() {
   const activeItemTurns = activeItemSession
     ? turnsBySessionId[activeItemSession.id] ?? []
     : [];
+  const activeItemStreaming = activeItemSession
+    ? streamingBySessionId[activeItemSession.id]
+    : undefined;
+  const activeItemError = selectedItemId ? itemErrorsByItemId[selectedItemId] : undefined;
+  const isItemBusy =
+    sendingItem ||
+    Boolean(activeItemStreaming?.active) ||
+    activeItemSession?.status === 'streaming';
 
   const activeItemApprovals = useMemo(() => {
     if (!selectedItemId) return [];
@@ -139,11 +151,16 @@ export function RightItemsPane() {
   };
 
   const handleSendItemMessage = async () => {
-    if (!selectedItem) return;
+    if (!selectedItem || isItemBusy) return;
     const text = itemDraft.trim();
     if (!text) return;
     setItemDraft('');
-    await sendItemMessage(selectedItem.id, text);
+    setSendingItem(true);
+    try {
+      await sendItemMessage(selectedItem.id, text);
+    } finally {
+      setSendingItem(false);
+    }
   };
 
   const handleItemKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -210,13 +227,43 @@ export function RightItemsPane() {
           data-testid="item-detail-thread"
           className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 select-text"
         >
-          {activeItemTurns.length === 0 && activeItemApprovals.length === 0 && (
+          {activeItemTurns.length === 0 &&
+            activeItemApprovals.length === 0 &&
+            !activeItemError &&
+            !activeItemStreaming?.active && (
             <div className="rounded-md bg-[var(--bg-bubble-ai)] p-3 text-[12.5px] text-ink-secondary shadow-[var(--shadow-card)]">
               Dedicated thread for this Item. Messages sent here or linked from the main conversation appear below.
             </div>
           )}
 
           {activeItemTurns.map((turn, idx) => {
+            if (turn.role === 'system') {
+              const isError = turn.level === 'error';
+              return (
+                <div
+                  key={`${turn.turnId}-system-${idx}`}
+                  role={isError ? 'alert' : 'status'}
+                  data-testid={isError ? 'item-error-note' : 'item-system-note'}
+                  data-level={turn.level ?? 'info'}
+                  className={`flex items-start gap-2 rounded-md border-l-2 px-3 py-2 text-[12px] leading-relaxed ${
+                    isError
+                      ? 'border-danger bg-[var(--status-error-soft)] text-danger'
+                      : 'border-accent bg-[var(--bg-surface-soft)] text-ink-secondary'
+                  }`}
+                >
+                  <AlertCircle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-[11px] font-semibold tracking-tight">
+                      {isError ? 'Execution error' : 'System notice'}
+                    </div>
+                    <p className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed">
+                      {turn.content}
+                    </p>
+                  </div>
+                </div>
+              );
+            }
+
             const isUser = turn.role === 'user';
             const chips = extractPreviewChips({
               content: turn.content,
@@ -281,6 +328,33 @@ export function RightItemsPane() {
               </div>
             );
           })}
+
+          {activeItemStreaming?.active && (
+            <div className="flex flex-col items-start gap-1">
+              <div className="max-w-[88%] rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap">
+                {activeItemStreaming.text || 'Working...'}
+              </div>
+            </div>
+          )}
+
+          {activeItemError && (
+            <div
+              role="alert"
+              data-testid="item-error-note"
+              data-level="error"
+              className="flex items-start gap-2 rounded-md border-l-2 border-danger bg-[var(--status-error-soft)] px-3 py-2 text-[12px] leading-relaxed text-danger"
+            >
+              <AlertCircle size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-[11px] font-semibold tracking-tight">
+                  Execution error
+                </div>
+                <p className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed">
+                  {activeItemError}
+                </p>
+              </div>
+            </div>
+          )}
 
           {/* Needs you decision cards render EXCLUSIVELY inside the opened Item thread */}
           {activeItemApprovals.map((approval) => {
@@ -365,7 +439,7 @@ export function RightItemsPane() {
             <button
               type="button"
               onClick={() => void handleSendItemMessage()}
-              disabled={itemDraft.trim().length === 0}
+              disabled={isItemBusy || itemDraft.trim().length === 0}
               aria-label="Send Item reply"
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30"
             >

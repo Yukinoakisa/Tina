@@ -160,9 +160,10 @@ export interface TranscriptToolCallSummary {
 
 export interface TranscriptTurnSummary {
   turnId: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   timestamp: IsoTimestamp;
+  level?: 'info' | 'warning' | 'error';
   reasoning?: string | null;
   harnessId?: HarnessId;
   modelId?: string;
@@ -249,6 +250,14 @@ export function reconstructActiveTurns(
           ? { memoryInjected: entry.memoryInjected }
           : {}),
         ...(calls && calls.length > 0 ? { toolCalls: calls } : {}),
+      });
+    } else if (entry.type === 'system_note' && entry.level === 'error') {
+      active.push({
+        turnId: entry.id,
+        role: 'system',
+        level: entry.level,
+        content: entry.message,
+        timestamp: entry.timestamp,
       });
     } else if (entry.type === 'rewind_marker') {
       let cutIndex = -1;

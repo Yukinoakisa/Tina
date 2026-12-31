@@ -95,6 +95,108 @@ export class ControlPlane {
     return (first ?? 'mock') as HarnessId;
   }
 
+  private async probeRegisteredHarnesses(): Promise<HarnessDescriptor[]> {
+    if (this.cachedHarnesses) {
+      return this.cachedHarnesses;
+    }
+    const results = await Promise.all(
+      Array.from(this.deps.harnesses.values()).map((adapter) => adapter.probe()),
+    );
+    this.cachedHarnesses = results;
+    return results;
+  }
+
+  /**
+   * Resolves a valid, available harness and model for a new or updated session,
+   * automatically falling back to an installed local harness and one of its
+   * probed models when the bot's configured defaults are unavailable or empty.
+   */
+  private async resolveEffectiveHarnessAndModel(input: {
+    requestedHarnessId?: HarnessId | null;
+    requestedModelId?: string | null;
+    botDefaultHarnessId?: HarnessId | null;
+    botDefaultModelId?: string | null;
+  }): Promise<{ harnessId: HarnessId; modelId: string }> {
+    const explicitModel = input.requestedModelId?.trim();
+
+    // Fast path: caller explicitly specified a registered harness and model.
+    if (
+      input.requestedHarnessId &&
+      this.deps.harnesses.has(input.requestedHarnessId) &&
+      explicitModel
+    ) {
+      return { harnessId: input.requestedHarnessId, modelId: explicitModel };
+    }
+
+    // Fast path: caller explicitly requested a single registered harness without a model.
+    if (input.requestedHarnessId && this.deps.harnesses.has(input.requestedHarnessId)) {
+      const cached = this.cachedHarnesses?.find(
+        (d) => d.id === input.requestedHarnessId,
+      );
+      const desc =
+        cached ?? (await this.deps.harnesses.get(input.requestedHarnessId)!.probe());
+      const models = desc.models ?? [];
+      const inheritedModel =
+        input.requestedHarnessId === input.botDefaultHarnessId
+          ? input.botDefaultModelId?.trim()
+          : undefined;
+      if (
+        inheritedModel &&
+        (models.length === 0 || models.some((m) => m.id === inheritedModel))
+      ) {
+        return { harnessId: input.requestedHarnessId, modelId: inheritedModel };
+      }
+      return {
+        harnessId: input.requestedHarnessId,
+        modelId: models[0]?.id ?? 'default',
+      };
+    }
+
+    const descriptors = await this.probeRegisteredHarnesses();
+    const byId = new Map<HarnessId, HarnessDescriptor>(
+      descriptors.map((d) => [d.id, d]),
+    );
+
+    const isUsable = (id: HarnessId | null | undefined): id is HarnessId => {
+      if (!id || !this.deps.harnesses.has(id)) return false;
+      const desc = byId.get(id);
+      return desc ? desc.available : id === 'mock';
+    };
+
+    let harnessId: HarnessId;
+    if (isUsable(input.botDefaultHarnessId)) {
+      harnessId = input.botDefaultHarnessId;
+    } else {
+      const firstRealAvailable = descriptors.find(
+        (d) => d.available && d.id !== 'mock' && this.deps.harnesses.has(d.id),
+      );
+      harnessId = firstRealAvailable?.id ?? this.resolveDefaultHarnessId();
+    }
+
+    const desc = byId.get(harnessId);
+    const models = desc?.models ?? [];
+
+    if (explicitModel) {
+      return { harnessId, modelId: explicitModel };
+    }
+
+    const inheritedModel =
+      harnessId === input.botDefaultHarnessId
+        ? input.botDefaultModelId?.trim()
+        : undefined;
+    if (
+      inheritedModel &&
+      (models.length === 0 || models.some((m) => m.id === inheritedModel))
+    ) {
+      return { harnessId, modelId: inheritedModel };
+    }
+
+    return {
+      harnessId,
+      modelId: models[0]?.id ?? 'default',
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Deterministic Session Management, Dispatch & Main <-> Item Sync
   // ---------------------------------------------------------------------------
@@ -123,14 +225,21 @@ export class ControlPlane {
     const item = input.itemId ? this.deps.store.getItem(input.itemId) : null;
     const resolvedProjectId = input.projectId ?? item?.projectId ?? null;
 
+    const resolved = await this.resolveEffectiveHarnessAndModel({
+      requestedHarnessId: input.harnessId,
+      requestedModelId: input.modelId,
+      botDefaultHarnessId: bot.defaultHarnessId,
+      botDefaultModelId: bot.defaultModelId,
+    });
+
     let session = this.deps.store.createSession({
       botId: bot.id,
       itemId: input.itemId ?? null,
       projectId: resolvedProjectId,
       kind: input.kind ?? (input.itemId ? 'item_primary' : 'bot_main'),
       title: input.title ?? `${bot.name} · New chat`,
-      harnessId: input.harnessId ?? bot.defaultHarnessId ?? 'mock',
-      modelId: input.modelId ?? bot.defaultModelId ?? null,
+      harnessId: resolved.harnessId,
+      modelId: resolved.modelId,
       thinkingLevel: input.thinkingLevel ?? bot.defaultThinkingLevel ?? 'medium',
       worktreePath: input.worktreePath ?? null,
       branchName: input.branchName ?? null,
@@ -203,11 +312,22 @@ export class ControlPlane {
       (input.modelId && input.modelId !== session.modelId) ||
       (input.thinkingLevel && input.thinkingLevel !== session.thinkingLevel)
     ) {
+      const harnessChanged = Boolean(
+        input.harnessId && input.harnessId !== session.harnessId,
+      );
+      let nextModelId = input.modelId ?? session.modelId;
+      if (harnessChanged && !input.modelId && input.harnessId) {
+        const resolved = await this.resolveEffectiveHarnessAndModel({
+          requestedHarnessId: input.harnessId,
+        });
+        nextModelId = resolved.modelId;
+      }
       session = this.deps.store.updateSession({
         sessionId: session.id,
         harnessId: input.harnessId ?? session.harnessId,
-        modelId: input.modelId ?? session.modelId,
+        modelId: nextModelId,
         thinkingLevel: input.thinkingLevel ?? session.thinkingLevel,
+        ...(harnessChanged ? { externalSessionId: null } : {}),
       });
     }
 
@@ -395,13 +515,31 @@ export class ControlPlane {
       throw new TinaError('VALIDATION_ERROR', 'itemId is required');
     }
 
+    const botForDispatch = this.deps.store.getBot(input.botId);
+    const existingPrimary =
+      this.deps.store.listSessions({
+        botId: input.botId,
+        itemId: input.itemId,
+        kind: 'item_primary',
+        includeArchived: true,
+      })[0] ?? null;
+    const resolvedDefaults =
+      !existingPrimary || input.harnessId
+        ? await this.resolveEffectiveHarnessAndModel({
+            requestedHarnessId: input.harnessId ?? existingPrimary?.harnessId,
+            requestedModelId: input.modelId ?? (input.harnessId ? undefined : existingPrimary?.modelId),
+            botDefaultHarnessId: botForDispatch?.defaultHarnessId,
+            botDefaultModelId: botForDispatch?.defaultModelId,
+          })
+        : null;
+
     const { session: baseSession, created } = this.deps.store.upsertPrimarySession(
       input.botId,
       input.itemId,
       {
         projectId: input.projectId,
-        harnessId: input.harnessId,
-        modelId: input.modelId,
+        harnessId: resolvedDefaults?.harnessId ?? input.harnessId,
+        modelId: resolvedDefaults?.modelId ?? input.modelId,
         thinkingLevel: input.thinkingLevel,
       },
     );
@@ -425,11 +563,22 @@ export class ControlPlane {
       (input.modelId && input.modelId !== session.modelId) ||
       (input.thinkingLevel && input.thinkingLevel !== session.thinkingLevel)
     ) {
+      const harnessChanged = Boolean(
+        input.harnessId && input.harnessId !== session.harnessId,
+      );
+      let nextModelId = input.modelId ?? session.modelId;
+      if (harnessChanged && !input.modelId && input.harnessId) {
+        const resolved = await this.resolveEffectiveHarnessAndModel({
+          requestedHarnessId: input.harnessId,
+        });
+        nextModelId = resolved.modelId;
+      }
       session = this.deps.store.updateSession({
         sessionId: session.id,
         harnessId: input.harnessId ?? session.harnessId,
-        modelId: input.modelId ?? session.modelId,
+        modelId: nextModelId,
         thinkingLevel: input.thinkingLevel ?? session.thinkingLevel,
+        ...(harnessChanged ? { externalSessionId: null } : {}),
       });
     }
 
@@ -601,6 +750,15 @@ export class ControlPlane {
       this.deps.store.updateSession({
         sessionId: session.id,
         status: 'idle',
+        lastActivityAt: finishedAt,
+      });
+      await this.deps.transcripts.append(session.id, {
+        id: makeId('evt'),
+        sessionId: session.id,
+        timestamp: finishedAt,
+        type: 'system_note',
+        level: 'error',
+        message,
       });
       this.deps.eventBus.publish(
         {
@@ -609,6 +767,17 @@ export class ControlPlane {
           sessionId: session.id,
           status: 'failed',
           errorMessage: message,
+        },
+        { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
+      );
+      this.deps.eventBus.publish(
+        {
+          type: 'session.error',
+          sessionId: session.id,
+          turnId,
+          workerId: worker.id,
+          level: 'error',
+          message,
         },
         { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
       );
@@ -822,6 +991,17 @@ export class ControlPlane {
           sessionId: session.id,
           status: 'failed',
           errorMessage,
+        },
+        eventMeta,
+      );
+      this.deps.eventBus.publish(
+        {
+          type: 'session.error',
+          sessionId: session.id,
+          turnId,
+          workerId: worker.id,
+          level: 'error',
+          message: errorMessage,
         },
         eventMeta,
       );
@@ -1459,10 +1639,15 @@ export class ControlPlane {
       projectRoot: project?.rootPath ?? null,
     });
 
+    const resolvedTarget = await this.resolveEffectiveHarnessAndModel({
+      requestedHarnessId: input.harnessId,
+      requestedModelId: input.modelId,
+    });
+
     const updated = this.deps.store.updateSession({
       sessionId: existing.id,
       harnessId: input.harnessId,
-      modelId: input.modelId ?? existing.modelId,
+      modelId: resolvedTarget.modelId,
       thinkingLevel: input.thinkingLevel ?? existing.thinkingLevel,
       externalSessionId: null,
     });

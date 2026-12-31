@@ -5,9 +5,27 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TINA_SYSTEM_BOT_ID, type HarnessAdapter, type HarnessId } from '@tina/core';
-import { MockHarnessAdapter } from '../src/harness/adapters.js';
+import {
+  buildAgyArgs,
+  buildClaudeArgs,
+  buildCodexArgs,
+  buildDshArgs,
+  buildDshPatchYaml,
+  createAgyAdapter,
+  createDshAdapter,
+  MockHarnessAdapter,
+  parseAgyJsonLine,
+  parseClaudeJsonLine,
+  parseCodexJsonLine,
+  parseDshJsonLine,
+  resolveDshModelSelection,
+  shouldPassAgyEffort,
+  type StreamParseState,
+} from '../src/harness/adapters.js';
 import {
   MACOS_DSH_APP_BINARY,
+  parseAgyModelsOutput,
+  parseCodexModelsCache,
   parseDshDumpConfigModels,
   scanLocalHarnesses,
 } from '../src/harness/discovery.js';
@@ -266,6 +284,560 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
       });
       expect(plainHandoff.gitStatusSummary).toBeNull();
       expect(plainHandoff.gitDiffStat).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('constructs exact CLI args and parses streaming JSONL accurately across agy, dsh, codex, and claude', async () => {
+    // 1. agy: effort-suffixed models and fixed-effort models must never receive conflicting --effort
+    const agyModels = parseAgyModelsOutput(
+      [
+        'Fetching available models...',
+        'example-model-high\tExample Model (High)',
+        'example-model-medium\tExample Model (Medium)',
+        'example-model-low\tExample Model (Low)',
+        'example-model-xhigh\tExample Model (XHigh)',
+        'example-orchestrator\tExample Orchestrator',
+      ].join('\n'),
+    );
+    expect(agyModels.find((m) => m.id === 'example-model-high')?.tags).toContain(
+      'effort-embedded',
+    );
+    expect(agyModels.find((m) => m.id === 'example-orchestrator')?.supportsThinking).toBe(
+      false,
+    );
+
+    expect(shouldPassAgyEffort('example-model-high', 'medium', agyModels)).toBe(false);
+    expect(shouldPassAgyEffort('example-model-xhigh', 'low', agyModels)).toBe(false);
+    expect(shouldPassAgyEffort('example-orchestrator', 'medium', agyModels)).toBe(false);
+    expect(shouldPassAgyEffort('example-model', 'low', agyModels)).toBe(true);
+    expect(shouldPassAgyEffort('default', 'high', agyModels)).toBe(true);
+    expect(shouldPassAgyEffort('default', 'off', agyModels)).toBe(false);
+
+    const agySuffixedArgs = buildAgyArgs(
+      { modelId: 'example-model-high', thinkingLevel: 'medium', externalSessionId: null },
+      'Hello',
+      agyModels,
+    );
+    expect(agySuffixedArgs).toContain('--model');
+    expect(agySuffixedArgs).toContain('example-model-high');
+    expect(agySuffixedArgs).not.toContain('--effort');
+    expect(agySuffixedArgs.slice(-2)).toEqual(['-p', 'Hello']);
+
+    const agyBaseArgs = buildAgyArgs(
+      { modelId: 'example-model', thinkingLevel: 'low', externalSessionId: 'conv_1' },
+      'Continue',
+      agyModels,
+    );
+    expect(agyBaseArgs).toEqual([
+      '--output-format',
+      'stream-json',
+      '--dangerously-skip-permissions',
+      '--model',
+      'example-model',
+      '--effort',
+      'low',
+      '--resume',
+      'conv_1',
+      '-p',
+      'Continue',
+    ]);
+
+    const agyState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(
+      parseAgyJsonLine({ event: 'init', conversation_id: 'conv_42' }, agyState),
+    ).toEqual([{ type: 'turn_started', externalSessionId: 'conv_42' }]);
+    const agyDelta = parseAgyJsonLine(
+      {
+        event: 'step_update',
+        step_update: { conversation_id: 'conv_42', text_delta: 'Hi' },
+      },
+      agyState,
+    );
+    expect(agyDelta).toEqual([{ type: 'text_delta', text: 'Hi' }]);
+    agyState.accumulatedText = 'Hi';
+    const agyErr = parseAgyJsonLine(
+      {
+        event: 'result',
+        result: { status: 'ERROR', error: 'invalid model selection' },
+      },
+      agyState,
+    );
+    expect(agyErr).toEqual([{ type: 'error', message: 'invalid model selection' }]);
+
+    // 2. dsh: provider + reasoningEfforts parsing, provider/model & bare model overlay, and NDJSON parser
+    const dshModels = parseDshDumpConfigModels(
+      [
+        '- id: agent-default-model',
+        '  config:',
+        '    provider: sample-provider',
+        '    model: example-flash',
+        '- id: llm-pi-ai',
+        '  config:',
+        '    providers:',
+        '      sample-provider:',
+        '        models:',
+        '          - id: example-pro',
+        '            name: Example Pro',
+        '            reasoningEfforts:',
+        '              low: low',
+        '              medium: medium',
+        '              high: high',
+        '          - id: example-flash',
+        '            name: Example Flash',
+        '            reasoningEfforts:',
+        '              low: low',
+        '              high: high',
+        '              max: max',
+      ].join('\n'),
+    );
+    expect(dshModels[0]?.id).toBe('example-flash');
+    expect(dshModels[0]?.provider).toBe('sample-provider');
+    expect(dshModels[0]?.supportedThinkingLevels).toEqual(['low', 'high', 'max']);
+
+    // Bare model ID with unsupported 'medium' maps cleanly to supported 'high'
+    const dshBareSel = resolveDshModelSelection(
+      { modelId: 'example-flash', thinkingLevel: 'medium' },
+      dshModels,
+    );
+    expect(dshBareSel).toEqual({
+      provider: 'sample-provider',
+      model: 'example-flash',
+      reasoningEffort: 'high',
+    });
+
+    // Explicit provider/model syntax
+    const dshQualifiedSel = resolveDshModelSelection(
+      { modelId: 'custom-provider/example-model', thinkingLevel: 'low' },
+      dshModels,
+    );
+    expect(dshQualifiedSel).toEqual({
+      provider: 'custom-provider',
+      model: 'example-model',
+      reasoningEffort: 'low',
+    });
+    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('provider: "custom-provider"');
+    expect(buildDshPatchYaml(dshQualifiedSel!)).toContain('model: "example-model"');
+    expect(
+      buildDshArgs({ externalSessionId: 'session-123' }, 'Hello', {
+        patchPath: '/tmp/patch.yml',
+      }),
+    ).toEqual([
+      '--profile',
+      'headless',
+      '--patch',
+      '/tmp/patch.yml',
+      '--json',
+      '--approval-policy',
+      'never',
+      '--session-id',
+      'session-123',
+      '--',
+      'Hello',
+    ]);
+
+    const dshState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(
+      parseDshJsonLine({ type: 'session', sessionId: 'session-abc' }, dshState),
+    ).toEqual([{ type: 'turn_started', externalSessionId: 'session-abc' }]);
+    expect(parseDshJsonLine({ type: 'text', text: 'Hello' }, dshState)).toEqual([
+      { type: 'text_delta', text: 'Hello' },
+    ]);
+    dshState.accumulatedText = 'Hello';
+    expect(
+      parseDshJsonLine(
+        {
+          type: 'status',
+          phase: 'step_end',
+          usage: { inputTokens: 120, outputTokens: 12 },
+        },
+        dshState,
+      ),
+    ).toEqual([
+      {
+        type: 'usage',
+        inputTokens: 120,
+        outputTokens: 12,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estimatedCostUsd: 0,
+      },
+    ]);
+    // Final event must NOT emit duplicate text_delta when text was already streamed
+    expect(
+      parseDshJsonLine(
+        {
+          type: 'final',
+          sessionId: 'session-abc',
+          reason: { kind: 'completed' },
+          text: 'Hello',
+        },
+        dshState,
+      ),
+    ).toEqual([
+      {
+        type: 'turn_completed',
+        finalText: 'Hello',
+        externalSessionId: 'session-abc',
+      },
+    ]);
+
+    // 3. codex: fresh & resume CLI args, models_cache.json parsing, warning filtering & nested turn.failed error
+    expect(
+      buildCodexArgs(
+        {
+          modelId: 'gpt-5-codex',
+          thinkingLevel: 'high',
+          externalSessionId: null,
+          cwd: '/tmp/work',
+        },
+        'Check tests',
+      ),
+    ).toEqual([
+      'exec',
+      '--json',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--skip-git-repo-check',
+      '-C',
+      '/tmp/work',
+      '--model',
+      'gpt-5-codex',
+      '-c',
+      'model_reasoning_effort=high',
+      '--',
+      'Check tests',
+    ]);
+    expect(
+      buildCodexArgs(
+        {
+          modelId: 'gpt-5-codex',
+          thinkingLevel: 'low',
+          externalSessionId: 'thread-99',
+          cwd: '/tmp/work',
+        },
+        'Follow up',
+      ),
+    ).toEqual([
+      'exec',
+      'resume',
+      '--json',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--skip-git-repo-check',
+      '--model',
+      'gpt-5-codex',
+      '-c',
+      'model_reasoning_effort=low',
+      'thread-99',
+      '--',
+      'Follow up',
+    ]);
+
+    const codexCached = parseCodexModelsCache(
+      JSON.stringify({
+        models: [
+          { slug: 'hidden-model', visibility: 'hide' },
+          {
+            slug: 'example-codex',
+            display_name: 'Example Codex',
+            visibility: 'list',
+            context_window: 200000,
+            default_reasoning_level: 'high',
+            supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+          },
+        ],
+      }),
+    );
+    expect(codexCached).toHaveLength(1);
+    expect(codexCached[0]).toMatchObject({
+      id: 'example-codex',
+      displayName: 'Example Codex',
+      contextWindow: 200000,
+      defaultThinkingLevel: 'high',
+      supportedThinkingLevels: ['low', 'high'],
+    });
+
+    const codexState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(
+      parseCodexJsonLine(
+        {
+          type: 'item.completed',
+          item: { id: 'i0', type: 'error', severity: 'warning', message: 'Minor warning' },
+        },
+        codexState,
+      ),
+    ).toEqual([]);
+    expect(
+      parseCodexJsonLine(
+        { type: 'turn.failed', error: { message: 'Model not supported' } },
+        codexState,
+      ),
+    ).toEqual([{ type: 'error', message: 'Model not supported' }]);
+
+    // 4. claude: pure arg builder and stream-json parsing (never invokes real claude binary)
+    expect(
+      buildClaudeArgs(
+        {
+          modelId: 'claude-sonnet-4',
+          thinkingLevel: 'high',
+          externalSessionId: 'sess-xyz',
+        },
+        'Explain this diff',
+      ),
+    ).toEqual([
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--dangerously-skip-permissions',
+      '--model',
+      'claude-sonnet-4',
+      '--effort',
+      'high',
+      '--resume',
+      'sess-xyz',
+      '--',
+      'Explain this diff',
+    ]);
+
+    const claudeState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(
+      parseClaudeJsonLine(
+        { type: 'result', is_error: true, result: 'Authentication required' },
+        claudeState,
+      ),
+    ).toEqual([{ type: 'error', message: 'Authentication required' }]);
+
+    // 5. End-to-end subprocess check for agy & dsh adapters with fake shell CLIs
+    const dir = await makeTempDir();
+    const binDir = path.join(dir, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    const argvLog = path.join(dir, 'argv.txt');
+
+    await fs.writeFile(
+      path.join(binDir, 'agy'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then echo "2.0.0-mock"; exit 0; fi',
+        'if [ "$1" = "models" ]; then printf "example-model-high\\tExample High\\n"; exit 0; fi',
+        `printf "%s\\n" "$@" > "${argvLog}"`,
+        'echo \'{"event":"init","conversation_id":"conv_live"}\'',
+        'echo \'{"event":"step_update","step_update":{"conversation_id":"conv_live","text_delta":"Hello from agy"}}\'',
+        'echo \'{"event":"result","result":{"conversation_id":"conv_live","status":"SUCCESS","response":"Hello from agy"}}\'',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const agyAdapter = createAgyAdapter({ searchPaths: [binDir] });
+    const agyHandle = await agyAdapter.run({
+      sessionId: 's1',
+      turnId: 't1',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      prompt: 'Hi',
+      modelId: 'example-model-high',
+      thinkingLevel: 'medium',
+      cwd: dir,
+      signal: new AbortController().signal,
+    });
+    const agyEvents = [];
+    for await (const ev of agyHandle.events) agyEvents.push(ev);
+    const recordedAgyArgv = (await fs.readFile(argvLog, 'utf8')).trim().split('\n');
+    expect(recordedAgyArgv).toContain('example-model-high');
+    expect(recordedAgyArgv).not.toContain('--effort');
+    expect(agyEvents.some((e) => e.type === 'text_delta' && e.text === 'Hello from agy')).toBe(
+      true,
+    );
+
+    const dshPatchCopy = path.join(dir, 'seen-patch.yml');
+    const dshPatchPathFile = path.join(dir, 'seen-patch-path.txt');
+    await fs.writeFile(
+      path.join(binDir, 'dsh'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then echo "0.4.0-mock"; exit 0; fi',
+        'if [ "$3" = "--dump-config" ]; then',
+        '  printf -- "- id: llm-pi-ai\\n  config:\\n    providers:\\n      demo-provider:\\n        models:\\n          - id: example-reasoner\\n            name: Demo Reasoner\\n            reasoningEfforts:\\n              low: low\\n              high: high\\n"',
+        '  exit 0',
+        'fi',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--patch" ]; then',
+        `    printf "%s" "$2" > "${dshPatchPathFile}"`,
+        `    cp "$2" "${dshPatchCopy}"`,
+        '    shift 2',
+        '    continue',
+        '  fi',
+        '  shift',
+        'done',
+        'echo \'{"type":"session","sessionId":"session-live-1"}\'',
+        'echo \'{"type":"text","text":"Hello from dsh"}\'',
+        'echo \'{"type":"final","sessionId":"session-live-1","reason":{"kind":"completed"},"text":"Hello from dsh"}\'',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const dshAdapter = createDshAdapter({ searchPaths: [binDir] });
+    const dshHandle = await dshAdapter.run({
+      sessionId: 's2',
+      turnId: 't2',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      prompt: 'Hi',
+      modelId: 'example-reasoner',
+      thinkingLevel: 'medium',
+      cwd: dir,
+      signal: new AbortController().signal,
+    });
+    const dshEvents = [];
+    for await (const ev of dshHandle.events) dshEvents.push(ev);
+    const patchContent = await fs.readFile(dshPatchCopy, 'utf8');
+    expect(patchContent).toContain('provider: "demo-provider"');
+    expect(patchContent).toContain('model: "example-reasoner"');
+    expect(patchContent).toContain('reasoningEffort: "high"');
+    expect(dshEvents.filter((e) => e.type === 'text_delta')).toEqual([
+      { type: 'text_delta', text: 'Hello from dsh' },
+    ]);
+    // Temporary patch file must be cleaned up automatically after exit
+    const tempPatchPath = (await fs.readFile(dshPatchPathFile, 'utf8')).trim();
+    await expect(fs.access(tempPatchPath)).rejects.toThrow();
+  });
+
+  it('persists error system_note + broadcasts session.error and falls back from unavailable default harness', async () => {
+    const dir = await makeTempDir();
+    const emptyBinDir = path.join(dir, 'empty-bin');
+    await fs.mkdir(emptyBinDir, { recursive: true });
+
+    const store = new TinaStore({
+      dbPath: ':memory:',
+      dataDir: dir,
+      transcriptsDir: path.join(dir, 'transcripts'),
+    });
+    const transcripts = new TranscriptStore(path.join(dir, 'transcripts'));
+    const memory = new MemoryStore(dir);
+    const eventBus = new DaemonEventBus();
+
+    const failingAdapter: HarnessAdapter = {
+      id: 'dsh',
+      displayName: 'Failing dsh',
+      async probe() {
+        return {
+          id: 'dsh',
+          name: 'Failing dsh',
+          binaryPath: '/mock/dsh',
+          version: '1.0.0',
+          available: true,
+          capabilities: {
+            nativeResume: true,
+            hotModelSwitch: true,
+            streaming: true,
+            thinkingLevels: ['low', 'medium', 'high'],
+            structuredEvents: true,
+            worktreeAware: true,
+          },
+          models: [
+            {
+              id: 'example-dsh-model',
+              harnessId: 'dsh',
+              displayName: 'Example DSH Model',
+              supportsThinking: true,
+              defaultThinkingLevel: 'medium',
+            },
+          ],
+          scannedAt: new Date().toISOString(),
+        };
+      },
+      async listModels() {
+        return (await this.probe()).models;
+      },
+      supportsNativeResume: () => true,
+      async run() {
+        return {
+          events: (async function* () {
+            yield { type: 'turn_started' as const };
+            yield { type: 'error' as const, message: 'CLI error: simulated failure' };
+          })(),
+          abort: async () => undefined,
+        };
+      },
+    };
+
+    // agy is unavailable in emptyBinDir, while dsh is available -> createSession falls back automatically
+    const unavailableAgy = createAgyAdapter({ searchPaths: [emptyBinDir] });
+    const harnesses = new Map<HarnessId, HarnessAdapter>([
+      ['agy', unavailableAgy],
+      ['dsh', failingAdapter],
+      ['mock', new MockHarnessAdapter({ id: 'mock' })],
+    ]);
+
+    const cp = new ControlPlane({
+      store,
+      transcripts,
+      memory,
+      eventBus,
+      harnesses,
+      scanOptions: { searchPaths: [emptyBinDir] },
+    });
+
+    const publishedEvents: Array<{ type: string; message?: string }> = [];
+    eventBus.subscribe((env) => {
+      publishedEvents.push({
+        type: env.event.type,
+        message: 'message' in env.event ? env.event.message : undefined,
+      });
+    });
+
+    try {
+      // bot_tina defaults to 'agy' which is unavailable -> must fall back to available 'dsh' + its valid model
+      const session = await cp.createSession({ botId: TINA_SYSTEM_BOT_ID });
+      expect(session.harnessId).toBe('dsh');
+      expect(session.modelId).toBe('example-dsh-model');
+
+      await expect(
+        cp.sendMessage({ sessionId: session.id, prompt: 'Trigger error' }),
+      ).rejects.toThrow('CLI error: simulated failure');
+
+      // Error must be persisted in JSONL and visible via readActiveTurns
+      const activeTurns = await transcripts.readActiveTurns(session.id);
+      expect(
+        activeTurns.some(
+          (t) =>
+            t.role === 'system' &&
+            t.level === 'error' &&
+            t.content === 'CLI error: simulated failure',
+        ),
+      ).toBe(true);
+
+      // session.error event must be broadcast on eventBus
+      expect(
+        publishedEvents.some(
+          (e) =>
+            e.type === 'session.error' && e.message === 'CLI error: simulated failure',
+        ),
+      ).toBe(true);
+
+      // switchHarness without explicit modelId must pick target harness's valid model
+      const switched = await cp.switchHarness({
+        sessionId: session.id,
+        harnessId: 'mock',
+      });
+      expect(switched.session.harnessId).toBe('mock');
+      expect(switched.session.modelId).toBe('mock-fast');
     } finally {
       store.close();
     }

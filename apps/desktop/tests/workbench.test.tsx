@@ -514,12 +514,104 @@ function createMockDaemonClient() {
             activeTurns: turnsBySession[p.sessionId] ?? [],
           } as RpcMethodMap[M]['result'];
         }
+        case 'sessions.update': {
+          const p = params as {
+            sessionId: string;
+            harnessId?: Session['harnessId'];
+            modelId?: string | null;
+            thinkingLevel?: Session['thinkingLevel'];
+          };
+          const target = sessions.find((s) => s.id === p.sessionId)!;
+          if (p.harnessId !== undefined) target.harnessId = p.harnessId;
+          if (p.modelId !== undefined) target.modelId = p.modelId;
+          if (p.thinkingLevel !== undefined) target.thinkingLevel = p.thinkingLevel;
+          return { session: { ...target } } as RpcMethodMap[M]['result'];
+        }
+        case 'sessions.switchModel': {
+          const p = params as {
+            sessionId: string;
+            modelId: string;
+            thinkingLevel?: Session['thinkingLevel'];
+          };
+          const target = sessions.find((s) => s.id === p.sessionId)!;
+          target.modelId = p.modelId;
+          if (p.thinkingLevel) target.thinkingLevel = p.thinkingLevel;
+          emit({
+            type: 'session.model_switched',
+            session: { ...target },
+            previousModelId: target.modelId,
+            thinkingLevel: target.thinkingLevel,
+          });
+          return { session: { ...target } } as RpcMethodMap[M]['result'];
+        }
+        case 'sessions.switchHarness': {
+          const p = params as {
+            sessionId: string;
+            harnessId: Session['harnessId'];
+            modelId?: string;
+            thinkingLevel?: Session['thinkingLevel'];
+          };
+          const target = sessions.find((s) => s.id === p.sessionId)!;
+          const prevHarness = target.harnessId;
+          target.harnessId = p.harnessId;
+          if (p.modelId) target.modelId = p.modelId;
+          if (p.thinkingLevel) target.thinkingLevel = p.thinkingLevel;
+          emit({
+            type: 'session.harness_switched',
+            session: { ...target },
+            previousHarnessId: prevHarness,
+            targetHarnessId: p.harnessId,
+            handoffTriggered: true,
+          });
+          return {
+            session: { ...target },
+            handoffContext: {
+              sessionId: target.id,
+              previousHarnessId: prevHarness ?? 'mock',
+              targetHarnessId: p.harnessId,
+              worktreePath: null,
+              branchName: null,
+              gitStatusSummary: null,
+              gitDiffStat: null,
+              recentTurns: [],
+              memory: {
+                globalMemory: null,
+                botSoul: null,
+                botMemory: null,
+                projectContext: null,
+              },
+              generatedAt: now,
+            },
+          } as RpcMethodMap[M]['result'];
+        }
         case 'sessions.send': {
           const p = params as {
             sessionId: string;
             prompt: string;
             linkedItemId?: string | null;
           };
+          if (p.prompt.includes('TRIGGER_ERROR')) {
+            const errMessage = 'error: invalid model selection (simulated)';
+            const mainTurns = turnsBySession[p.sessionId] ?? [];
+            mainTurns.push(
+              { turnId: `turn_err_${Date.now()}`, role: 'user', content: p.prompt, timestamp: now },
+              {
+                turnId: `evt_err_${Date.now()}`,
+                role: 'system',
+                level: 'error',
+                content: errMessage,
+                timestamp: now,
+              },
+            );
+            turnsBySession[p.sessionId] = mainTurns;
+            emit({
+              type: 'session.error',
+              sessionId: p.sessionId,
+              level: 'error',
+              message: errMessage,
+            });
+            throw new Error(errMessage);
+          }
           const turnId = `turn_${Date.now()}`;
           const replyText = `Acknowledged: ${p.prompt}`;
           const mainTurns = turnsBySession[p.sessionId] ?? [];
@@ -977,5 +1069,129 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const left = screen.getByTestId('left-sidebar');
     expect(within(left).queryByText(/Message Proxy/i)).not.toBeInTheDocument();
     expect(within(left).queryByText(/Ops Webhook/i)).not.toBeInTheDocument();
+  });
+
+  it('renders error-level system_note banners clearly in both center chat and right Item thread and recovers the Send button', async () => {
+    const user = userEvent.setup();
+    const { client, emit } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const center = await screen.findByTestId('center-chat-pane');
+    await within(center).findByText('Tina · Main');
+
+    // Simulate active streaming before an error occurs -> must cleanly reset to idle Send button
+    emit({
+      type: 'session.delta',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_err',
+      text: 'partial',
+    });
+
+    const composer = within(center).getByLabelText('Message composer') as HTMLTextAreaElement;
+    // Emit a live session.error and verify alert banner + Send button restoration
+    emit({
+      type: 'session.error',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_err',
+      level: 'error',
+      message: 'Harness crashed during stream',
+    });
+
+    const liveBanner = await within(center).findByTestId('session-error-note');
+    expect(liveBanner).toHaveTextContent('Execution error');
+    expect(liveBanner).toHaveTextContent('Harness crashed during stream');
+    expect(within(center).getByRole('button', { name: 'Send message' })).toBeInTheDocument();
+    expect(within(center).queryByRole('button', { name: 'Stop generation' })).not.toBeInTheDocument();
+
+    // Send a prompt that fails via RPC -> error note renders from reloaded history and button stays idle
+    fireEvent.change(composer, { target: { value: 'TRIGGER_ERROR please' } });
+    fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
+
+    await waitFor(() => {
+      const notes = within(center).getAllByTestId('session-error-note');
+      expect(
+        notes.some((n) => n.textContent?.includes('error: invalid model selection (simulated)')),
+      ).toBe(true);
+    });
+    expect(within(center).getByRole('button', { name: 'Send message' })).toBeInTheDocument();
+
+    // Right Item thread also renders session.error cleanly
+    const right = screen.getByTestId('right-items-pane');
+    await user.click(within(right).getByText('SQLite WAL retention policy'));
+    const thread = await within(right).findByTestId('item-detail-thread');
+    emit({
+      type: 'session.error',
+      sessionId: 'sess_item_wal',
+      level: 'error',
+      message: 'Item harness execution failed',
+    });
+    const itemErr = await within(thread).findByTestId('item-error-note');
+    expect(itemErr).toHaveTextContent('Item harness execution failed');
+  });
+
+  it('keeps bottom Harness/Model/Thinking selector 100% synced with sessions.switchHarness, sessions.switchModel, and sessions.send', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const center = await screen.findByTestId('center-chat-pane');
+    await within(center).findByText('Tina · Main');
+
+    const selectorBtn = within(center).getByRole('button', {
+      name: 'Select harness and model',
+    });
+    expect(selectorBtn).toHaveTextContent('mock');
+    expect(selectorBtn).toHaveTextContent('Mock Pro');
+
+    // Open Harness + Model popover and switch to dsh / DeepSeek Reasoner
+    await user.click(selectorBtn);
+    const dshModelOption = await screen.findByRole('button', {
+      name: /DeepSeek Reasoner/i,
+    });
+    await user.click(dshModelOption);
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sessions.switchHarness' &&
+            (c.params as { harnessId: string; modelId: string }).harnessId === 'dsh' &&
+            (c.params as { modelId: string }).modelId === 'deepseek-reasoner',
+        ),
+      ).toBe(true);
+      expect(selectorBtn).toHaveTextContent('dsh');
+      expect(selectorBtn).toHaveTextContent('DeepSeek Reasoner');
+    });
+
+    // Switch thinking depth to High
+    const thinkingGroup = within(center).getByRole('group', { name: 'Thinking depth' });
+    await user.click(within(thinkingGroup).getByRole('button', { name: 'High' }));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sessions.switchModel' &&
+            (c.params as { modelId: string; thinkingLevel: string }).modelId ===
+              'deepseek-reasoner' &&
+            (c.params as { thinkingLevel: string }).thinkingLevel === 'high',
+        ),
+      ).toBe(true);
+    });
+
+    // Send message and verify backend receives the exact switched harness/model/thinkingLevel
+    const composer = within(center).getByLabelText('Message composer');
+    fireEvent.change(composer, { target: { value: 'Verify switched engine' } });
+    fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
+
+    await waitFor(() => {
+      const sendCall = calls.find((c) => c.method === 'sessions.send');
+      expect(sendCall?.params).toMatchObject({
+        sessionId: 'sess_main',
+        harnessId: 'dsh',
+        modelId: 'deepseek-reasoner',
+        thinkingLevel: 'high',
+        prompt: 'Verify switched engine',
+      });
+    });
   });
 });

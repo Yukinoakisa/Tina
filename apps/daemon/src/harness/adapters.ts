@@ -1,4 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   formatCrossEngineHandoffPrompt,
   TinaError,
@@ -10,8 +14,10 @@ import {
   type HarnessRunHandle,
   type HarnessRunInput,
   type HarnessStreamEvent,
+  type ThinkingLevel,
 } from '@tina/core';
 import {
+  AGY_EFFORT_SUFFIX_RE,
   buildCleanChildEnv,
   scanSingleHarness,
   type HarnessScanOptions,
@@ -74,21 +80,37 @@ export async function terminateChildProcessTree(
   clearTimeout(timer);
 }
 
+interface PreparedCliInvocation {
+  args: string[];
+  cleanup?: () => Promise<void>;
+}
+
 interface CliStreamAdapterConfig {
   id: HarnessId;
   displayName: string;
   scanOptions?: HarnessScanOptions;
-  buildArgs: (input: HarnessRunInput, effectivePrompt: string) => string[];
+  buildArgs?: (
+    input: HarnessRunInput,
+    effectivePrompt: string,
+    descriptor: HarnessDescriptor,
+  ) => string[];
+  prepareInvocation?: (
+    input: HarnessRunInput,
+    effectivePrompt: string,
+    descriptor: HarnessDescriptor,
+  ) => Promise<PreparedCliInvocation>;
   parseJsonLine: (
     obj: Record<string, unknown>,
     state: StreamParseState,
   ) => HarnessStreamEvent[];
 }
 
-interface StreamParseState {
+export interface StreamParseState {
   accumulatedText: string;
   externalSessionId?: string;
   emittedCompleted: boolean;
+  emittedError: boolean;
+  lastErrorMessage?: string;
 }
 
 class CliHarnessAdapter implements HarnessAdapter {
@@ -127,14 +149,35 @@ class CliHarnessAdapter implements HarnessAdapter {
     }
 
     const effectivePrompt = composeEffectivePrompt(input);
-    const args = this.cfg.buildArgs(input, effectivePrompt);
+    const prepared: PreparedCliInvocation = this.cfg.prepareInvocation
+      ? await this.cfg.prepareInvocation(input, effectivePrompt, desc)
+      : {
+          args: this.cfg.buildArgs
+            ? this.cfg.buildArgs(input, effectivePrompt, desc)
+            : [effectivePrompt],
+        };
 
-    const child = spawn(desc.binaryPath, args, {
-      cwd: input.cwd,
-      env: buildCleanChildEnv(this.cfg.scanOptions?.env),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-    });
+    let cleanedUp = false;
+    const runCleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (prepared.cleanup) {
+        void prepared.cleanup().catch(() => undefined);
+      }
+    };
+
+    let child: ChildProcess;
+    try {
+      child = spawn(desc.binaryPath, prepared.args, {
+        cwd: input.cwd,
+        env: buildCleanChildEnv(this.cfg.scanOptions?.env),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      runCleanup();
+      throw err;
+    }
 
     let aborted = false;
     let abortReason = 'aborted';
@@ -162,6 +205,7 @@ class CliHarnessAdapter implements HarnessAdapter {
       () => abortReason,
       () => {
         input.signal.removeEventListener('abort', onSignalAbort);
+        runCleanup();
       },
     );
 
@@ -184,6 +228,7 @@ class CliHarnessAdapter implements HarnessAdapter {
     const state: StreamParseState = {
       accumulatedText: '',
       emittedCompleted: false,
+      emittedError: false,
     };
     const stderrChunks: string[] = [];
 
@@ -241,10 +286,12 @@ class CliHarnessAdapter implements HarnessAdapter {
 
       if (isAborted()) {
         push({ type: 'aborted', reason: getAbortReason() });
-      } else if (code !== 0 && !state.emittedCompleted) {
-        const errText = stderrChunks.join('').trim() || `Process exited with code ${code}`;
-        push({ type: 'error', message: errText, code: String(code ?? 'unknown') });
-      } else if (!state.emittedCompleted) {
+      } else if (code !== 0 && !state.emittedCompleted && !state.emittedError) {
+        const rawErr = stderrChunks.join('').trim() || state.accumulatedText.trim();
+        const cleanErr = stripAnsi(rawErr) || `Process exited with code ${code}`;
+        state.emittedError = true;
+        push({ type: 'error', message: cleanErr, code: String(code ?? 'unknown') });
+      } else if (!state.emittedCompleted && !state.emittedError) {
         state.emittedCompleted = true;
         push({
           type: 'turn_completed',
@@ -290,6 +337,9 @@ class CliHarnessAdapter implements HarnessAdapter {
             state.accumulatedText += ev.text;
           } else if (ev.type === 'turn_completed') {
             state.emittedCompleted = true;
+          } else if (ev.type === 'error') {
+            state.emittedError = true;
+            state.lastErrorMessage = ev.message;
           }
           push(ev);
         }
@@ -304,6 +354,13 @@ class CliHarnessAdapter implements HarnessAdapter {
   }
 }
 
+export function parseClaudeJsonLine(
+  obj: Record<string, unknown>,
+  state: StreamParseState,
+): HarnessStreamEvent[] {
+  return parseStreamJsonCommon(obj, state);
+}
+
 function parseStreamJsonCommon(
   obj: Record<string, unknown>,
   state: StreamParseState,
@@ -313,10 +370,16 @@ function parseStreamJsonCommon(
 
   const sessionCandidate =
     asString(obj['session_id']) ??
+    asString(obj['sessionId']) ??
     asString(obj['conversation_id']) ??
     asString(obj['thread_id']);
   if (sessionCandidate) {
     state.externalSessionId = sessionCandidate;
+  }
+
+  if (type === 'stream_event') {
+    const inner = asRecord(obj['event']);
+    return inner ? parseStreamJsonCommon(inner, state) : out;
   }
 
   // Handle agy / claude style stream-json envelopes
@@ -352,6 +415,22 @@ function parseStreamJsonCommon(
     return out;
   }
 
+  if (type === 'user') {
+    const msg = asRecord(obj['message']);
+    const content = Array.isArray(msg?.['content']) ? msg['content'] : [];
+    for (const block of content) {
+      const b = asRecord(block);
+      if (!b || b['type'] !== 'tool_result') continue;
+      out.push({
+        type: 'tool_end',
+        toolCallId: asString(b['tool_use_id']) ?? asString(b['id']) ?? 'tool',
+        ok: b['is_error'] !== true,
+        output: b['content'],
+      });
+    }
+    return out;
+  }
+
   if (type === 'content_block_delta') {
     const delta = asRecord(obj['delta']);
     if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
@@ -368,6 +447,15 @@ function parseStreamJsonCommon(
   if (type === 'result') {
     const usage = extractUsage(obj['usage']);
     if (usage) out.push(usage);
+    if (obj['is_error'] === true || asString(obj['subtype']) === 'error') {
+      const errMsg =
+        asString(obj['result']) ??
+        asString(obj['error']) ??
+        asString(obj['message']) ??
+        'Harness returned an error';
+      out.push({ type: 'error', message: errMsg });
+      return out;
+    }
     const resultText = asString(obj['result']);
     if (resultText && !state.accumulatedText) {
       out.push({ type: 'text_delta', text: resultText });
@@ -403,7 +491,7 @@ function parseStreamJsonCommon(
   return out;
 }
 
-function parseCodexJsonLine(
+export function parseCodexJsonLine(
   obj: Record<string, unknown>,
   state: StreamParseState,
 ): HarnessStreamEvent[] {
@@ -415,6 +503,24 @@ function parseCodexJsonLine(
     if (threadId) {
       state.externalSessionId = threadId;
       out.push({ type: 'turn_started', externalSessionId: threadId });
+    }
+    return out;
+  }
+
+  if (type === 'turn.started') {
+    return out;
+  }
+
+  if (type === 'item.started') {
+    const item = asRecord(obj['item']);
+    const itemType = asString(item?.['type']);
+    if (itemType === 'command_execution') {
+      out.push({
+        type: 'tool_start',
+        toolCallId: asString(item?.['id']) ?? 'cmd',
+        toolName: 'command_execution',
+        input: item?.['command'],
+      });
     }
     return out;
   }
@@ -440,6 +546,14 @@ function parseCodexJsonLine(
         ok: item?.['exit_code'] === 0,
         output: item?.['aggregated_output'],
       });
+    } else if (itemType === 'error') {
+      const severity = asString(item?.['severity'])?.toLowerCase();
+      if (severity !== 'warning') {
+        const msg = asString(item?.['message']) ?? 'Codex item error';
+        if (!state.emittedError || state.lastErrorMessage !== msg) {
+          out.push({ type: 'error', message: msg });
+        }
+      }
     }
     return out;
   }
@@ -458,17 +572,25 @@ function parseCodexJsonLine(
   }
 
   if (type === 'error' || type === 'turn.failed') {
-    out.push({
-      type: 'error',
-      message: asString(obj['message']) ?? 'Codex turn failed',
-    });
+    const errObj = asRecord(obj['error']);
+    const message =
+      asString(errObj?.['message']) ??
+      asString(obj['message']) ??
+      'Codex turn failed';
+    if (!state.emittedError || state.lastErrorMessage !== message) {
+      out.push({
+        type: 'error',
+        message,
+        ...(asString(errObj?.['code']) ? { code: asString(errObj?.['code'])! } : {}),
+      });
+    }
     return out;
   }
 
   return parseStreamJsonCommon(obj, state);
 }
 
-function parseAgyJsonLine(
+export function parseAgyJsonLine(
   obj: Record<string, unknown>,
   state: StreamParseState,
 ): HarnessStreamEvent[] {
@@ -505,6 +627,29 @@ function parseAgyJsonLine(
       out.push({ type: 'text_delta', text: textDelta });
     }
 
+    const toolName = asString(update['tool_name']);
+    if (toolName) {
+      const toolCallId =
+        asString(update['tool_call_id']) ??
+        `step_${String(update['step_index'] ?? '0')}`;
+      const stepState = asString(update['state'])?.toUpperCase();
+      if (stepState === 'DONE' || stepState === 'ERROR') {
+        out.push({
+          type: 'tool_end',
+          toolCallId,
+          ok: stepState === 'DONE',
+          output: update['tool_output'] ?? update['output'],
+        });
+      } else {
+        out.push({
+          type: 'tool_start',
+          toolCallId,
+          toolName,
+          input: update['tool_input'] ?? update['input'],
+        });
+      }
+    }
+
     return out;
   }
 
@@ -522,10 +667,13 @@ function parseAgyJsonLine(
 
     const status = asString(res['status']);
     if (status && status.toUpperCase() !== 'SUCCESS') {
-      out.push({
-        type: 'error',
-        message: asString(res['error']) ?? `agy returned status ${status}`,
-      });
+      const errMsg = asString(res['error']) ?? `agy returned status ${status}`;
+      if (!state.emittedError || state.lastErrorMessage !== errMsg) {
+        out.push({
+          type: 'error',
+          message: errMsg,
+        });
+      }
       return out;
     }
 
@@ -547,12 +695,149 @@ function parseAgyJsonLine(
   return parseStreamJsonCommon(obj, state);
 }
 
+export function parseDshJsonLine(
+  obj: Record<string, unknown>,
+  state: StreamParseState,
+): HarnessStreamEvent[] {
+  const out: HarnessStreamEvent[] = [];
+  const type = asString(obj['type']) ?? '';
+
+  const sessionCandidate = asString(obj['sessionId']) ?? asString(obj['session_id']);
+  if (sessionCandidate) {
+    state.externalSessionId = sessionCandidate;
+  }
+
+  if (type === 'session') {
+    if (sessionCandidate) {
+      out.push({ type: 'turn_started', externalSessionId: sessionCandidate });
+    }
+    return out;
+  }
+
+  if (type === 'status') {
+    const phase = asString(obj['phase']);
+    if (phase === 'step_end') {
+      const usage = extractUsage(obj['usage']);
+      if (usage) out.push(usage);
+    } else if (phase === 'turn_end') {
+      const reason = asRecord(obj['reason']);
+      if (asString(reason?.['kind']) === 'error') {
+        const errObj = asRecord(reason?.['error']);
+        const msg =
+          asString(errObj?.['message']) ??
+          asString(reason?.['message']) ??
+          'dsh turn failed';
+        if (!state.emittedError || state.lastErrorMessage !== msg) {
+          out.push({
+            type: 'error',
+            message: msg,
+            ...(asString(errObj?.['code']) ? { code: asString(errObj?.['code'])! } : {}),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  if (type === 'text') {
+    const text = asString(obj['text']) ?? asString(obj['delta']);
+    if (text) {
+      out.push({ type: 'text_delta', text });
+    }
+    return out;
+  }
+
+  if (type === 'thinking' || type === 'reasoning') {
+    const text =
+      asString(obj['text']) ?? asString(obj['thinking']) ?? asString(obj['delta']);
+    if (text) {
+      out.push({ type: 'reasoning_delta', text });
+    }
+    return out;
+  }
+
+  if (type === 'tool_call' || type === 'tool_start' || type === 'tool_use') {
+    out.push({
+      type: 'tool_start',
+      toolCallId: asString(obj['toolCallId']) ?? asString(obj['id']) ?? 'tool',
+      toolName: asString(obj['toolName']) ?? asString(obj['name']) ?? 'tool',
+      input: obj['input'] ?? obj['arguments'],
+    });
+    return out;
+  }
+
+  if (type === 'tool_result' || type === 'tool_end') {
+    out.push({
+      type: 'tool_end',
+      toolCallId: asString(obj['toolCallId']) ?? asString(obj['id']) ?? 'tool',
+      ok: obj['ok'] !== false && obj['isError'] !== true && obj['is_error'] !== true,
+      output: obj['output'] ?? obj['result'],
+    });
+    return out;
+  }
+
+  if (type === 'final') {
+    const reason = asRecord(obj['reason']);
+    if (asString(reason?.['kind']) === 'error') {
+      const errObj = asRecord(reason?.['error']);
+      const msg =
+        asString(errObj?.['message']) ??
+        asString(reason?.['message']) ??
+        'dsh turn failed';
+      if (!state.emittedError || state.lastErrorMessage !== msg) {
+        out.push({
+          type: 'error',
+          message: msg,
+          ...(asString(errObj?.['code']) ? { code: asString(errObj?.['code'])! } : {}),
+        });
+      }
+      return out;
+    }
+
+    const finalText = asString(obj['text']);
+    if (finalText && !state.accumulatedText) {
+      out.push({ type: 'text_delta', text: finalText });
+    }
+    out.push({
+      type: 'turn_completed',
+      finalText: finalText ?? state.accumulatedText,
+      ...(state.externalSessionId
+        ? { externalSessionId: state.externalSessionId }
+        : {}),
+    });
+    return out;
+  }
+
+  if (type === 'error') {
+    const errObj = asRecord(obj['error']);
+    const msg =
+      asString(errObj?.['message']) ?? asString(obj['message']) ?? 'dsh error';
+    if (!state.emittedError || state.lastErrorMessage !== msg) {
+      out.push({
+        type: 'error',
+        message: msg,
+        ...(asString(errObj?.['code']) ? { code: asString(errObj?.['code'])! } : {}),
+      });
+    }
+    return out;
+  }
+
+  return parseStreamJsonCommon(obj, state);
+}
+
 function extractUsage(raw: unknown): HarnessStreamEvent | null {
   const u = asRecord(raw);
   if (!u) return null;
-  const inputTokens = asNumber(u['input_tokens']) ?? asNumber(u['prompt_tokens']);
+  const inputTokens =
+    asNumber(u['input_tokens']) ??
+    asNumber(u['prompt_tokens']) ??
+    asNumber(u['inputTokens']) ??
+    asNumber(u['promptTokens']);
   const outputTokens =
-    asNumber(u['output_tokens']) ?? asNumber(u['completion_tokens']);
+    asNumber(u['output_tokens']) ??
+    asNumber(u['completion_tokens']) ??
+    asNumber(u['outputTokens']) ??
+    asNumber(u['completionTokens']);
   if (inputTokens === null && outputTokens === null) return null;
   return {
     type: 'usage',
@@ -562,13 +847,242 @@ function extractUsage(raw: unknown): HarnessStreamEvent | null {
       asNumber(u['cache_read_input_tokens']) ??
       asNumber(u['cache_read_tokens']) ??
       asNumber(u['cached_input_tokens']) ??
+      asNumber(u['cacheReadTokens']) ??
+      asNumber(u['cacheReadInputTokens']) ??
       0,
     cacheWriteTokens:
       asNumber(u['cache_creation_input_tokens']) ??
+      asNumber(u['cache_write_input_tokens']) ??
       asNumber(u['cache_write_tokens']) ??
+      asNumber(u['cacheWriteTokens']) ??
       0,
-    estimatedCostUsd: asNumber(u['total_cost_usd']) ?? 0,
+    estimatedCostUsd:
+      asNumber(u['total_cost_usd']) ?? asNumber(u['totalCostUsd']) ?? 0,
   };
+}
+
+/**
+ * Determines whether `--effort` should be forwarded to `agy`.
+ * `agy` rejects `--effort` when `--model` already embeds an effort suffix
+ * (e.g. `example-model-high`) or targets a fixed-effort model that does not
+ * advertise effort variants.
+ */
+export function shouldPassAgyEffort(
+  modelId: string | null | undefined,
+  thinkingLevel: ThinkingLevel | undefined,
+  knownModels: readonly HarnessModelDescriptor[] = [],
+): boolean {
+  if (!thinkingLevel || thinkingLevel === 'off') {
+    return false;
+  }
+  const normalized = modelId?.trim() ?? '';
+  if (!normalized || normalized === 'default') {
+    return true;
+  }
+  if (AGY_EFFORT_SUFFIX_RE.test(normalized)) {
+    return false;
+  }
+  const matched = knownModels.find((m) => m.id === normalized);
+  if (matched) {
+    if (
+      matched.supportsThinking === false ||
+      matched.tags?.includes('effort-embedded') ||
+      matched.tags?.includes('fixed-effort')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function buildAgyArgs(
+  input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel' | 'externalSessionId'>,
+  prompt: string,
+  knownModels: readonly HarnessModelDescriptor[] = [],
+): string[] {
+  const args = [
+    '--output-format',
+    'stream-json',
+    '--dangerously-skip-permissions',
+  ];
+  const modelId = input.modelId?.trim();
+  if (modelId && modelId !== 'default') {
+    args.push('--model', modelId);
+  }
+  if (shouldPassAgyEffort(modelId, input.thinkingLevel, knownModels)) {
+    args.push('--effort', input.thinkingLevel);
+  }
+  if (input.externalSessionId) {
+    args.push('--resume', input.externalSessionId);
+  }
+  args.push('-p', prompt);
+  return args;
+}
+
+export function buildCodexArgs(
+  input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel' | 'externalSessionId' | 'cwd'>,
+  prompt: string,
+): string[] {
+  const isResume = Boolean(input.externalSessionId?.trim());
+  const args = isResume
+    ? [
+        'exec',
+        'resume',
+        '--json',
+        '--dangerously-bypass-approvals-and-sandbox',
+        '--skip-git-repo-check',
+      ]
+    : [
+        'exec',
+        '--json',
+        '--dangerously-bypass-approvals-and-sandbox',
+        '--skip-git-repo-check',
+        '-C',
+        input.cwd,
+      ];
+
+  const modelId = input.modelId?.trim();
+  if (modelId && modelId !== 'default') {
+    args.push('--model', modelId);
+  }
+  if (input.thinkingLevel && input.thinkingLevel !== 'off') {
+    args.push('-c', `model_reasoning_effort=${input.thinkingLevel}`);
+  }
+  if (isResume && input.externalSessionId) {
+    args.push(input.externalSessionId.trim());
+  }
+  args.push('--', prompt);
+  return args;
+}
+
+export function buildClaudeArgs(
+  input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel' | 'externalSessionId'>,
+  prompt: string,
+): string[] {
+  const args = [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--dangerously-skip-permissions',
+  ];
+  const modelId = input.modelId?.trim();
+  if (modelId && modelId !== 'default') {
+    args.push('--model', modelId);
+  }
+  if (input.thinkingLevel && input.thinkingLevel !== 'off') {
+    args.push('--effort', input.thinkingLevel);
+  }
+  if (input.externalSessionId) {
+    args.push('--resume', input.externalSessionId);
+  }
+  args.push('--', prompt);
+  return args;
+}
+
+export interface DshModelSelection {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
+
+function resolveDshReasoningEffort(
+  requested: ThinkingLevel | undefined,
+  modelDesc: HarnessModelDescriptor | undefined,
+): string | undefined {
+  if (!requested || requested === 'off') return undefined;
+  if (modelDesc?.supportsThinking === false) return undefined;
+
+  const supported = modelDesc?.supportedThinkingLevels;
+  if (!supported || supported.length === 0) {
+    return requested;
+  }
+  if (supported.includes(requested)) {
+    return requested;
+  }
+
+  const fallbacks: Record<Exclude<ThinkingLevel, 'off'>, string[]> = {
+    low: ['minimal', 'medium', 'high'],
+    medium: ['high', 'low', 'xhigh', 'max', 'minimal'],
+    high: ['xhigh', 'max', 'medium', 'low'],
+  };
+  for (const candidate of fallbacks[requested]) {
+    if (supported.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a dsh `agent-default-model` overlay from either `provider/model`
+ * or a bare model ID discovered via `dsh --profile headless --dump-config`.
+ * Returns `null` when provider information is unavailable so dsh falls back to
+ * its configured profile default without failing plugin schema validation.
+ */
+export function resolveDshModelSelection(
+  input: Pick<HarnessRunInput, 'modelId' | 'thinkingLevel'>,
+  knownModels: readonly HarnessModelDescriptor[] = [],
+): DshModelSelection | null {
+  const rawModel = input.modelId?.trim() ?? '';
+  if (!rawModel || rawModel === 'default') {
+    return null;
+  }
+
+  let provider: string | undefined;
+  let model = rawModel;
+  const slashIdx = rawModel.indexOf('/');
+  if (slashIdx > 0 && slashIdx < rawModel.length - 1) {
+    provider = rawModel.slice(0, slashIdx).trim();
+    model = rawModel.slice(slashIdx + 1).trim();
+  }
+
+  const matched =
+    knownModels.find((m) => m.id === model && (!provider || m.provider === provider)) ??
+    knownModels.find((m) => m.id === rawModel);
+
+  const resolvedProvider =
+    provider ?? matched?.provider ?? knownModels.find((m) => m.provider)?.provider;
+  if (!resolvedProvider || !model) {
+    return null;
+  }
+
+  const reasoningEffort = resolveDshReasoningEffort(input.thinkingLevel, matched);
+  return {
+    provider: resolvedProvider,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+export function buildDshPatchYaml(selection: DshModelSelection): string {
+  const lines = [
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${JSON.stringify(selection.provider)}`,
+    `    model: ${JSON.stringify(selection.model)}`,
+  ];
+  if (selection.reasoningEffort) {
+    lines.push(`    reasoningEffort: ${JSON.stringify(selection.reasoningEffort)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function buildDshArgs(
+  input: Pick<HarnessRunInput, 'externalSessionId'>,
+  prompt: string,
+  options?: { patchPath?: string },
+): string[] {
+  const args = ['--profile', 'headless'];
+  if (options?.patchPath) {
+    args.push('--patch', options.patchPath);
+  }
+  args.push('--json', '--approval-policy', 'never');
+  if (input.externalSessionId) {
+    args.push('--session-id', input.externalSessionId);
+  }
+  args.push('--', prompt);
+  return args;
 }
 
 export function createAgyAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
@@ -576,24 +1090,7 @@ export function createAgyAdapter(scanOptions?: HarnessScanOptions): HarnessAdapt
     id: 'agy',
     displayName: 'agy CLI',
     scanOptions,
-    buildArgs: (input, prompt) => {
-      const args = [
-        '--output-format',
-        'stream-json',
-        '--dangerously-skip-permissions',
-      ];
-      if (input.modelId && input.modelId !== 'default') {
-        args.push('--model', input.modelId);
-      }
-      if (input.thinkingLevel && input.thinkingLevel !== 'off') {
-        args.push('--effort', input.thinkingLevel);
-      }
-      if (input.externalSessionId) {
-        args.push('--resume', input.externalSessionId);
-      }
-      args.push('-p', prompt);
-      return args;
-    },
+    buildArgs: (input, prompt, desc) => buildAgyArgs(input, prompt, desc.models),
     parseJsonLine: parseAgyJsonLine,
   });
 }
@@ -603,21 +1100,7 @@ export function createCodexAdapter(scanOptions?: HarnessScanOptions): HarnessAda
     id: 'codex',
     displayName: 'Codex CLI',
     scanOptions,
-    buildArgs: (input, prompt) => {
-      const args = [
-        'exec',
-        '--json',
-        '--dangerously-bypass-approvals-and-sandbox',
-        '--skip-git-repo-check',
-        '-C',
-        input.cwd,
-      ];
-      if (input.modelId && input.modelId !== 'default') {
-        args.push('--model', input.modelId);
-      }
-      args.push(prompt);
-      return args;
-    },
+    buildArgs: (input, prompt) => buildCodexArgs(input, prompt),
     parseJsonLine: parseCodexJsonLine,
   });
 }
@@ -627,24 +1110,8 @@ export function createClaudeAdapter(scanOptions?: HarnessScanOptions): HarnessAd
     id: 'claude',
     displayName: 'Claude Code CLI',
     scanOptions,
-    buildArgs: (input, prompt) => {
-      const args = [
-        '-p',
-        '--output-format',
-        'stream-json',
-        '--verbose',
-        '--dangerously-skip-permissions',
-      ];
-      if (input.modelId && input.modelId !== 'default') {
-        args.push('--model', input.modelId);
-      }
-      if (input.externalSessionId) {
-        args.push('--resume', input.externalSessionId);
-      }
-      args.push(prompt);
-      return args;
-    },
-    parseJsonLine: parseStreamJsonCommon,
+    buildArgs: (input, prompt) => buildClaudeArgs(input, prompt),
+    parseJsonLine: parseClaudeJsonLine,
   });
 }
 
@@ -653,15 +1120,24 @@ export function createDshAdapter(scanOptions?: HarnessScanOptions): HarnessAdapt
     id: 'dsh',
     displayName: 'dsh CLI',
     scanOptions,
-    buildArgs: (input, prompt) => {
-      const args = ['--profile', 'headless', '--json'];
-      if (input.externalSessionId) {
-        args.push('--session-id', input.externalSessionId);
+    prepareInvocation: async (input, prompt, desc) => {
+      const selection = resolveDshModelSelection(input, desc.models);
+      if (!selection) {
+        return { args: buildDshArgs(input, prompt) };
       }
-      args.push(prompt);
-      return args;
+      const patchPath = path.join(
+        os.tmpdir(),
+        `tina-dsh-patch-${crypto.randomUUID()}.yml`,
+      );
+      await fs.writeFile(patchPath, buildDshPatchYaml(selection), 'utf8');
+      return {
+        args: buildDshArgs(input, prompt, { patchPath }),
+        cleanup: async () => {
+          await fs.rm(patchPath, { force: true });
+        },
+      };
     },
-    parseJsonLine: parseStreamJsonCommon,
+    parseJsonLine: parseDshJsonLine,
   });
 }
 
@@ -967,4 +1443,9 @@ function asString(value: unknown): string | null {
 
 function asNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function stripAnsi(input: string): string {
+  // eslint-disable-next-line no-control-regex
+  return input.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '').trim();
 }

@@ -21,9 +21,13 @@ export interface HarnessModelDescriptor {
   id: string;
   harnessId: HarnessId;
   displayName: string;
+  /** Optional provider identifier (used by multi-provider harnesses such as dsh). */
+  provider?: string;
   contextWindow?: number;
   supportsThinking: boolean;
   defaultThinkingLevel?: ThinkingLevel;
+  /** Optional list of reasoning effort levels explicitly supported by this model. */
+  supportedThinkingLevels?: string[];
   tags?: string[];
 }
 
@@ -185,8 +189,11 @@ export function formatCrossEngineHandoffPrompt(
     sections.push(gitLines.join('\n'));
   }
 
-  if (context.recentTurns.length > 0) {
-    const turnLines = context.recentTurns.map(
+  const conversationalTurns = context.recentTurns.filter(
+    (turn) => turn.role === 'user' || turn.role === 'assistant',
+  );
+  if (conversationalTurns.length > 0) {
+    const turnLines = conversationalTurns.map(
       (turn) => `- [${turn.turnId}][${turn.role}] ${turn.content}`,
     );
     sections.push(`## Active Conversation History\n${turnLines.join('\n')}`);

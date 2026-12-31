@@ -140,7 +140,8 @@ export interface TinaStoreValue {
   // Transcripts & Streaming
   turnsBySessionId: Record<string, TranscriptTurnSummary[]>;
   streamingBySessionId: Record<string, StreamingBuffer>;
-  loadSessionHistory: (sessionId: string) => Promise<void>;
+  itemErrorsByItemId: Record<string, string>;
+  loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
 
   // Preview Split Pane (multi-tab)
   previewTabs: PreviewTab[];
@@ -353,6 +354,44 @@ function previewTabKey(target: PreviewTarget): string {
   }
 }
 
+export function resolvePreferredHarnessAndModel(
+  harnesses: readonly HarnessDescriptor[],
+  preferredHarnessId?: HarnessId | null,
+  preferredModelId?: string | null,
+): { harnessId: HarnessId; modelId: string } {
+  const available = harnesses.filter((h) => h.available);
+  const preferredAvailable = preferredHarnessId
+    ? available.find((h) => h.id === preferredHarnessId)
+    : undefined;
+
+  let chosenHarness: HarnessDescriptor | undefined;
+  if (preferredAvailable) {
+    chosenHarness = preferredAvailable;
+  } else if (available.length > 0) {
+    chosenHarness = available.find((h) => h.id !== 'mock') ?? available[0];
+  } else if (preferredHarnessId) {
+    chosenHarness = harnesses.find((h) => h.id === preferredHarnessId);
+  }
+
+  const harnessId: HarnessId = chosenHarness?.id ?? preferredHarnessId ?? 'mock';
+  const models = chosenHarness?.models ?? [];
+  const trimmedModel = preferredModelId?.trim() ?? '';
+
+  if (
+    trimmedModel &&
+    trimmedModel !== 'default' &&
+    (models.length === 0 || models.some((m) => m.id === trimmedModel))
+  ) {
+    return { harnessId, modelId: trimmedModel };
+  }
+
+  if (models.length > 0) {
+    return { harnessId, modelId: models[0]!.id };
+  }
+
+  return { harnessId, modelId: trimmedModel || 'default' };
+}
+
 export interface TinaStoreProviderProps {
   client?: TinaDaemonClientLike;
   children: ReactNode;
@@ -412,6 +451,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const [streamingBySessionId, setStreamingBySessionId] = useState<
     Record<string, StreamingBuffer>
   >({});
+  const [itemErrorsByItemId, setItemErrorsByItemId] = useState<Record<string, string>>({});
 
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
   const [activePreviewTabId, setActivePreviewTabId] = useState<string | null>(null);
@@ -455,15 +495,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   }, [theme, accent]);
 
   const loadSessionHistory = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string): Promise<TranscriptTurnSummary[]> => {
       try {
         const res = await client.call('sessions.history', { sessionId });
+        const turns = res.activeTurns ?? [];
         setTurnsBySessionId((prev) => ({
           ...prev,
-          [sessionId]: res.activeTurns,
+          [sessionId]: turns,
         }));
+        return turns;
       } catch {
         // Session may have just been created or deleted.
+        return [];
       }
     },
     [client],
@@ -523,6 +566,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       setHarnesses(harnessesRes.harnesses);
 
       let nextSessions = sessionsRes.sessions;
+      const tinaBot = botsRes.bots.find((b) => b.id === TINA_SYSTEM_BOT_ID);
       // Ensure Tina always has a primary workspace chat session ready on first boot.
       const hasMainSession = nextSessions.some(
         (s) =>
@@ -531,19 +575,62 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           s.status !== 'archived',
       );
       if (!hasMainSession) {
-        const availableHarness =
-          harnessesRes.harnesses.find((h) => h.available)?.id ?? 'mock';
-        const defaultModel =
-          harnessesRes.harnesses.find((h) => h.id === availableHarness)?.models[0]?.id ??
-          'default';
+        const resolved = resolvePreferredHarnessAndModel(
+          harnessesRes.harnesses,
+          tinaBot?.defaultHarnessId,
+          tinaBot?.defaultModelId,
+        );
         const created = await client.call('sessions.create', {
           botId: TINA_SYSTEM_BOT_ID,
           kind: 'bot_main',
           title: 'Tina · Main',
-          harnessId: availableHarness,
-          modelId: defaultModel,
+          harnessId: resolved.harnessId,
+          modelId: resolved.modelId,
         });
         nextSessions = [created.session, ...nextSessions];
+      }
+
+      const preferredMain =
+        nextSessions.find(
+          (s) =>
+            s.botId === TINA_SYSTEM_BOT_ID &&
+            s.kind !== 'item_primary' &&
+            s.status !== 'archived',
+        ) ??
+        nextSessions.find((s) => s.status !== 'archived') ??
+        nextSessions[0];
+
+      if (preferredMain && harnessesRes.harnesses.length > 0) {
+        const resolved = resolvePreferredHarnessAndModel(
+          harnessesRes.harnesses,
+          preferredMain.harnessId,
+          preferredMain.modelId,
+        );
+        if (
+          resolved.harnessId !== preferredMain.harnessId ||
+          resolved.modelId !== preferredMain.modelId
+        ) {
+          try {
+            const updatedRes = await client.call('sessions.update', {
+              sessionId: preferredMain.id,
+              harnessId: resolved.harnessId,
+              modelId: resolved.modelId,
+            });
+            if (updatedRes?.session) {
+              nextSessions = nextSessions.map((s) =>
+                s.id === updatedRes.session.id ? updatedRes.session : s,
+              );
+            } else {
+              nextSessions = nextSessions.map((s) =>
+                s.id === preferredMain.id
+                  ? { ...s, harnessId: resolved.harnessId, modelId: resolved.modelId }
+                  : s,
+              );
+            }
+          } catch {
+            // Non-fatal if sessions.update is unavailable on an older daemon or mock.
+          }
+        }
       }
 
       setSessions(nextSessions);
@@ -551,16 +638,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         if (curr && nextSessions.some((s) => s.id === curr && s.status !== 'archived')) {
           return curr;
         }
-        const preferred =
-          nextSessions.find(
-            (s) =>
-              s.botId === TINA_SYSTEM_BOT_ID &&
-              s.kind !== 'item_primary' &&
-              s.status !== 'archived',
-          ) ??
-          nextSessions.find((s) => s.status !== 'archived') ??
-          nextSessions[0];
-        return preferred?.id ?? null;
+        return preferredMain?.id ?? null;
       });
 
       await refreshUsageAndAutomation();
@@ -696,6 +774,53 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             void refreshUsageAndAutomation();
             break;
 
+          case 'session.error': {
+            const errorTurn: TranscriptTurnSummary = {
+              turnId: ev.turnId ? `err_${ev.turnId}` : `err_${Date.now()}`,
+              role: 'system',
+              level: 'error',
+              content: ev.message,
+              timestamp: envelope.timestamp,
+            };
+            setStreamingBySessionId((prev) => {
+              const copy = { ...prev };
+              delete copy[ev.sessionId];
+              return copy;
+            });
+            setSessions((prev) =>
+              prev.map((s) => (s.id === ev.sessionId ? { ...s, status: 'idle' } : s)),
+            );
+            const ensureErrorPresent = (list: TranscriptTurnSummary[]) => {
+              const last = list[list.length - 1];
+              if (
+                last &&
+                last.role === 'system' &&
+                last.level === 'error' &&
+                last.content === ev.message
+              ) {
+                return list;
+              }
+              return [...list, errorTurn];
+            };
+            setTurnsBySessionId((prev) => ({
+              ...prev,
+              [ev.sessionId]: ensureErrorPresent(prev[ev.sessionId] ?? []),
+            }));
+            void loadSessionHistory(ev.sessionId).then((reloaded) => {
+              const hasPersisted = reloaded.some(
+                (t) =>
+                  t.role === 'system' && t.level === 'error' && t.content === ev.message,
+              );
+              if (!hasPersisted) {
+                setTurnsBySessionId((prev) => ({
+                  ...prev,
+                  [ev.sessionId]: ensureErrorPresent(prev[ev.sessionId] ?? reloaded),
+                }));
+              }
+            });
+            break;
+          }
+
           case 'session.model_switched':
           case 'session.harness_switched':
             setSessions((prev) =>
@@ -792,6 +917,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             break;
 
           case 'worker.status':
+            if (
+              ev.status === 'failed' ||
+              ev.status === 'completed' ||
+              ev.status === 'cancelled'
+            ) {
+              setStreamingBySessionId((prev) => {
+                if (!prev[ev.sessionId]) return prev;
+                const copy = { ...prev };
+                delete copy[ev.sessionId];
+                return copy;
+              });
+            }
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === ev.sessionId
@@ -906,18 +1043,17 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const createSession = useCallback(
     async (botId: string, title?: string): Promise<Session> => {
       const bot = bots.find((b) => b.id === botId);
-      const fallbackHarness =
-        bot?.defaultHarnessId ?? harnesses.find((h) => h.available)?.id ?? 'mock';
-      const fallbackModel =
-        bot?.defaultModelId ??
-        harnesses.find((h) => h.id === fallbackHarness)?.models[0]?.id ??
-        'default';
+      const resolved = resolvePreferredHarnessAndModel(
+        harnesses,
+        bot?.defaultHarnessId,
+        bot?.defaultModelId,
+      );
       const res = await client.call('sessions.create', {
         botId,
         kind: 'bot_main',
         title: title ?? `${bot?.name ?? 'Bot'} · New session`,
-        harnessId: fallbackHarness,
-        modelId: fallbackModel,
+        harnessId: resolved.harnessId,
+        modelId: resolved.modelId,
       });
       setSessions((prev) => [res.session, ...prev]);
       setActiveSessionId(res.session.id);
@@ -996,14 +1132,48 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           await loadSessionHistory(res.syncedSessionId);
         }
       } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : 'Failed to send message';
+        setStreamingBySessionId((prev) => {
+          if (!prev[params.sessionId]) return prev;
+          const copy = { ...prev };
+          delete copy[params.sessionId];
+          return copy;
+        });
         setSessions((prev) =>
           prev.map((s) => (s.id === params.sessionId ? { ...s, status: 'idle' } : s)),
         );
-        await loadSessionHistory(params.sessionId);
-        notify(
-          err instanceof Error ? err.message : 'Failed to send message',
-          'error',
+        const reloaded = await loadSessionHistory(params.sessionId);
+        const hasPersistedError = reloaded.some(
+          (t) => t.role === 'system' && t.level === 'error' && t.content === errorMsg,
         );
+        if (!hasPersistedError) {
+          setTurnsBySessionId((prev) => {
+            const current = prev[params.sessionId] ?? [];
+            const last = current[current.length - 1];
+            if (
+              last &&
+              last.role === 'system' &&
+              last.level === 'error' &&
+              last.content === errorMsg
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [params.sessionId]: [
+                ...current,
+                {
+                  turnId: `err_${Date.now()}`,
+                  role: 'system',
+                  level: 'error',
+                  content: errorMsg,
+                  timestamp: new Date().toISOString(),
+                },
+              ],
+            };
+          });
+        }
+        notify(errorMsg, 'error');
       }
     },
     [client, loadSessionHistory, notify],
@@ -1014,22 +1184,45 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       const existing = sessions.find(
         (s) => s.itemId === itemId && s.kind === 'item_primary',
       );
-      const fallbackHarness =
-        existing?.harnessId ??
-        harnesses.find((h) => h.available)?.id ??
-        'mock';
-      const fallbackModel =
-        existing?.modelId ??
-        harnesses.find((h) => h.id === fallbackHarness)?.models[0]?.id ??
-        'default';
+      const resolved = resolvePreferredHarnessAndModel(
+        harnesses,
+        existing?.harnessId,
+        existing?.modelId,
+      );
+
+      setItemErrorsByItemId((prev) => {
+        if (!prev[itemId]) return prev;
+        const copy = { ...prev };
+        delete copy[itemId];
+        return copy;
+      });
+
+      if (existing) {
+        const optimisticId = `pending_item_${Date.now()}`;
+        setTurnsBySessionId((prev) => ({
+          ...prev,
+          [existing.id]: [
+            ...(prev[existing.id] ?? []),
+            {
+              turnId: optimisticId,
+              role: 'user',
+              content: prompt,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+        setSessions((prev) =>
+          prev.map((s) => (s.id === existing.id ? { ...s, status: 'streaming' } : s)),
+        );
+      }
 
       try {
         const res = await client.call('sessions.dispatch', {
           botId: TINA_SYSTEM_BOT_ID,
           itemId,
           prompt,
-          harnessId: fallbackHarness,
-          modelId: fallbackModel,
+          harnessId: resolved.harnessId,
+          modelId: resolved.modelId,
         });
         setSessions((prev) => {
           const exists = prev.some((s) => s.id === res.session.id);
@@ -1039,10 +1232,59 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         });
         await loadSessionHistory(res.session.id);
       } catch (err) {
-        notify(
-          err instanceof Error ? err.message : 'Failed to send Item message',
-          'error',
-        );
+        const errorMsg =
+          err instanceof Error ? err.message : 'Failed to send Item message';
+        let targetSessionId = existing?.id ?? null;
+
+        if (!targetSessionId) {
+          try {
+            const listRes = await client.call('sessions.list');
+            setSessions(listRes.sessions);
+            const discovered = listRes.sessions.find(
+              (s) => s.itemId === itemId && s.kind === 'item_primary',
+            );
+            targetSessionId = discovered?.id ?? null;
+          } catch {
+            // Fall back to item-scoped error banner below.
+          }
+        }
+
+        if (targetSessionId) {
+          setStreamingBySessionId((prev) => {
+            if (!prev[targetSessionId!]) return prev;
+            const copy = { ...prev };
+            delete copy[targetSessionId!];
+            return copy;
+          });
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetSessionId ? { ...s, status: 'idle' } : s,
+            ),
+          );
+          const reloaded = await loadSessionHistory(targetSessionId);
+          const hasPersistedError = reloaded.some(
+            (t) => t.role === 'system' && t.level === 'error' && t.content === errorMsg,
+          );
+          if (!hasPersistedError) {
+            setTurnsBySessionId((prev) => ({
+              ...prev,
+              [targetSessionId!]: [
+                ...(prev[targetSessionId!] ?? []),
+                {
+                  turnId: `err_${Date.now()}`,
+                  role: 'system',
+                  level: 'error',
+                  content: errorMsg,
+                  timestamp: new Date().toISOString(),
+                },
+              ],
+            }));
+          }
+        } else {
+          setItemErrorsByItemId((prev) => ({ ...prev, [itemId]: errorMsg }));
+        }
+
+        notify(errorMsg, 'error');
       }
     },
     [client, harnesses, loadSessionHistory, notify, sessions],
@@ -1560,6 +1802,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     setCommandPaletteOpen,
     turnsBySessionId,
     streamingBySessionId,
+    itemErrorsByItemId,
     loadSessionHistory,
     previewTabs,
     activePreviewTabId,

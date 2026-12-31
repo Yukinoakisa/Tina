@@ -15,6 +15,13 @@ const execFileAsync = promisify(execFile);
 export const MACOS_DSH_APP_BINARY =
   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh';
 
+/**
+ * Effort suffixes embedded directly in agy model IDs (e.g. `example-model-high`).
+ * Passing `--effort` alongside a model ID carrying one of these suffixes causes agy
+ * to reject the invocation with a conflicting model/effort error.
+ */
+export const AGY_EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
 export interface HarnessScanOptions {
   searchPaths?: string[];
   env?: NodeJS.ProcessEnv;
@@ -23,6 +30,8 @@ export interface HarnessScanOptions {
   fallbackBinaryPaths?: Partial<Record<HarnessId, string[]>>;
   /** Optional platform override for deterministic unit testing. */
   platform?: NodeJS.Platform;
+  /** Optional Codex home directory override for read-only model cache discovery in tests. */
+  codexHome?: string;
 }
 
 interface BuiltinHarnessSpec {
@@ -266,7 +275,8 @@ export async function probeAgyModels(
 
 export function parseAgyModelsOutput(raw: string): HarnessModelDescriptor[] {
   const cleaned = stripAnsiAndCr(raw);
-  const models: HarnessModelDescriptor[] = [];
+  const parsedEntries: Array<{ id: string; displayName: string }> = [];
+  const baseIdsWithEffortVariants = new Set<string>();
 
   for (const line of cleaned.split('\n')) {
     const trimmed = line.trim();
@@ -279,16 +289,50 @@ export function parseAgyModelsOutput(raw: string): HarnessModelDescriptor[] {
     const displayName = match[2]?.trim();
     if (!id || !displayName) continue;
 
-    models.push({
+    parsedEntries.push({ id, displayName });
+    if (AGY_EFFORT_SUFFIX_RE.test(id)) {
+      baseIdsWithEffortVariants.add(id.replace(AGY_EFFORT_SUFFIX_RE, ''));
+    }
+  }
+
+  return parsedEntries.map(({ id, displayName }) => {
+    const suffixMatch = AGY_EFFORT_SUFFIX_RE.exec(id);
+    if (suffixMatch?.[1]) {
+      const suffix = suffixMatch[1].toLowerCase();
+      const defaultThinkingLevel =
+        suffix === 'low' || suffix === 'minimal'
+          ? 'low'
+          : suffix === 'medium'
+            ? 'medium'
+            : 'high';
+      return {
+        id,
+        harnessId: 'agy',
+        displayName,
+        supportsThinking: true,
+        defaultThinkingLevel,
+        tags: ['effort-embedded'],
+      };
+    }
+
+    if (baseIdsWithEffortVariants.has(id)) {
+      return {
+        id,
+        harnessId: 'agy',
+        displayName,
+        supportsThinking: true,
+        defaultThinkingLevel: 'medium',
+      };
+    }
+
+    return {
       id,
       harnessId: 'agy',
       displayName,
-      supportsThinking: true,
-      defaultThinkingLevel: 'medium',
-    });
-  }
-
-  return models;
+      supportsThinking: false,
+      tags: ['fixed-effort'],
+    };
+  });
 }
 
 export async function probeDshModels(
@@ -313,33 +357,57 @@ export async function probeDshModels(
 
 /**
  * Parses read-only YAML output from `dsh --profile headless --dump-config`
- * to extract declared provider models and default agent model without touching
- * any user configuration files.
+ * to extract declared provider models, provider keys, supported reasoning efforts,
+ * and default agent model without touching any user configuration files.
  */
 export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] {
   const cleaned = stripAnsiAndCr(raw);
   const lines = cleaned.split('\n');
 
   const discovered = new Map<string, HarnessModelDescriptor>();
+  let inProvidersIndent: number | null = null;
+  let currentProviderIndent: number | null = null;
+  let currentProvider: string | null = null;
   let inModelsIndent: number | null = null;
   let itemIndent: number | null = null;
+  let inReasoningEffortsIndent: number | null = null;
   let current: {
     id?: string;
     name?: string;
+    provider?: string;
     contextWindow?: number;
     supportsThinking?: boolean;
+    reasoningEfforts?: string[];
   } | null = null;
 
   const flushCurrent = (): void => {
-    if (!current?.id) return;
+    if (!current?.id) {
+      current = null;
+      return;
+    }
     if (!discovered.has(current.id)) {
+      const efforts =
+        current.reasoningEfforts && current.reasoningEfforts.length > 0
+          ? [...current.reasoningEfforts]
+          : undefined;
+      const defaultThinkingLevel = efforts
+        ? efforts.includes('medium')
+          ? 'medium'
+          : efforts.includes('high')
+            ? 'high'
+            : efforts.includes('low')
+              ? 'low'
+              : 'medium'
+        : 'medium';
       discovered.set(current.id, {
         id: current.id,
         harnessId: 'dsh',
         displayName: current.name ? `${current.name} (${current.id})` : current.id,
+        ...(current.provider ? { provider: current.provider } : {}),
         ...(current.contextWindow ? { contextWindow: current.contextWindow } : {}),
         supportsThinking: current.supportsThinking ?? true,
-        defaultThinkingLevel: 'medium',
+        defaultThinkingLevel,
+        ...(efforts ? { supportedThinkingLevels: efforts } : {}),
       });
     }
     current = null;
@@ -347,6 +415,7 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
 
   let inDefaultModelSection = false;
   let defaultModelId: string | null = null;
+  let defaultProvider: string | null = null;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -357,6 +426,10 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
       flushCurrent();
       inModelsIndent = null;
       itemIndent = null;
+      inReasoningEffortsIndent = null;
+      inProvidersIndent = null;
+      currentProviderIndent = null;
+      currentProvider = null;
       inDefaultModelSection = true;
       continue;
     }
@@ -369,6 +442,35 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
         if (modelMatch?.[1]) {
           defaultModelId = modelMatch[1];
         }
+        const providerMatch = /^provider:\s*['"]?([a-zA-Z0-9._:/-]+)['"]?$/.exec(trimmed);
+        if (providerMatch?.[1]) {
+          defaultProvider = providerMatch[1];
+        }
+      }
+    }
+
+    if (inProvidersIndent !== null && indent <= inProvidersIndent) {
+      flushCurrent();
+      inModelsIndent = null;
+      itemIndent = null;
+      inReasoningEffortsIndent = null;
+      inProvidersIndent = null;
+      currentProviderIndent = null;
+      currentProvider = null;
+    }
+
+    if (inReasoningEffortsIndent !== null) {
+      if (indent <= inReasoningEffortsIndent) {
+        inReasoningEffortsIndent = null;
+      } else if (current) {
+        const effortMatch = /^([a-zA-Z0-9_-]+):\s*['"]?([a-zA-Z0-9_-]+)['"]?$/.exec(trimmed);
+        if (effortMatch?.[1]) {
+          current.reasoningEfforts ??= [];
+          if (!current.reasoningEfforts.includes(effortMatch[1])) {
+            current.reasoningEfforts.push(effortMatch[1]);
+          }
+        }
+        continue;
       }
     }
 
@@ -380,12 +482,43 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
       } else if (trimmed.startsWith('- ') && (itemIndent === null || indent === itemIndent)) {
         flushCurrent();
         itemIndent = indent;
-        current = {};
+        current = {
+          ...(currentProvider ? { provider: currentProvider } : {}),
+        };
         const rest = trimmed.slice(2).trim();
         applyDshModelField(rest, current);
         continue;
       } else if (current) {
+        if (/^reasoningEfforts:\s*$/.test(trimmed)) {
+          inReasoningEffortsIndent = indent;
+          continue;
+        }
         applyDshModelField(trimmed, current);
+        continue;
+      }
+    }
+
+    if (/^providers:\s*$/.test(trimmed)) {
+      inProvidersIndent = indent;
+      currentProviderIndent = null;
+      currentProvider = null;
+      continue;
+    }
+
+    if (inProvidersIndent !== null && indent > inProvidersIndent) {
+      if (/^models:\s*$/.test(trimmed)) {
+        inModelsIndent = indent;
+        itemIndent = null;
+        current = null;
+        continue;
+      }
+      const providerKeyMatch = /^([a-zA-Z0-9._-]+):\s*$/.exec(trimmed);
+      if (
+        providerKeyMatch?.[1] &&
+        (currentProviderIndent === null || indent <= currentProviderIndent)
+      ) {
+        currentProviderIndent = indent;
+        currentProvider = providerKeyMatch[1];
         continue;
       }
     }
@@ -399,17 +532,121 @@ export function parseDshDumpConfigModels(raw: string): HarnessModelDescriptor[] 
 
   flushCurrent();
 
-  if (defaultModelId && !discovered.has(defaultModelId)) {
-    discovered.set(defaultModelId, {
-      id: defaultModelId,
-      harnessId: 'dsh',
-      displayName: defaultModelId,
-      supportsThinking: true,
-      defaultThinkingLevel: 'medium',
-    });
+  if (defaultModelId) {
+    const existing = discovered.get(defaultModelId);
+    if (existing) {
+      if (!existing.provider && defaultProvider) {
+        existing.provider = defaultProvider;
+      }
+      // Keep the configured default model first in the returned list.
+      discovered.delete(defaultModelId);
+      return [existing, ...Array.from(discovered.values())];
+    }
+    return [
+      {
+        id: defaultModelId,
+        harnessId: 'dsh',
+        displayName: defaultModelId,
+        ...(defaultProvider ? { provider: defaultProvider } : {}),
+        supportsThinking: true,
+        defaultThinkingLevel: 'medium',
+      },
+      ...Array.from(discovered.values()),
+    ];
   }
 
   return Array.from(discovered.values());
+}
+
+export async function probeCodexModels(
+  options?: { env?: NodeJS.ProcessEnv; codexHome?: string },
+): Promise<HarnessModelDescriptor[]> {
+  try {
+    const env = options?.env ?? process.env;
+    const home = env['HOME'] ?? os.homedir();
+    const codexHome = options?.codexHome ?? env['CODEX_HOME'] ?? path.join(home, '.codex');
+    const cachePath = path.join(codexHome, 'models_cache.json');
+    const raw = await fs.readFile(cachePath, 'utf8');
+    return parseCodexModelsCache(raw);
+  } catch {
+    return [];
+  }
+}
+
+export function parseCodexModelsCache(raw: string): HarnessModelDescriptor[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return [];
+    }
+    const modelsRaw = (parsed as Record<string, unknown>)['models'];
+    if (!Array.isArray(modelsRaw)) {
+      return [];
+    }
+
+    const models: HarnessModelDescriptor[] = [];
+    const seen = new Set<string>();
+    for (const item of modelsRaw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const visibility = typeof rec['visibility'] === 'string' ? rec['visibility'] : 'list';
+      if (visibility === 'hide') continue;
+
+      const slug = typeof rec['slug'] === 'string' ? rec['slug'].trim() : '';
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+
+      const displayName =
+        typeof rec['display_name'] === 'string' && rec['display_name'].trim().length > 0
+          ? rec['display_name'].trim()
+          : slug;
+      const contextWindow =
+        typeof rec['context_window'] === 'number' &&
+        Number.isFinite(rec['context_window']) &&
+        rec['context_window'] > 0
+          ? rec['context_window']
+          : undefined;
+
+      const rawLevels = Array.isArray(rec['supported_reasoning_levels'])
+        ? rec['supported_reasoning_levels']
+        : [];
+      const supportedThinkingLevels: string[] = [];
+      for (const lvl of rawLevels) {
+        if (typeof lvl === 'string' && lvl.trim()) {
+          supportedThinkingLevels.push(lvl.trim());
+        } else if (lvl && typeof lvl === 'object' && !Array.isArray(lvl)) {
+          const effort = (lvl as Record<string, unknown>)['effort'];
+          if (typeof effort === 'string' && effort.trim()) {
+            supportedThinkingLevels.push(effort.trim());
+          }
+        }
+      }
+
+      const rawDefault =
+        typeof rec['default_reasoning_level'] === 'string'
+          ? rec['default_reasoning_level'].toLowerCase()
+          : 'medium';
+      const defaultThinkingLevel =
+        rawDefault === 'low' || rawDefault === 'minimal'
+          ? 'low'
+          : rawDefault === 'high' || rawDefault === 'xhigh' || rawDefault === 'max'
+            ? 'high'
+            : 'medium';
+
+      models.push({
+        id: slug,
+        harnessId: 'codex',
+        displayName,
+        ...(contextWindow ? { contextWindow } : {}),
+        supportsThinking: supportedThinkingLevels.length > 0 || rawLevels.length === 0,
+        defaultThinkingLevel,
+        ...(supportedThinkingLevels.length > 0 ? { supportedThinkingLevels } : {}),
+      });
+    }
+    return models;
+  } catch {
+    return [];
+  }
 }
 
 function applyDshModelField(
@@ -506,6 +743,14 @@ export async function scanSingleHarness(
     const discovered = await probeDshModels(binaryPath, {
       env: options?.env,
       timeoutMs: options?.probeTimeoutMs,
+    });
+    if (discovered.length > 0) {
+      models = discovered;
+    }
+  } else if (spec.id === 'codex' && (options?.codexHome || !options?.searchPaths)) {
+    const discovered = await probeCodexModels({
+      env: options?.env,
+      codexHome: options?.codexHome,
     });
     if (discovered.length > 0) {
       models = discovered;
