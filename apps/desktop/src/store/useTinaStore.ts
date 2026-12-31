@@ -755,6 +755,16 @@ export interface TinaStoreValue {
     action: FilterRuleAction;
     targetBotId?: string | null;
   }) => Promise<void>;
+  updateFilterRule: (params: {
+    filterRuleId: string;
+    name?: string;
+    matchPattern?: string | null;
+    senderAllowlistJson?: string | null;
+    chatAllowlistJson?: string | null;
+    action?: FilterRuleAction;
+    targetBotId?: string | null;
+    enabled?: boolean;
+  }) => Promise<void>;
   deleteFilterRule: (filterRuleId: string) => Promise<void>;
   simulateIngressMessage: (params: {
     channelId: string;
@@ -3235,6 +3245,16 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [client],
   );
 
+  const updateFilterRule = useCallback(
+    async (params: Parameters<TinaStoreValue['updateFilterRule']>[0]) => {
+      const res = await client.call('filterRules.update', params);
+      setFilterRules((prev) =>
+        prev.map((r) => (r.id === res.filterRule.id ? res.filterRule : r)),
+      );
+    },
+    [client],
+  );
+
   const deleteFilterRule = useCallback(
     async (filterRuleId: string) => {
       await client.call('filterRules.delete', { filterRuleId });
@@ -3418,6 +3438,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     toggleChannel,
     deleteChannel,
     createFilterRule,
+    updateFilterRule,
     deleteFilterRule,
     simulateIngressMessage,
   };

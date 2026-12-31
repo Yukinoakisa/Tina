@@ -434,8 +434,8 @@ export class TinaDaemon {
         const synced = cronEngine.syncJob(updated.id) ?? updated;
         return { job: synced };
       })
-      .register('cronJobs.delete', (params) => {
-        cronEngine.removeJob(params.cronJobId);
+      .register('cronJobs.delete', async (params) => {
+        await cronEngine.removeJob(params.cronJobId);
         return { deleted: store.deleteCronJob(params.cronJobId) };
       })
       .register('cronJobs.trigger', (params) =>

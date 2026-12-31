@@ -576,9 +576,14 @@ export interface InboundMessage {
   metadata?: Record<string, unknown> | null;
 }
 
+export type IngressForcedAction = 'create_item' | 'route_bot';
+
 export interface CoalescedInboundMessage extends InboundMessage {
   mergedCount: number;
   mergedMessageIds: string[];
+  forcedAction?: IngressForcedAction | null;
+  targetBotId?: string | null;
+  matchedRuleId?: string | null;
 }
 
 export type TriageDecision = 'IGNORE' | 'UPDATE_ITEM' | 'NEW_ITEM';
@@ -587,6 +592,8 @@ export interface IngressPrefilterOutcome {
   action: 'blocked' | 'deduped' | 'queued' | 'passed';
   reason: string;
   matchedRuleId?: string | null;
+  forcedAction?: IngressForcedAction | null;
+  targetBotId?: string | null;
 }
 
 export interface TriageResult {
@@ -597,6 +604,8 @@ export interface TriageResult {
   reason: string;
   itemId: string | null;
   sessionId: string | null;
+  targetBotId?: string | null;
+  matchedRuleId?: string | null;
   replyDraft: string | null;
   processedAt: IsoTimestamp;
 }

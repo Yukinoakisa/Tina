@@ -91,6 +91,7 @@ export function SettingsModal() {
     toggleChannel,
     deleteChannel,
     createFilterRule,
+    updateFilterRule,
     deleteFilterRule,
     simulateIngressMessage,
     refreshUsageAndAutomation,
@@ -140,10 +141,12 @@ export function SettingsModal() {
   const [blockedKeywords, setBlockedKeywords] = useState('');
 
   // Filter rule form state
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleChannelId, setRuleChannelId] = useState('');
   const [ruleName, setRuleName] = useState('');
   const [rulePattern, setRulePattern] = useState('');
   const [ruleAction, setRuleAction] = useState<FilterRuleAction>('drop');
+  const [ruleTargetBotId, setRuleTargetBotId] = useState<string>(TINA_SYSTEM_BOT_ID);
 
   // Simulator state
   const [simChannelId, setSimChannelId] = useState('');
@@ -396,17 +399,52 @@ export function SettingsModal() {
     resetChannelForm();
   };
 
+  const resetFilterRuleForm = () => {
+    setEditingRuleId(null);
+    setRuleName('');
+    setRulePattern('');
+    setRuleAction('drop');
+    setRuleTargetBotId(bots.find((b) => !b.isSystem)?.id ?? TINA_SYSTEM_BOT_ID);
+  };
+
+  const handleEditFilterRule = (rule: (typeof filterRules)[number]) => {
+    setEditingRuleId(rule.id);
+    setRuleChannelId(rule.channelId);
+    setRuleName(rule.name);
+    setRulePattern(rule.matchPattern ?? '');
+    setRuleAction(rule.action);
+    setRuleTargetBotId(
+      rule.targetBotId ?? bots.find((b) => !b.isSystem)?.id ?? TINA_SYSTEM_BOT_ID,
+    );
+  };
+
   const handleAddFilterRule = async () => {
     if (!ruleChannelId || !ruleName.trim()) return;
+    const resolvedTargetBotId =
+      ruleAction === 'route_bot'
+        ? ruleTargetBotId || bots[0]?.id || TINA_SYSTEM_BOT_ID
+        : null;
+
+    if (editingRuleId) {
+      await updateFilterRule({
+        filterRuleId: editingRuleId,
+        name: ruleName.trim(),
+        matchPattern: rulePattern.trim() || null,
+        action: ruleAction,
+        targetBotId: resolvedTargetBotId,
+      });
+      resetFilterRuleForm();
+      return;
+    }
+
     await createFilterRule({
       channelId: ruleChannelId,
       name: ruleName.trim(),
       matchPattern: rulePattern.trim() || undefined,
       action: ruleAction,
-      targetBotId: TINA_SYSTEM_BOT_ID,
+      targetBotId: resolvedTargetBotId,
     });
-    setRuleName('');
-    setRulePattern('');
+    resetFilterRuleForm();
   };
 
   const handleSimulateIngress = async () => {
@@ -1174,10 +1212,22 @@ export function SettingsModal() {
                           className="min-w-[110px] flex-1 rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 font-mono text-[12px] text-ink focus:outline-none"
                         />
                         <select
+                          aria-label="Filter rule action"
                           value={ruleAction}
-                          onChange={(e) =>
-                            setRuleAction(e.target.value as FilterRuleAction)
-                          }
+                          onChange={(e) => {
+                            const nextAction = e.target.value as FilterRuleAction;
+                            setRuleAction(nextAction);
+                            if (
+                              nextAction === 'route_bot' &&
+                              (!ruleTargetBotId || !bots.some((b) => b.id === ruleTargetBotId))
+                            ) {
+                              setRuleTargetBotId(
+                                bots.find((b) => !b.isSystem)?.id ??
+                                  bots[0]?.id ??
+                                  TINA_SYSTEM_BOT_ID,
+                              );
+                            }
+                          }}
                           className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
                         >
                           <option value="drop">Drop (block)</option>
@@ -1185,37 +1235,79 @@ export function SettingsModal() {
                           <option value="route_bot">Route to Bot</option>
                           <option value="create_item">Create Item</option>
                         </select>
+                        {ruleAction === 'route_bot' && (
+                          <select
+                            aria-label="Target bot"
+                            data-testid="filter-rule-target-bot-select"
+                            value={ruleTargetBotId}
+                            onChange={(e) => setRuleTargetBotId(e.target.value)}
+                            className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink"
+                          >
+                            {bots.map((bot) => (
+                              <option key={bot.id} value={bot.id}>
+                                {bot.name}
+                                {bot.isSystem ? ' (Lead)' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleAddFilterRule()}
                           className="rounded-sm bg-[var(--action-primary-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--action-primary-fg)]"
                         >
-                          Add rule
+                          {editingRuleId ? 'Save rule' : 'Add rule'}
                         </button>
-                      </div>
-
-                      {filterRules.map((rule) => (
-                        <div
-                          key={rule.id}
-                          className="flex items-center justify-between rounded-sm bg-surface px-3 py-2 text-[12px] shadow-[var(--shadow-card)]"
-                        >
-                          <span className="truncate text-ink">
-                            {rule.name}{' '}
-                            <span className="font-mono text-ink-muted">
-                              ({rule.action}
-                              {rule.matchPattern ? `: ${rule.matchPattern}` : ''})
-                            </span>
-                          </span>
+                        {editingRuleId && (
                           <button
                             type="button"
-                            onClick={() => void deleteFilterRule(rule.id)}
-                            aria-label={`Delete rule ${rule.name}`}
-                            className="text-ink-muted hover:text-danger"
+                            onClick={resetFilterRuleForm}
+                            className="rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1 text-[12px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
                           >
-                            <Trash2 size={13} strokeWidth={1.5} />
+                            Cancel
                           </button>
-                        </div>
-                      ))}
+                        )}
+                      </div>
+
+                      {filterRules.map((rule) => {
+                        const targetBotName =
+                          rule.action === 'route_bot' && rule.targetBotId
+                            ? bots.find((b) => b.id === rule.targetBotId)?.name ?? rule.targetBotId
+                            : null;
+                        return (
+                          <div
+                            key={rule.id}
+                            className="flex items-center justify-between gap-2 rounded-sm bg-surface px-3 py-2 text-[12px] shadow-[var(--shadow-card)]"
+                          >
+                            <span className="truncate text-ink">
+                              {rule.name}{' '}
+                              <span className="font-mono text-ink-muted">
+                                ({rule.action}
+                                {targetBotName ? ` -> ${targetBotName}` : ''}
+                                {rule.matchPattern ? `: ${rule.matchPattern}` : ''})
+                              </span>
+                            </span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleEditFilterRule(rule)}
+                                aria-label={`Edit rule ${rule.name}`}
+                                className="text-[11.5px] text-ink-muted hover:text-ink"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void deleteFilterRule(rule.id)}
+                                aria-label={`Delete rule ${rule.name}`}
+                                className="text-ink-muted hover:text-danger"
+                              >
+                                <Trash2 size={13} strokeWidth={1.5} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </section>
                   )}
 

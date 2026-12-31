@@ -290,21 +290,44 @@ export interface CronEngineDeps {
   now?: () => Date;
 }
 
+interface ActiveCronRun {
+  cronJobId: string;
+  controller: AbortController;
+  sessionId: string | null;
+  cancelled: boolean;
+  completionPromise: Promise<void>;
+}
+
 /**
  * Resident lightweight Cron scheduler embedded inside Tina Daemon.
  * - Loads enabled jobs on start, arms precise timezone-aware timers.
  * - Supports manual one-click trigger (`cronJobs.trigger`) and persisted run metadata.
- * - Cleans up all timers cleanly on daemon shutdown.
+ * - Tracks active runs so deleting or stopping a job aborts running sessions cleanly
+ *   without throwing `NOT_FOUND` or emitting `UnhandledPromiseRejection`.
  */
 export class CronEngine {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly runningJobs = new Set<string>();
+  private readonly runningJobs = new Map<string, ActiveCronRun>();
   private started = false;
 
   constructor(private readonly deps: CronEngineDeps) {}
 
   private currentNow(): Date {
     return this.deps.now ? this.deps.now() : new Date();
+  }
+
+  private logStructuredError(event: string, cronJobId: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        component: 'cron-engine',
+        event,
+        cronJobId,
+        error: message,
+        timestamp: new Date().toISOString(),
+      })}\n`,
+    );
   }
 
   start(): void {
@@ -324,10 +347,18 @@ export class CronEngine {
       clearTimeout(timer);
     }
     this.timers.clear();
+    for (const active of this.runningJobs.values()) {
+      active.cancelled = true;
+      active.controller.abort();
+    }
   }
 
   getActiveTimerCount(): number {
     return this.timers.size;
+  }
+
+  isJobRunning(cronJobId: string): boolean {
+    return this.runningJobs.has(cronJobId);
   }
 
   /**
@@ -365,8 +396,28 @@ export class CronEngine {
     return updated;
   }
 
-  removeJob(cronJobId: string): void {
+  /**
+   * Cancels the scheduled timer for a Cron job and atomically aborts any active
+   * execution/child process belonging to it before returning.
+   */
+  async removeJob(cronJobId: string): Promise<void> {
     this.clearJobTimer(cronJobId);
+    const active = this.runningJobs.get(cronJobId);
+    if (!active) return;
+
+    active.cancelled = true;
+    active.controller.abort();
+
+    if (active.sessionId) {
+      await this.deps.controlPlane
+        .stopSession(active.sessionId, 'cron_job_deleted', {
+          cancelKind: 'system',
+          waitForCompletion: true,
+        })
+        .catch(() => undefined);
+    }
+
+    await active.completionPromise.catch(() => undefined);
   }
 
   private clearJobTimer(cronJobId: string): void {
@@ -400,18 +451,24 @@ export class CronEngine {
     const clampedDelay = Math.min(delayMs, MAX_TIMER_CHUNK_MS);
 
     const timer = setTimeout(() => {
-      this.timers.delete(job.id);
-      if (!this.started) return;
+      try {
+        this.timers.delete(job.id);
+        if (!this.started) return;
 
-      const latest = this.deps.store.getCronJob(job.id);
-      if (!latest || !latest.enabled) return;
+        const latest = this.deps.store.getCronJob(job.id);
+        if (!latest || !latest.enabled) return;
 
-      if (delayMs > MAX_TIMER_CHUNK_MS) {
-        this.scheduleJob(latest);
-        return;
+        if (delayMs > MAX_TIMER_CHUNK_MS) {
+          this.scheduleJob(latest);
+          return;
+        }
+
+        void this.triggerJob(job.id, { manual: false }).catch((err: unknown) => {
+          this.logStructuredError('scheduled_trigger_failed', job.id, err);
+        });
+      } catch (err: unknown) {
+        this.logStructuredError('timer_callback_failed', job.id, err);
       }
-
-      void this.triggerJob(job.id, { manual: false });
     }, clampedDelay);
 
     timer.unref?.();
@@ -421,6 +478,7 @@ export class CronEngine {
   /**
    * Executes a Cron job immediately (either from its scheduled timer or manual `cronJobs.trigger`).
    * Persists `lastRunAt`, `lastStatus`, `lastError`, `lastSessionId`, and `nextRunAt`.
+   * If the job is deleted while running, aborts cleanly and skips DB write-back without throwing NOT_FOUND.
    */
   async triggerJob(
     cronJobId: string,
@@ -440,7 +498,19 @@ export class CronEngine {
 
     const manual = options?.manual ?? true;
     const triggeredAt = this.currentNow().toISOString();
-    this.runningJobs.add(cronJobId);
+    const controller = new AbortController();
+    let resolveCompletion!: () => void;
+    const completionPromise = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    const activeRun: ActiveCronRun = {
+      cronJobId,
+      controller,
+      sessionId: existing.lastSessionId ?? null,
+      cancelled: false,
+      completionPromise,
+    };
+    this.runningJobs.set(cronJobId, activeRun);
 
     const runningJob = this.deps.store.updateCronJob({
       cronJobId: existing.id,
@@ -464,37 +534,69 @@ export class CronEngine {
     let status: 'succeeded' | 'failed' = 'succeeded';
 
     try {
-      let session = sessionId ? this.deps.store.getSession(sessionId) : null;
-      if (!session || session.status === 'archived') {
-        const bot = this.deps.store.getBot(existing.botId);
-        const preferredHarness =
-          bot?.defaultHarnessId && this.deps.controlPlane.hasHarness(bot.defaultHarnessId)
-            ? bot.defaultHarnessId
-            : this.deps.controlPlane.resolveDefaultHarnessId();
-        session = await this.deps.controlPlane.createSession({
-          botId: existing.botId,
-          projectId: existing.projectId,
-          kind: 'direct',
-          title: `Cron · ${existing.name}`,
-          harnessId: preferredHarness,
-          modelId: bot?.defaultModelId ?? 'default',
-        });
-      }
-      sessionId = session.id;
+      if (activeRun.cancelled || controller.signal.aborted) {
+        status = 'failed';
+        errorMessage = 'Cron job cancelled';
+      } else {
+        let session = sessionId ? this.deps.store.getSession(sessionId) : null;
+        if (!session || session.status === 'archived') {
+          const bot = this.deps.store.getBot(existing.botId);
+          const preferredHarness =
+            bot?.defaultHarnessId && this.deps.controlPlane.hasHarness(bot.defaultHarnessId)
+              ? bot.defaultHarnessId
+              : this.deps.controlPlane.resolveDefaultHarnessId();
+          session = await this.deps.controlPlane.createSession({
+            botId: existing.botId,
+            projectId: existing.projectId,
+            kind: 'direct',
+            title: `Cron · ${existing.name}`,
+            harnessId: preferredHarness,
+            modelId: bot?.defaultModelId ?? 'default',
+          });
+        }
+        sessionId = session.id;
+        activeRun.sessionId = session.id;
 
-      const sendRes = await this.deps.controlPlane.sendMessage({
-        sessionId: session.id,
-        prompt: existing.promptTemplate,
-      });
-      outputText = sendRes.turn?.text ?? null;
+        if (activeRun.cancelled || controller.signal.aborted) {
+          status = 'failed';
+          errorMessage = 'Cron job cancelled';
+        } else {
+          const sendRes = await this.deps.controlPlane.sendMessage({
+            sessionId: session.id,
+            prompt: existing.promptTemplate,
+          });
+          outputText = sendRes.turn?.text ?? null;
+          if (sendRes.turn?.aborted && (activeRun.cancelled || controller.signal.aborted)) {
+            status = 'failed';
+            errorMessage = 'Cron job cancelled';
+          }
+        }
+      }
     } catch (err) {
       status = 'failed';
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      this.runningJobs.delete(cronJobId);
+      if (this.runningJobs.get(cronJobId) === activeRun) {
+        this.runningJobs.delete(cronJobId);
+      }
+      resolveCompletion();
     }
 
-    const latestBeforeFinish = this.deps.store.getCronJob(existing.id) ?? existing;
+    // Re-check persistence before writing back: if the Cron job was deleted while running,
+    // finish silently without throwing NOT_FOUND or re-arming a timer.
+    const latestBeforeFinish = this.deps.store.getCronJob(existing.id);
+    if (!latestBeforeFinish || activeRun.cancelled) {
+      return {
+        job: latestBeforeFinish ?? runningJob,
+        sessionId,
+        status: 'failed',
+        outputText,
+        errorMessage: errorMessage ?? 'Cron job deleted while running',
+        triggeredAt,
+        nextRunAt: null,
+      };
+    }
+
     const nextRunAt = latestBeforeFinish.enabled
       ? this.safeNextRunIso(latestBeforeFinish.scheduleExpr, latestBeforeFinish.timezone)
       : null;

@@ -5,6 +5,7 @@ import type {
   InboundMessage,
   IngressAggregateStats,
   IngressChannelStats,
+  IngressForcedAction,
   IngressPrefilterOutcome,
   TriageDecision,
 } from '@tina/core';
@@ -69,6 +70,9 @@ interface PendingDebounceBucket {
   key: string;
   channelId: string;
   messages: InboundMessage[];
+  forcedAction: IngressForcedAction | null;
+  targetBotId: string | null;
+  matchedRuleId: string | null;
   timer: ReturnType<typeof setTimeout>;
   waiters: Array<{
     resolve: (msg: CoalescedInboundMessage) => void;
@@ -188,11 +192,35 @@ export class PrefilterDebounceEngine {
       }
     }
 
-    // 3. `@me` (`mentionsBot`) force-allow rule
+    const matchedPositiveRule = enabledRules.find(
+      (rule) => rule.action !== 'drop' && matchesFilterRule(rule, message),
+    );
+    const positiveDirective =
+      matchedPositiveRule &&
+      (matchedPositiveRule.action === 'create_item' ||
+        matchedPositiveRule.action === 'route_bot')
+        ? {
+            forcedAction: matchedPositiveRule.action as IngressForcedAction,
+            targetBotId: matchedPositiveRule.targetBotId ?? null,
+            matchedRuleId: matchedPositiveRule.id,
+          }
+        : null;
+
+    // 3. `@me` (`mentionsBot`) force-allow rule (still honoring explicit create_item / route_bot rules)
     if (message.mentionsBot && cfg.allowMentionsBot) {
+      if (positiveDirective) {
+        return {
+          action: 'passed',
+          reason: `Bot mentioned (@me) and matched rule "${matchedPositiveRule!.name}" (${positiveDirective.forcedAction})`,
+          matchedRuleId: positiveDirective.matchedRuleId,
+          forcedAction: positiveDirective.forcedAction,
+          targetBotId: positiveDirective.targetBotId,
+        };
+      }
       return {
         action: 'passed',
         reason: 'Bot mentioned (@me) force-allow',
+        ...(matchedPositiveRule ? { matchedRuleId: matchedPositiveRule.id } : {}),
       };
     }
 
@@ -235,14 +263,18 @@ export class PrefilterDebounceEngine {
     }
 
     // 7. Priority-ordered positive DB `filter_rules`
-    for (const rule of enabledRules) {
-      if (rule.action !== 'drop' && matchesFilterRule(rule, message)) {
-        return {
-          action: 'passed',
-          reason: `Allowed by filter rule "${rule.name}" (${rule.action})`,
-          matchedRuleId: rule.id,
-        };
-      }
+    if (matchedPositiveRule) {
+      return {
+        action: 'passed',
+        reason: `Allowed by filter rule "${matchedPositiveRule.name}" (${matchedPositiveRule.action})`,
+        matchedRuleId: matchedPositiveRule.id,
+        ...(positiveDirective
+          ? {
+              forcedAction: positiveDirective.forcedAction,
+              targetBotId: positiveDirective.targetBotId,
+            }
+          : {}),
+      };
     }
 
     return {
@@ -283,6 +315,13 @@ export class PrefilterDebounceEngine {
         ...input.message,
         mergedCount: 1,
         mergedMessageIds: [input.message.messageId],
+        ...(prefilter.forcedAction ? { forcedAction: prefilter.forcedAction } : {}),
+        ...(prefilter.targetBotId !== undefined
+          ? { targetBotId: prefilter.targetBotId }
+          : {}),
+        ...(prefilter.matchedRuleId !== undefined
+          ? { matchedRuleId: prefilter.matchedRuleId }
+          : {}),
       };
       return {
         outcome: prefilter,
@@ -298,6 +337,13 @@ export class PrefilterDebounceEngine {
     if (existing) {
       clearTimeout(existing.timer);
       existing.messages.push(input.message);
+      if (prefilter.forcedAction && !existing.forcedAction) {
+        existing.forcedAction = prefilter.forcedAction;
+        existing.targetBotId = prefilter.targetBotId ?? null;
+        existing.matchedRuleId = prefilter.matchedRuleId ?? existing.matchedRuleId;
+      } else if (prefilter.matchedRuleId && !existing.matchedRuleId) {
+        existing.matchedRuleId = prefilter.matchedRuleId;
+      }
       stats.merged += 1;
       existing.timer = setTimeout(() => {
         void this.flushBucket(bucketKey, dispatchCallback);
@@ -307,7 +353,13 @@ export class PrefilterDebounceEngine {
         outcome: {
           action: 'queued',
           reason: `Coalesced into debounce window (${existing.messages.length} messages)`,
-          matchedRuleId: prefilter.matchedRuleId,
+          matchedRuleId: prefilter.matchedRuleId ?? existing.matchedRuleId,
+          ...(prefilter.forcedAction ?? existing.forcedAction
+            ? { forcedAction: prefilter.forcedAction ?? existing.forcedAction }
+            : {}),
+          ...(prefilter.targetBotId ?? existing.targetBotId
+            ? { targetBotId: prefilter.targetBotId ?? existing.targetBotId }
+            : {}),
         },
         immediateCoalesced: null,
       };
@@ -322,6 +374,9 @@ export class PrefilterDebounceEngine {
       key: bucketKey,
       channelId: input.channel.id,
       messages: [input.message],
+      forcedAction: prefilter.forcedAction ?? null,
+      targetBotId: prefilter.targetBotId ?? null,
+      matchedRuleId: prefilter.matchedRuleId ?? null,
       timer,
       waiters: [],
     });
@@ -331,6 +386,10 @@ export class PrefilterDebounceEngine {
         action: 'queued',
         reason: `Buffered in ${debounceMs}ms debounce window`,
         matchedRuleId: prefilter.matchedRuleId,
+        ...(prefilter.forcedAction ? { forcedAction: prefilter.forcedAction } : {}),
+        ...(prefilter.targetBotId !== undefined
+          ? { targetBotId: prefilter.targetBotId }
+          : {}),
       },
       immediateCoalesced: null,
     };
@@ -354,6 +413,9 @@ export class PrefilterDebounceEngine {
       receivedAt: last.receivedAt,
       mergedCount: bucket.messages.length,
       mergedMessageIds: bucket.messages.map((m) => m.messageId),
+      ...(bucket.forcedAction ? { forcedAction: bucket.forcedAction } : {}),
+      ...(bucket.targetBotId !== null ? { targetBotId: bucket.targetBotId } : {}),
+      ...(bucket.matchedRuleId !== null ? { matchedRuleId: bucket.matchedRuleId } : {}),
     };
 
     const stats = this.ensureStats(bucket.channelId);

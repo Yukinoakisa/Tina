@@ -281,9 +281,64 @@ export class TriageRouter {
       (i) => i.status === 'needs_you' || i.status === 'in_progress' || i.status === 'waiting',
     );
 
-    const classifier = this.deps.classifier ?? deterministicTriageClassify;
-    const classification = await classifier(message, activeItems);
     const processedAt = new Date().toISOString();
+    const forcedAction = message.forcedAction ?? null;
+    const matchedRuleId = message.matchedRuleId ?? null;
+
+    let classification: TriageClassification;
+    let resolvedBotId = TINA_SYSTEM_BOT_ID;
+    let resolvedBotName = 'Tina';
+    let routeFallbackUsed = false;
+
+    if (forcedAction === 'create_item') {
+      classification = {
+        decision: 'NEW_ITEM',
+        reason: matchedRuleId
+          ? `Forced NEW_ITEM by filter rule ${matchedRuleId}`
+          : 'Forced NEW_ITEM by filter rule (create_item)',
+        suggestedTitle: deriveItemTitle(message.text, message.conversationName),
+      };
+    } else if (forcedAction === 'route_bot') {
+      const requestedBot = message.targetBotId
+        ? this.deps.store.getBot(message.targetBotId)
+        : null;
+      if (requestedBot) {
+        resolvedBotId = requestedBot.id;
+        resolvedBotName = requestedBot.name;
+      } else {
+        routeFallbackUsed = Boolean(message.targetBotId);
+        const fallbackTina = this.deps.store.getBot(TINA_SYSTEM_BOT_ID);
+        resolvedBotId = fallbackTina?.id ?? TINA_SYSTEM_BOT_ID;
+        resolvedBotName = fallbackTina?.name ?? 'Tina';
+      }
+
+      // Honor explicit `#item_<id>` update if present; otherwise create a new Item routed to the target Bot.
+      const explicitMatch = /#(item_[a-zA-Z0-9_-]+)/.exec(message.text);
+      const matchedExplicit = explicitMatch?.[1]
+        ? activeItems.find((i) => i.id === explicitMatch[1])
+        : undefined;
+
+      if (matchedExplicit) {
+        classification = {
+          decision: 'UPDATE_ITEM',
+          matchedItemId: matchedExplicit.id,
+          reason: routeFallbackUsed
+            ? `Filter rule route_bot target "${message.targetBotId}" missing; fell back to ${resolvedBotName}`
+            : `Routed to bot "${resolvedBotName}" by filter rule${matchedRuleId ? ` ${matchedRuleId}` : ''}`,
+        };
+      } else {
+        classification = {
+          decision: 'NEW_ITEM',
+          suggestedTitle: deriveItemTitle(message.text, message.conversationName),
+          reason: routeFallbackUsed
+            ? `Filter rule route_bot target "${message.targetBotId}" missing; fell back to ${resolvedBotName}`
+            : `Routed to bot "${resolvedBotName}" by filter rule${matchedRuleId ? ` ${matchedRuleId}` : ''}`,
+        };
+      }
+    } else {
+      const classifier = this.deps.classifier ?? deterministicTriageClassify;
+      classification = await classifier(message, activeItems);
+    }
 
     if (classification.decision === 'IGNORE') {
       const result: TriageResult = {
@@ -294,6 +349,8 @@ export class TriageRouter {
         reason: classification.reason,
         itemId: null,
         sessionId: null,
+        targetBotId: null,
+        matchedRuleId,
         replyDraft: null,
         processedAt,
       };
@@ -309,6 +366,16 @@ export class TriageRouter {
       targetItem = this.deps.store.getItem(classification.matchedItemId);
       if (!targetItem) {
         decision = 'NEW_ITEM';
+      } else if (forcedAction === 'route_bot' && targetItem.assigneeBotId !== resolvedBotId) {
+        targetItem = this.deps.store.updateItem({
+          itemId: targetItem.id,
+          expectedVersion: targetItem.version,
+          assigneeBotId: resolvedBotId,
+        });
+        this.deps.eventBus.publish(
+          { type: 'item.updated', item: targetItem },
+          { itemId: targetItem.id, botId: resolvedBotId },
+        );
       }
     }
 
@@ -322,6 +389,7 @@ export class TriageRouter {
         title,
         summary,
         ownerBotId: TINA_SYSTEM_BOT_ID,
+        assigneeBotId: forcedAction === 'route_bot' ? resolvedBotId : null,
         status: 'in_progress',
         priority: message.mentionsBot ? 'high' : 'normal',
         sourceChannel: message.channelId,
@@ -330,7 +398,7 @@ export class TriageRouter {
       targetItem = item;
       this.deps.eventBus.publish(
         { type: 'item.created', item: targetItem },
-        { itemId: targetItem.id, botId: TINA_SYSTEM_BOT_ID },
+        { itemId: targetItem.id, botId: resolvedBotId },
       );
       const createdEvent = this.deps.store.createItemEvent({
         itemId: targetItem.id,
@@ -342,6 +410,9 @@ export class TriageRouter {
           source: 'ingress',
           channelId: message.channelId,
           platform: message.platform,
+          ...(forcedAction ? { forcedAction } : {}),
+          ...(matchedRuleId ? { matchedRuleId } : {}),
+          ...(forcedAction === 'route_bot' ? { targetBotId: resolvedBotId } : {}),
         },
         createdAt: processedAt,
       });
@@ -351,9 +422,9 @@ export class TriageRouter {
       );
     }
 
-    // Route strictly into the right-pane Item primary session (never left sidebar!)
+    // Route into the target Bot's Item-scoped primary session (or Tina when no route_bot override).
     const { session: itemSession, created } = this.deps.store.upsertPrimarySession(
-      TINA_SYSTEM_BOT_ID,
+      resolvedBotId,
       targetItem.id,
     );
 
@@ -449,19 +520,28 @@ export class TriageRouter {
       {
         itemId: targetItem.id,
         sessionId: itemSession.id,
-        botId: TINA_SYSTEM_BOT_ID,
+        botId: resolvedBotId,
       },
     );
 
     const ingressEventContent = [
+      ...(forcedAction === 'route_bot'
+        ? [
+            routeFallbackUsed
+              ? `规则指定机器人不存在，已回退路由给 ${resolvedBotName}`
+              : `已按过滤规则派发给 ${resolvedBotName}`,
+          ]
+        : []),
       formattedInbound,
       ...(replyDraft ? ['', `> 建议回复：${replyDraft}`] : []),
     ].join('\n');
+
     const ingressEvent = this.deps.store.createItemEvent({
       itemId: targetItem.id,
-      kind: 'progress',
-      authorRole: 'system',
-      authorBotId: TINA_SYSTEM_BOT_ID,
+      kind: forcedAction === 'route_bot' ? 'dispatched' : 'progress',
+      authorRole: forcedAction === 'route_bot' ? 'tina' : 'system',
+      authorBotId: resolvedBotId,
+      linkedSessionId: forcedAction === 'route_bot' ? itemSession.id : null,
       content: ingressEventContent,
       metadata: {
         source: 'ingress',
@@ -471,6 +551,15 @@ export class TriageRouter {
         messageId: message.messageId,
         mergedCount: message.mergedCount,
         replyDraft,
+        ...(forcedAction ? { forcedAction } : {}),
+        ...(matchedRuleId ? { matchedRuleId } : {}),
+        ...(forcedAction === 'route_bot'
+          ? {
+              targetBotId: resolvedBotId,
+              botName: resolvedBotName,
+              fallbackUsed: routeFallbackUsed,
+            }
+          : {}),
       },
     });
     this.deps.eventBus.publish(
@@ -481,7 +570,8 @@ export class TriageRouter {
       },
       {
         itemId: targetItem.id,
-        botId: TINA_SYSTEM_BOT_ID,
+        botId: resolvedBotId,
+        ...(forcedAction === 'route_bot' ? { sessionId: itemSession.id } : {}),
       },
     );
 
@@ -493,6 +583,8 @@ export class TriageRouter {
       reason: classification.reason,
       itemId: targetItem.id,
       sessionId: itemSession.id,
+      targetBotId: forcedAction === 'route_bot' ? resolvedBotId : TINA_SYSTEM_BOT_ID,
+      matchedRuleId,
       replyDraft,
       processedAt,
     };
@@ -500,7 +592,7 @@ export class TriageRouter {
     this.recordRecent(result);
     this.deps.eventBus.publish(
       { type: 'ingress.triaged', result },
-      { itemId: targetItem.id, sessionId: itemSession.id, botId: TINA_SYSTEM_BOT_ID },
+      { itemId: targetItem.id, sessionId: itemSession.id, botId: resolvedBotId },
     );
 
     return result;
