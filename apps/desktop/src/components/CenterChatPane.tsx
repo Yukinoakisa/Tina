@@ -50,6 +50,7 @@ import {
 } from '../lib/model-helpers.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 import { MarkdownContent } from './MarkdownContent.js';
+import { QueuedMessagesCard } from './QueuedMessagesCard.js';
 import {
   LiveTurnActivity,
   PersistedTurnActivity,
@@ -118,10 +119,13 @@ export function CenterChatPane() {
     setSidebarCollapsed,
     turnsBySessionId,
     streamingBySessionId,
+    queueBySessionId,
     harnesses,
     createSession,
     sendMessage,
     stopSession,
+    removeQueuedMessage,
+    interruptNowQueuedMessage,
     forkSession,
     rewindSession,
     rememberRedline,
@@ -147,9 +151,11 @@ export function CenterChatPane() {
 
   const turns = activeSession ? turnsBySessionId[activeSession.id] ?? [] : [];
   const streaming = activeSession ? streamingBySessionId[activeSession.id] : undefined;
+  const sessionQueue = activeSession ? queueBySessionId[activeSession.id] ?? [] : [];
   const isStreaming =
     Boolean(streaming?.active) || activeSession?.status === 'streaming';
   const isArchived = activeSession?.status === 'archived';
+  const hasOutgoingContent = draft.trim().length > 0 || attachments.length > 0;
 
   // Auto-grow composer textarea up to 200px
   useEffect(() => {
@@ -432,7 +438,7 @@ export function CenterChatPane() {
   };
 
   const handleSend = async () => {
-    if (!activeSession || isStreaming || isArchived) return;
+    if (!activeSession || isArchived) return;
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -469,6 +475,7 @@ export function CenterChatPane() {
       ...(outgoingModel.thinkingLevel
         ? { thinkingLevel: outgoingModel.thinkingLevel }
         : {}),
+      deliveryMode: 'queue',
     });
   };
 
@@ -761,11 +768,18 @@ export function CenterChatPane() {
                     {turn.modelId && (
                       <span className="font-mono text-[11px]">{turn.modelId}</span>
                     )}
-                    {turn.aborted && (
+                    {turn.interrupted ? (
+                      <span
+                        data-testid={`turn-interrupted-badge-${turn.turnId}`}
+                        className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 text-[11px] text-ink-muted"
+                      >
+                        已中断
+                      </span>
+                    ) : turn.aborted ? (
                       <span className="rounded-xs bg-[var(--status-error-soft)] px-1.5 py-0.5 text-[11px] text-danger">
                         Stopped
                       </span>
-                    )}
+                    ) : null}
                   </div>
 
                   {/* Lightweight hover action bar: Fork / Rewind / Remember */}
@@ -899,6 +913,19 @@ export function CenterChatPane() {
             </div>
           ) : (
             <>
+              {/* Lightweight pending queue card anchored cleanly above the composer */}
+              {activeSession && (
+                <QueuedMessagesCard
+                  queue={sessionQueue}
+                  onInterruptNow={(queueId) =>
+                    void interruptNowQueuedMessage(activeSession.id, queueId)
+                  }
+                  onRemove={(queueId) =>
+                    void removeQueuedMessage(activeSession.id, queueId)
+                  }
+                />
+              )}
+
               {selectedItem && (
             <div className="flex items-center justify-between px-2 text-[11.5px] text-ink-muted">
               <span className="flex items-center gap-1.5 truncate">
@@ -980,7 +1007,7 @@ export function CenterChatPane() {
               </div>
             )}
 
-            {/* Auto-growing multiline input */}
+            {/* Auto-growing multiline input (never disabled while streaming) */}
             <textarea
               ref={textareaRef}
               value={draft}
@@ -992,7 +1019,11 @@ export function CenterChatPane() {
               onFocus={() => setFocusedComposer(true)}
               onBlur={() => setFocusedComposer(false)}
               rows={2}
-              placeholder={`Message ${activeBot?.name ?? 'Tina'}...`}
+              placeholder={
+                isStreaming
+                  ? `生成中可继续输入，按 Enter 加入排队...`
+                  : `Message ${activeBot?.name ?? 'Tina'}...`
+              }
               aria-label="Message composer"
               className="w-full resize-none bg-transparent px-1.5 py-1 text-[14px] leading-[1.6] text-ink placeholder:text-ink-muted focus:outline-none"
             />
@@ -1170,25 +1201,42 @@ export function CenterChatPane() {
                 )}
               </div>
 
-              {/* High-contrast monochrome Send / Atomic Stop button */}
+              {/* High-contrast monochrome Send / Queue Send + Atomic Stop buttons */}
               {isStreaming && activeSession ? (
-                <button
-                  type="button"
-                  onClick={() => void stopSession(activeSession.id)}
-                  aria-label="Stop generation"
-                  title="Stop generation"
-                  className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
-                >
-                  <Square size={12} strokeWidth={2} className="fill-current" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="stop-generation-btn"
+                    onClick={() => void stopSession(activeSession.id)}
+                    aria-label="Stop generation"
+                    title="停止生成"
+                    className={`flex h-7 w-7 items-center justify-center rounded-[7px] transition-all ${
+                      hasOutgoingContent
+                        ? 'bg-[var(--bg-surface-soft)] text-ink hover:bg-[var(--status-error-soft)] hover:text-danger'
+                        : 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
+                    }`}
+                  >
+                    <Square size={12} strokeWidth={2} className="fill-current" />
+                  </button>
+                  {hasOutgoingContent && (
+                    <button
+                      type="button"
+                      data-testid="queue-send-btn"
+                      onClick={() => void handleSend()}
+                      aria-label="Queue message"
+                      title="排队发送 (Enter)"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90 transition-opacity"
+                    >
+                      <ArrowUp size={16} strokeWidth={1.75} />
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button
                   type="button"
+                  data-testid="send-message-btn"
                   onClick={() => void handleSend()}
-                  disabled={
-                    !activeSession ||
-                    (draft.trim().length === 0 && attachments.length === 0)
-                  }
+                  disabled={!activeSession || !hasOutgoingContent}
                   aria-label="Send message"
                   title="Send message (Enter)"
                   className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30 hover:opacity-90 transition-opacity"

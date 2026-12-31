@@ -9,6 +9,7 @@ import type {
   IsoTimestamp,
   MemoryDistillationWrite,
   MemoryInjectionSummary,
+  QueuedMessage,
   Session,
   SessionRolloverReason,
   ThinkingLevel,
@@ -75,6 +76,12 @@ export type DaemonEvent =
       turnId?: string;
       workerId?: string;
       reason: string;
+      interrupted?: boolean;
+    }
+  | {
+      type: 'session.queue_updated';
+      sessionId: string;
+      queue: QueuedMessage[];
     }
   | {
       type: 'session.error';

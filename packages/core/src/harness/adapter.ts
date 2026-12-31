@@ -179,6 +179,19 @@ export interface HarnessAdapter {
   /** Spawns or connects to the harness to execute one turn and stream events. */
   run(input: HarnessRunInput): Promise<HarnessRunHandle>;
 
+  /** Optional flag indicating whether this adapter supports native mid-turn steering. */
+  readonly supportsMidTurnSteer?: boolean;
+
+  /**
+   * Optional native mid-turn steering hook for harnesses supporting bidirectional steer.
+   * Returns true if steered in-place; false falls back to atomic interrupt + resume.
+   */
+  steer?(input: {
+    externalSessionId?: string;
+    prompt: string;
+    attachments?: string[];
+  }): Promise<boolean>;
+
   /** Optional custom formatter for cross-engine handoff prompts. */
   buildHandoffPrompt?(context: CrossEngineHandoffContext): string;
 }

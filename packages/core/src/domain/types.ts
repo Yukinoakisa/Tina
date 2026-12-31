@@ -136,6 +136,26 @@ export type SessionStatus =
   | 'aborted'
   | 'archived';
 
+export type DeliveryMode = 'queue' | 'interrupt';
+
+export interface QueuedMessageAttachment {
+  path: string;
+  mimeType?: string;
+}
+
+export interface QueuedMessage {
+  queueId: string;
+  sessionId: string;
+  content: string;
+  attachments?: QueuedMessageAttachment[];
+  modelOverride?: string | null;
+  effortOverride?: ThinkingLevel | null;
+  harnessOverride?: HarnessId | null;
+  linkedItemId?: string | null;
+  cwd?: string;
+  createdAt: IsoTimestamp;
+}
+
 export interface Session {
   id: string;
   botId: string;

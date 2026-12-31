@@ -14,6 +14,7 @@ import {
   type ApprovalSelectionMode,
   type BotHop,
   type CrossEngineHandoffContext,
+  type DeliveryMode,
   type HarnessAdapter,
   type HarnessDescriptor,
   type HarnessId,
@@ -23,6 +24,7 @@ import {
   type ItemCloseResult,
   type ItemStatus,
   type MemoryInjectionSummary,
+  type QueuedMessage,
   type Session,
   type SessionKind,
   type SessionRolloverReason,
@@ -53,16 +55,23 @@ import { distillItemMemory } from './memory-distiller.js';
 import { getGitHeadSha, summarizeWorktreeDiff } from './preview.js';
 import type { DaemonEventBus } from './registry.js';
 
+type CancelKind = 'manual_stop' | 'interrupt_now' | 'system';
+
 interface ActiveRun {
   sessionId: string;
   workerId: string;
   turnId: string;
+  harnessId: HarnessId;
+  externalSessionId: string | null;
   controller: AbortController;
   handle: HarnessRunHandle | null;
   cancelled: boolean;
   cancelReason?: string;
+  cancelKind?: CancelKind;
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
+  completionPromise: Promise<void>;
+  resolveCompletion: () => void;
 }
 
 export interface ControlPlaneDeps {
@@ -87,6 +96,10 @@ export class ControlPlane {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly workerToSession = new Map<string, string>();
   private readonly pendingHandoffs = new Map<string, CrossEngineHandoffContext>();
+  private readonly pendingQueues = new Map<string, QueuedMessage[]>();
+  private readonly startingSessions = new Set<string>();
+  private readonly cancelledStartingSessions = new Set<string>();
+  private readonly interruptingSessions = new Set<string>();
   private cachedHarnesses: HarnessDescriptor[] | null = null;
 
   constructor(private readonly deps: ControlPlaneDeps) {}
@@ -297,6 +310,13 @@ export class ControlPlane {
 
   /**
    * Sends a message on an existing session.
+   * - When idle, executes immediately.
+   * - When running and `deliveryMode` is `'queue'` (default), appends to the session's
+   *   FIFO pending queue and returns immediately without blocking the HTTP RPC.
+   * - When running and `deliveryMode` is `'interrupt'`, atomically interrupts the active
+   *   turn (preserving partial output/reasoning/tools in JSONL with `interrupted: true`)
+   *   and immediately launches this message on the same session.
+   *
    * When sent from a coordinator/main session that references an Item (either
    * via `linkedItemId` or an inline `#item_...` token), both the user prompt
    * and assistant response are mirrored into that Item's primary session so
@@ -312,9 +332,14 @@ export class ControlPlane {
     thinkingLevel?: ThinkingLevel;
     cwd?: string;
     execute?: boolean;
+    deliveryMode?: DeliveryMode;
   }): Promise<{
     session: Session;
     turn?: SessionTurnResult;
+    queued?: boolean;
+    queueItem?: QueuedMessage;
+    queueLength?: number;
+    steered?: boolean;
     syncedItemId?: string | null;
     syncedSessionId?: string | null;
     rollover?: SessionRolloverResult | null;
@@ -333,30 +358,6 @@ export class ControlPlane {
       throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
     }
 
-    if (
-      (input.harnessId && input.harnessId !== session.harnessId) ||
-      (input.modelId && input.modelId !== session.modelId) ||
-      (input.thinkingLevel && input.thinkingLevel !== session.thinkingLevel)
-    ) {
-      const harnessChanged = Boolean(
-        input.harnessId && input.harnessId !== session.harnessId,
-      );
-      let nextModelId = input.modelId ?? session.modelId;
-      if (harnessChanged && !input.modelId && input.harnessId) {
-        const resolved = await this.resolveEffectiveHarnessAndModel({
-          requestedHarnessId: input.harnessId,
-        });
-        nextModelId = resolved.modelId;
-      }
-      session = this.deps.store.updateSession({
-        sessionId: session.id,
-        harnessId: input.harnessId ?? session.harnessId,
-        modelId: nextModelId,
-        thinkingLevel: input.thinkingLevel ?? session.thinkingLevel,
-        ...(harnessChanged ? { externalSessionId: null } : {}),
-      });
-    }
-
     const resolvedLinkedItemId = this.resolveLinkedItemId(
       session,
       input.prompt,
@@ -364,15 +365,204 @@ export class ControlPlane {
     );
 
     if (input.execute === false) {
+      session = await this.applyTurnOverridesIfNeeded(session, {
+        harnessId: input.harnessId,
+        modelId: input.modelId,
+        thinkingLevel: input.thinkingLevel,
+      });
       return { session, syncedItemId: resolvedLinkedItemId, syncedSessionId: null, rollover: null };
     }
 
-    const turn = await this.executeTurn({
-      session,
+    const deliveryMode: DeliveryMode = input.deliveryMode ?? 'queue';
+
+    if (this.isSessionBusy(session.id)) {
+      if (deliveryMode === 'queue') {
+        const queueItem: QueuedMessage = {
+          queueId: makeId('q'),
+          sessionId: session.id,
+          content: input.prompt,
+          ...(input.attachments && input.attachments.length > 0
+            ? { attachments: input.attachments }
+            : {}),
+          ...(input.modelId ? { modelOverride: input.modelId } : {}),
+          ...(input.thinkingLevel ? { effortOverride: input.thinkingLevel } : {}),
+          ...(input.harnessId ? { harnessOverride: input.harnessId } : {}),
+          ...(resolvedLinkedItemId !== null ? { linkedItemId: resolvedLinkedItemId } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        const queue = this.pendingQueues.get(session.id) ?? [];
+        queue.push(queueItem);
+        this.pendingQueues.set(session.id, queue);
+        this.publishQueueUpdated(session.id);
+
+        return {
+          session,
+          queued: true,
+          queueItem,
+          queueLength: queue.length,
+          syncedItemId: resolvedLinkedItemId,
+          syncedSessionId: null,
+          rollover: null,
+        };
+      }
+
+      // deliveryMode === 'interrupt'
+      const steered = await this.tryNativeSteer(session, {
+        prompt: input.prompt,
+        attachments: input.attachments,
+      });
+      if (steered) {
+        return {
+          session: this.deps.store.getSession(session.id) ?? session,
+          steered: true,
+          syncedItemId: resolvedLinkedItemId,
+          syncedSessionId: null,
+          rollover: null,
+        };
+      }
+
+      this.interruptingSessions.add(session.id);
+      try {
+        if (this.activeRuns.has(session.id)) {
+          await this.stopSession(session.id, 'queue_interrupt', {
+            cancelKind: 'interrupt_now',
+            waitForCompletion: true,
+          });
+        }
+        this.startingSessions.add(session.id);
+      } finally {
+        this.interruptingSessions.delete(session.id);
+      }
+
+      return this.executeMessageOnReservedSlot({
+        sessionId: session.id,
+        prompt: input.prompt,
+        linkedItemId: resolvedLinkedItemId,
+        attachments: input.attachments,
+        harnessId: input.harnessId,
+        modelId: input.modelId,
+        thinkingLevel: input.thinkingLevel,
+        cwd: input.cwd,
+      });
+    }
+
+    // Reserve session slot synchronously before any async I/O to eliminate concurrent send races.
+    this.startingSessions.add(session.id);
+    return this.executeMessageOnReservedSlot({
+      sessionId: session.id,
       prompt: input.prompt,
+      linkedItemId: resolvedLinkedItemId,
       attachments: input.attachments,
+      harnessId: input.harnessId,
+      modelId: input.modelId,
+      thinkingLevel: input.thinkingLevel,
       cwd: input.cwd,
     });
+  }
+
+  private async applyTurnOverridesIfNeeded(
+    session: Session,
+    overrides: {
+      harnessId?: HarnessId;
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+    },
+  ): Promise<Session> {
+    if (
+      (overrides.harnessId && overrides.harnessId !== session.harnessId) ||
+      (overrides.modelId && overrides.modelId !== session.modelId) ||
+      (overrides.thinkingLevel && overrides.thinkingLevel !== session.thinkingLevel)
+    ) {
+      const harnessChanged = Boolean(
+        overrides.harnessId && overrides.harnessId !== session.harnessId,
+      );
+      let nextModelId = overrides.modelId ?? session.modelId;
+      if (harnessChanged && !overrides.modelId && overrides.harnessId) {
+        const resolved = await this.resolveEffectiveHarnessAndModel({
+          requestedHarnessId: overrides.harnessId,
+        });
+        nextModelId = resolved.modelId;
+      }
+      return this.deps.store.updateSession({
+        sessionId: session.id,
+        harnessId: overrides.harnessId ?? session.harnessId,
+        modelId: nextModelId,
+        thinkingLevel: overrides.thinkingLevel ?? session.thinkingLevel,
+        ...(harnessChanged ? { externalSessionId: null } : {}),
+      });
+    }
+    return session;
+  }
+
+  private async executeMessageOnReservedSlot(input: {
+    sessionId: string;
+    prompt: string;
+    linkedItemId?: string | null;
+    attachments?: Array<{ path: string; mimeType?: string }>;
+    harnessId?: HarnessId;
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+    cwd?: string;
+  }): Promise<{
+    session: Session;
+    turn?: SessionTurnResult;
+    syncedItemId?: string | null;
+    syncedSessionId?: string | null;
+    rollover?: SessionRolloverResult | null;
+  }> {
+    let turn: SessionTurnResult;
+    let session: Session;
+    const resolvedLinkedItemId = input.linkedItemId ?? null;
+
+    try {
+      const latest = this.deps.store.getSession(input.sessionId);
+      if (!latest || latest.status === 'archived') {
+        throw new TinaError(
+          latest ? 'CONFLICT' : 'NOT_FOUND',
+          latest
+            ? `Session ${latest.id} is archived and read-only`
+            : `Session not found: ${input.sessionId}`,
+        );
+      }
+      if (this.cancelledStartingSessions.has(input.sessionId)) {
+        this.cancelledStartingSessions.delete(input.sessionId);
+        return {
+          session: latest,
+          syncedItemId: resolvedLinkedItemId,
+          syncedSessionId: null,
+          rollover: null,
+        };
+      }
+
+      session = await this.applyTurnOverridesIfNeeded(latest, {
+        harnessId: input.harnessId,
+        modelId: input.modelId,
+        thinkingLevel: input.thinkingLevel,
+      });
+
+      if (this.cancelledStartingSessions.has(input.sessionId)) {
+        this.cancelledStartingSessions.delete(input.sessionId);
+        return {
+          session,
+          syncedItemId: resolvedLinkedItemId,
+          syncedSessionId: null,
+          rollover: null,
+        };
+      }
+
+      // executeTurn synchronously registers activeRuns before its first await,
+      // so we release startingSessions inside executeTurn right after activeRuns.set().
+      turn = await this.executeTurn({
+        session,
+        prompt: input.prompt,
+        attachments: input.attachments,
+        cwd: input.cwd,
+      });
+    } finally {
+      this.startingSessions.delete(input.sessionId);
+      this.cancelledStartingSessions.delete(input.sessionId);
+    }
 
     let syncedSessionId: string | null = null;
     if (
@@ -392,14 +582,21 @@ export class ControlPlane {
         thinkingDurationMs: turn.thinkingDurationMs ?? null,
         toolCalls: turn.toolCalls,
         aborted: turn.aborted,
+        interrupted: turn.interrupted,
         commitSha: turn.commitSha ?? null,
         diffSummary: turn.diffSummary ?? null,
       });
     }
 
+    const hasPendingQueued = this.getQueueSnapshot(session.id).length > 0;
     let rollover: SessionRolloverResult | null = null;
-    if (!turn.aborted) {
+    if (!turn.aborted && !hasPendingQueued) {
       rollover = await this.maybeAutoRolloverHomeSession(session.id);
+    }
+
+    // Auto-consume FIFO queue ONLY after a normal completion (never after manual stop or interrupt-now).
+    if (!turn.aborted && !this.interruptingSessions.has(session.id) && hasPendingQueued) {
+      this.scheduleNextQueuedTurn(session.id);
     }
 
     const refreshed = this.deps.store.getSession(session.id) ?? session;
@@ -409,6 +606,231 @@ export class ControlPlane {
       syncedItemId: syncedSessionId ? resolvedLinkedItemId : null,
       syncedSessionId,
       rollover,
+    };
+  }
+
+  private async tryNativeSteer(
+    session: Session,
+    input: { prompt: string; attachments?: Array<{ path: string; mimeType?: string }> },
+  ): Promise<boolean> {
+    const active = this.activeRuns.get(session.id);
+    if (!active) return false;
+    const adapter = this.deps.harnesses.get(active.harnessId);
+    if (!adapter?.supportsMidTurnSteer || typeof adapter.steer !== 'function') {
+      return false;
+    }
+    try {
+      return await adapter.steer({
+        externalSessionId: active.externalSessionId ?? session.externalSessionId ?? undefined,
+        prompt: input.prompt,
+        attachments: input.attachments?.map((a) => a.path),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private isSessionBusy(sessionId: string): boolean {
+    return (
+      this.activeRuns.has(sessionId) ||
+      this.startingSessions.has(sessionId) ||
+      this.interruptingSessions.has(sessionId)
+    );
+  }
+
+  private getQueueSnapshot(sessionId: string): QueuedMessage[] {
+    const list = this.pendingQueues.get(sessionId);
+    return list ? list.map((item) => ({ ...item })) : [];
+  }
+
+  private publishQueueUpdated(sessionId: string): void {
+    const session = this.deps.store.getSession(sessionId);
+    const queue = this.getQueueSnapshot(sessionId);
+    this.deps.eventBus.publish(
+      {
+        type: 'session.queue_updated',
+        sessionId,
+        queue,
+      },
+      {
+        sessionId,
+        itemId: session?.itemId ?? undefined,
+        botId: session?.botId,
+      },
+    );
+  }
+
+  private clearSessionQueue(sessionId: string, forceBroadcast = false): void {
+    const hadItems = (this.pendingQueues.get(sessionId)?.length ?? 0) > 0;
+    this.pendingQueues.delete(sessionId);
+    if (hadItems || forceBroadcast) {
+      this.publishQueueUpdated(sessionId);
+    }
+  }
+
+  private scheduleNextQueuedTurn(sessionId: string): void {
+    setTimeout(() => {
+      void this.drainNextQueuedTurn(sessionId);
+    }, 0);
+  }
+
+  private async drainNextQueuedTurn(sessionId: string): Promise<void> {
+    if (this.isSessionBusy(sessionId)) return;
+    const session = this.deps.store.getSession(sessionId);
+    if (!session || session.status === 'archived') {
+      this.clearSessionQueue(sessionId);
+      return;
+    }
+    const queue = this.pendingQueues.get(sessionId);
+    if (!queue || queue.length === 0) return;
+
+    const next = queue.shift()!;
+    if (queue.length === 0) {
+      this.pendingQueues.delete(sessionId);
+    }
+    this.publishQueueUpdated(sessionId);
+
+    this.startingSessions.add(sessionId);
+    try {
+      await this.executeMessageOnReservedSlot({
+        sessionId,
+        prompt: next.content,
+        linkedItemId: next.linkedItemId ?? null,
+        attachments: next.attachments,
+        harnessId: next.harnessOverride ?? undefined,
+        modelId: next.modelOverride ?? undefined,
+        thinkingLevel: next.effortOverride ?? undefined,
+        cwd: next.cwd,
+      });
+    } catch {
+      // Errors are already logged and published as session.error inside executeTurn.
+    }
+  }
+
+  listQueuedMessages(sessionId: string): { sessionId: string; queue: QueuedMessage[] } {
+    const session = this.deps.store.getSession(sessionId);
+    if (!session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${sessionId}`);
+    }
+    return {
+      sessionId,
+      queue: this.getQueueSnapshot(sessionId),
+    };
+  }
+
+  removeQueuedMessage(
+    sessionId: string,
+    queueId: string,
+  ): { sessionId: string; removed: boolean; queue: QueuedMessage[] } {
+    const session = this.deps.store.getSession(sessionId);
+    if (!session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${sessionId}`);
+    }
+    const list = this.pendingQueues.get(sessionId);
+    if (!list || list.length === 0) {
+      return { sessionId, removed: false, queue: [] };
+    }
+    const idx = list.findIndex((item) => item.queueId === queueId);
+    if (idx < 0) {
+      return { sessionId, removed: false, queue: this.getQueueSnapshot(sessionId) };
+    }
+    list.splice(idx, 1);
+    if (list.length === 0) {
+      this.pendingQueues.delete(sessionId);
+    }
+    this.publishQueueUpdated(sessionId);
+    return {
+      sessionId,
+      removed: true,
+      queue: this.getQueueSnapshot(sessionId),
+    };
+  }
+
+  async interruptNowQueuedMessage(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{
+    session: Session;
+    interrupted: boolean;
+    steered?: boolean;
+    queueItem: QueuedMessage;
+    queue: QueuedMessage[];
+  }> {
+    const session = this.deps.store.getSession(sessionId);
+    if (!session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${sessionId}`);
+    }
+    if (session.status === 'archived') {
+      throw new TinaError(
+        'CONFLICT',
+        `Session ${session.id} is archived and read-only`,
+      );
+    }
+
+    const list = this.pendingQueues.get(sessionId);
+    const idx = list ? list.findIndex((item) => item.queueId === queueId) : -1;
+    if (!list || idx < 0) {
+      throw new TinaError(
+        'NOT_FOUND',
+        `Queued message not found: ${queueId} in session ${sessionId}`,
+      );
+    }
+
+    const [queueItem] = list.splice(idx, 1);
+    if (list.length === 0) {
+      this.pendingQueues.delete(sessionId);
+    }
+    this.publishQueueUpdated(sessionId);
+
+    // Optional native steer fast path when supported by the active harness adapter
+    const steered = await this.tryNativeSteer(session, {
+      prompt: queueItem!.content,
+      attachments: queueItem!.attachments,
+    });
+    if (steered) {
+      return {
+        session: this.deps.store.getSession(sessionId) ?? session,
+        interrupted: true,
+        steered: true,
+        queueItem: queueItem!,
+        queue: this.getQueueSnapshot(sessionId),
+      };
+    }
+
+    this.interruptingSessions.add(sessionId);
+    let interrupted = false;
+    try {
+      if (this.activeRuns.has(sessionId)) {
+        const stopRes = await this.stopSession(sessionId, 'queue_interrupt', {
+          cancelKind: 'interrupt_now',
+          waitForCompletion: true,
+        });
+        interrupted = stopRes.stopped;
+      }
+      // Reserve slot synchronously before releasing interruptingSessions so no concurrent
+      // send slips in before the interrupted message launches.
+      this.startingSessions.add(sessionId);
+    } finally {
+      this.interruptingSessions.delete(sessionId);
+    }
+
+    // Launch the interrupted-now message immediately without blocking the RPC response.
+    void this.executeMessageOnReservedSlot({
+      sessionId,
+      prompt: queueItem!.content,
+      linkedItemId: queueItem!.linkedItemId ?? null,
+      attachments: queueItem!.attachments,
+      harnessId: queueItem!.harnessOverride ?? undefined,
+      modelId: queueItem!.modelOverride ?? undefined,
+      thinkingLevel: queueItem!.effortOverride ?? undefined,
+      cwd: queueItem!.cwd,
+    }).catch(() => undefined);
+
+    return {
+      session: this.deps.store.getSession(sessionId) ?? session,
+      interrupted,
+      queueItem: queueItem!,
+      queue: this.getQueueSnapshot(sessionId),
     };
   }
 
@@ -442,6 +864,7 @@ export class ControlPlane {
     thinkingDurationMs?: number | null;
     toolCalls?: SessionTurnResult['toolCalls'];
     aborted: boolean;
+    interrupted?: boolean;
     commitSha?: string | null;
     diffSummary?: TurnDiffSummary | null;
   }): Promise<string> {
@@ -529,6 +952,7 @@ export class ControlPlane {
       modelId: input.sourceSession.modelId ?? 'default',
       thinkingLevel: input.sourceSession.thinkingLevel,
       aborted: input.aborted,
+      ...(input.interrupted ? { interrupted: true } : {}),
       ...(input.commitSha !== undefined ? { commitSha: input.commitSha } : {}),
       ...(input.diffSummary !== undefined ? { diffSummary: input.diffSummary } : {}),
     });
@@ -561,6 +985,7 @@ export class ControlPlane {
     itemId: string;
     projectId?: string | null;
     prompt?: string;
+    attachments?: Array<{ path: string; mimeType?: string }>;
     execute?: boolean;
     harnessId?: HarnessId;
     modelId?: string;
@@ -570,10 +995,15 @@ export class ControlPlane {
     worktreeSlug?: string;
     baseRef?: string;
     repoPath?: string;
+    deliveryMode?: DeliveryMode;
   }): Promise<{
     session: Session;
     created: boolean;
     turn?: SessionTurnResult;
+    queued?: boolean;
+    queueItem?: QueuedMessage;
+    queueLength?: number;
+    steered?: boolean;
   }> {
     if (!input.botId?.trim()) {
       throw new TinaError('VALIDATION_ERROR', 'botId is required');
@@ -669,14 +1099,26 @@ export class ControlPlane {
       return { session, created };
     }
 
-    const turn = await this.executeTurn({
-      session,
+    const sendRes = await this.sendMessage({
+      sessionId: session.id,
       prompt: input.prompt,
+      attachments: input.attachments,
+      harnessId: input.harnessId,
+      modelId: input.modelId,
+      thinkingLevel: input.thinkingLevel,
       cwd: input.cwd,
+      deliveryMode: input.deliveryMode,
     });
 
-    const refreshed = this.deps.store.getSession(session.id) ?? session;
-    return { session: refreshed, created, turn };
+    return {
+      session: sendRes.session,
+      created,
+      ...(sendRes.turn ? { turn: sendRes.turn } : {}),
+      ...(sendRes.queued ? { queued: sendRes.queued } : {}),
+      ...(sendRes.queueItem ? { queueItem: sendRes.queueItem } : {}),
+      ...(sendRes.queueLength !== undefined ? { queueLength: sendRes.queueLength } : {}),
+      ...(sendRes.steered ? { steered: sendRes.steered } : {}),
+    };
   }
 
   async executeTurn(input: {
@@ -710,61 +1152,9 @@ export class ControlPlane {
       : null;
     const cwd = input.cwd ?? session.worktreePath ?? project?.rootPath ?? process.cwd();
     const diffTargetDir = session.worktreePath ?? input.cwd ?? project?.rootPath ?? null;
-    const headBefore = diffTargetDir ? await getGitHeadSha(diffTargetDir) : null;
-    const modelId = session.modelId ?? bot?.defaultModelId ?? 'default';
-
     const turnId = makeId('turn');
     const startedAtMs = Date.now();
-
-    await this.deps.transcripts.append(session.id, {
-      id: makeId('evt'),
-      sessionId: session.id,
-      timestamp: new Date().toISOString(),
-      type: 'turn_user',
-      turnId,
-      content: input.prompt,
-      ...(input.attachments && input.attachments.length > 0
-        ? { attachments: input.attachments }
-        : {}),
-    });
-
-    const memoryBundle = await this.deps.memory.loadBundle({
-      botSlug: bot?.slug,
-      ...(project ? { projectId: project.id, projectRoot: project.rootPath } : {}),
-    });
-
-    const memoryInjected: MemoryInjectionSummary = {
-      global: Boolean(memoryBundle.globalMemory),
-      botSoul: Boolean(memoryBundle.botSoul),
-      botMemory: Boolean(memoryBundle.botMemory),
-      project: Boolean(memoryBundle.projectContext),
-    };
-
-    const storedGuardrails = this.deps.store.getStoredGuardrailOverrides();
-    const effectiveBotForPrompt = bot
-      ? {
-          ...bot,
-          maxHops: storedGuardrails.maxHops ?? bot.maxHops,
-          tokenBudget: storedGuardrails.tokenBudget ?? bot.tokenBudget,
-        }
-      : undefined;
-
-    const systemPrompt = buildTinaSystemPrompt({
-      bot: effectiveBotForPrompt,
-      project,
-      item,
-      memory: memoryBundle,
-      handoffSummary: session.handoffSummary ?? null,
-      availableSpecialists:
-        bot?.role === 'coordinator'
-          ? this.deps.store.listBots().filter((b) => !b.isSystem)
-          : undefined,
-    });
-
-    const handoffContext = this.pendingHandoffs.get(session.id) ?? null;
-    if (handoffContext) {
-      this.pendingHandoffs.delete(session.id);
-    }
+    const modelId = session.modelId ?? bot?.defaultModelId ?? 'default';
 
     const worker = this.deps.store.createWorker({
       sessionId: session.id,
@@ -785,34 +1175,28 @@ export class ControlPlane {
       lastActivityAt: new Date().toISOString(),
     });
 
-    this.deps.eventBus.publish(
-      {
-        type: 'worker.status',
-        workerId: worker.id,
-        sessionId: session.id,
-        status: 'running',
-      },
-      { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
-    );
-
-    const effectiveTurnPrompt =
-      input.attachments && input.attachments.length > 0
-        ? `${input.prompt}\n\n<attached_files>\n${input.attachments
-            .map((a) => `- ${a.path}${a.mimeType ? ` (${a.mimeType})` : ''}`)
-            .join('\n')}\n</attached_files>`
-        : input.prompt;
-
     const controller = new AbortController();
+    let resolveCompletion!: () => void;
+    const completionPromise = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
     const activeRun: ActiveRun = {
       sessionId: session.id,
       workerId: worker.id,
       turnId,
+      harnessId,
+      externalSessionId: session.externalSessionId,
       controller,
       handle: null,
       cancelled: false,
+      completionPromise,
+      resolveCompletion,
     };
+    // Register synchronously BEFORE any await so concurrent sends queue atomically
+    // and stopSession/queueInterruptNow always observe the run immediately.
     this.activeRuns.set(session.id, activeRun);
     this.workerToSession.set(worker.id, session.id);
+    this.startingSessions.delete(session.id);
 
     const releaseActiveRun = (): void => {
       if (this.activeRuns.get(session.id) === activeRun) {
@@ -823,106 +1207,584 @@ export class ControlPlane {
       }
     };
 
-    let handle: HarnessRunHandle | null = null;
-    let startError: unknown = null;
-    activeRun.startPromise = (async () => {
-      try {
-        const started = await adapter.run({
-          sessionId: session.id,
-          turnId,
-          botId: session.botId,
-          itemId: session.itemId,
-          prompt: effectiveTurnPrompt,
-          systemPrompt,
-          modelId,
-          thinkingLevel: session.thinkingLevel,
-          cwd,
-          externalSessionId: handoffContext ? null : session.externalSessionId,
-          handoffContext,
-          memory: memoryBundle,
-          signal: controller.signal,
-        });
-        activeRun.handle = started;
-        handle = started;
-        if (started.pid && !activeRun.cancelled) {
-          this.deps.store.updateWorker({ workerId: worker.id, pid: started.pid });
-        }
-        if (activeRun.cancelled || controller.signal.aborted) {
-          await started.abort(activeRun.cancelReason ?? 'user_stop');
-        }
-      } catch (err) {
-        startError = err;
-      }
-    })();
+    try {
+      const headBefore = diffTargetDir ? await getGitHeadSha(diffTargetDir) : null;
 
-    await activeRun.startPromise;
+      await this.deps.transcripts.append(session.id, {
+        id: makeId('evt'),
+        sessionId: session.id,
+        timestamp: new Date().toISOString(),
+        type: 'turn_user',
+        turnId,
+        content: input.prompt,
+        ...(input.attachments && input.attachments.length > 0
+          ? { attachments: input.attachments }
+          : {}),
+      });
 
-    if (activeRun.cancelled || controller.signal.aborted) {
-      releaseActiveRun();
-      const finishedAt = new Date().toISOString();
-      const currentWorker = this.deps.store.getWorker(worker.id);
-      if (currentWorker && currentWorker.status !== 'cancelled') {
-        this.deps.store.updateWorker({
+      this.deps.eventBus.publish(
+        {
+          type: 'worker.status',
           workerId: worker.id,
-          status: 'cancelled',
-          finishedAt,
-          durationMs: Date.now() - startedAtMs,
-          errorMessage: activeRun.cancelReason ?? 'user_stop',
-        });
+          sessionId: session.id,
+          status: 'running',
+        },
+        { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
+      );
+
+      const memoryBundle = await this.deps.memory.loadBundle({
+        botSlug: bot?.slug,
+        ...(project ? { projectId: project.id, projectRoot: project.rootPath } : {}),
+      });
+
+      const memoryInjected: MemoryInjectionSummary = {
+        global: Boolean(memoryBundle.globalMemory),
+        botSoul: Boolean(memoryBundle.botSoul),
+        botMemory: Boolean(memoryBundle.botMemory),
+        project: Boolean(memoryBundle.projectContext),
+      };
+
+      const storedGuardrails = this.deps.store.getStoredGuardrailOverrides();
+      const effectiveBotForPrompt = bot
+        ? {
+            ...bot,
+            maxHops: storedGuardrails.maxHops ?? bot.maxHops,
+            tokenBudget: storedGuardrails.tokenBudget ?? bot.tokenBudget,
+          }
+        : undefined;
+
+      const systemPrompt = buildTinaSystemPrompt({
+        bot: effectiveBotForPrompt,
+        project,
+        item,
+        memory: memoryBundle,
+        handoffSummary: session.handoffSummary ?? null,
+        availableSpecialists:
+          bot?.role === 'coordinator'
+            ? this.deps.store.listBots().filter((b) => !b.isSystem)
+            : undefined,
+      });
+
+      const handoffContext = this.pendingHandoffs.get(session.id) ?? null;
+      if (handoffContext) {
+        this.pendingHandoffs.delete(session.id);
       }
-      if (this.deps.store.getSession(session.id)) {
+
+      const effectiveTurnPrompt =
+        input.attachments && input.attachments.length > 0
+          ? `${input.prompt}\n\n<attached_files>\n${input.attachments
+              .map((a) => `- ${a.path}${a.mimeType ? ` (${a.mimeType})` : ''}`)
+              .join('\n')}\n</attached_files>`
+          : input.prompt;
+
+      let handle: HarnessRunHandle | null = null;
+      let startError: unknown = null;
+      activeRun.startPromise = (async () => {
+        if (activeRun.cancelled || controller.signal.aborted) {
+          return;
+        }
+        try {
+          const started = await adapter.run({
+            sessionId: session.id,
+            turnId,
+            botId: session.botId,
+            itemId: session.itemId,
+            prompt: effectiveTurnPrompt,
+            systemPrompt,
+            modelId,
+            thinkingLevel: session.thinkingLevel,
+            cwd,
+            externalSessionId: handoffContext ? null : session.externalSessionId,
+            handoffContext,
+            memory: memoryBundle,
+            signal: controller.signal,
+          });
+          activeRun.handle = started;
+          handle = started;
+          if (started.pid && !activeRun.cancelled) {
+            this.deps.store.updateWorker({ workerId: worker.id, pid: started.pid });
+          }
+          if (activeRun.cancelled || controller.signal.aborted) {
+            await started.abort(activeRun.cancelReason ?? 'user_stop');
+          }
+        } catch (err) {
+          startError = err;
+        }
+      })();
+
+      await activeRun.startPromise;
+
+      if (activeRun.cancelled || controller.signal.aborted) {
+        const wasInterrupted = activeRun.cancelKind === 'interrupt_now';
+        const finishedAt = new Date().toISOString();
+        const currentWorker = this.deps.store.getWorker(worker.id);
+        if (currentWorker && currentWorker.status !== 'cancelled') {
+          this.deps.store.updateWorker({
+            workerId: worker.id,
+            status: 'cancelled',
+            finishedAt,
+            durationMs: Date.now() - startedAtMs,
+            errorMessage: activeRun.cancelReason ?? 'user_stop',
+          });
+        }
+        if (this.deps.store.getSession(session.id)) {
+          this.deps.store.updateSession({
+            sessionId: session.id,
+            status: 'aborted',
+            lastActivityAt: finishedAt,
+          });
+          await this.deps.transcripts.append(session.id, {
+            id: makeId('evt'),
+            sessionId: session.id,
+            timestamp: finishedAt,
+            type: 'turn_assistant',
+            turnId,
+            content: '',
+            reasoning: null,
+            harnessId,
+            modelId,
+            thinkingLevel: session.thinkingLevel,
+            aborted: true,
+            ...(wasInterrupted ? { interrupted: true } : {}),
+            memoryInjected,
+          });
+        }
+        return {
+          turnId,
+          workerId: worker.id,
+          text: '',
+          reasoning: null,
+          thinkingTokens: null,
+          thinkingDurationMs: null,
+          aborted: true,
+          ...(wasInterrupted ? { interrupted: true } : {}),
+          commitSha: null,
+          diffSummary: null,
+          memoryInjected,
+        };
+      }
+
+      if (startError || !handle) {
+        const err = startError ?? new Error('Harness failed to start');
+        const finishedAt = new Date().toISOString();
+        const message = err instanceof Error ? err.message : String(err);
+        if (this.deps.store.getWorker(worker.id)) {
+          this.deps.store.updateWorker({
+            workerId: worker.id,
+            status: 'failed',
+            finishedAt,
+            durationMs: Date.now() - startedAtMs,
+            errorMessage: message,
+          });
+        }
+        if (this.deps.store.getSession(session.id)) {
+          this.deps.store.updateSession({
+            sessionId: session.id,
+            status: 'idle',
+            lastActivityAt: finishedAt,
+          });
+          await this.deps.transcripts.append(session.id, {
+            id: makeId('evt'),
+            sessionId: session.id,
+            timestamp: finishedAt,
+            type: 'system_note',
+            level: 'error',
+            message,
+          });
+        }
+        this.deps.eventBus.publish(
+          {
+            type: 'worker.status',
+            workerId: worker.id,
+            sessionId: session.id,
+            status: 'failed',
+            errorMessage: message,
+          },
+          { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
+        );
+        this.deps.eventBus.publish(
+          {
+            type: 'session.error',
+            sessionId: session.id,
+            turnId,
+            workerId: worker.id,
+            level: 'error',
+            message,
+          },
+          { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
+        );
+        throw err;
+      }
+
+      const runHandle: HarnessRunHandle = handle;
+
+      let fullText = '';
+      let reasoning = '';
+      let aborted = false;
+      let errorMessage: string | null = null;
+      let externalSessionId = session.externalSessionId;
+      let hasUsage = false;
+      let thinkingTokens: number | null = null;
+      let thinkingDurationMs: number | null = null;
+      let reasoningStartMs: number | null = null;
+      let reasoningEndMs: number | null = null;
+      let firstNonThinkingMs: number | null = null;
+      const toolTracker = new Map<
+        string,
+        {
+          toolCallId: string;
+          toolName: string;
+          status: 'running' | 'completed' | 'error';
+          inputSummary?: string;
+          rawInput?: unknown;
+          ok?: boolean;
+          outputSummary?: string;
+          rawOutput?: unknown;
+          durationMs?: number;
+          startedAtMs: number;
+        }
+      >();
+      const usageTotals = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estimatedCostUsd: 0,
+      };
+
+      const eventMeta = {
+        sessionId: session.id,
+        itemId: session.itemId ?? undefined,
+        botId: session.botId,
+      };
+
+      // Serialize non-blocking transcript appends so EventBus publishes happen synchronously with 0ms delay.
+      let pendingTranscriptChain = Promise.resolve();
+      const enqueueTranscriptAppend = (
+        entry: Parameters<TranscriptStore['append']>[1],
+      ): void => {
+        pendingTranscriptChain = pendingTranscriptChain
+          .then(async () => {
+            if (this.deps.store.getSession(session.id)) {
+              await this.deps.transcripts.append(session.id, entry);
+            }
+          })
+          .catch(() => undefined);
+      };
+
+      try {
+        for await (const ev of runHandle.events) {
+          if (activeRun.cancelled || controller.signal.aborted) {
+            aborted = true;
+            break;
+          }
+          const nowMs = Date.now();
+          switch (ev.type) {
+            case 'turn_started':
+              if (ev.externalSessionId) {
+                externalSessionId = ev.externalSessionId;
+                activeRun.externalSessionId = ev.externalSessionId;
+                if (this.deps.store.getSession(session.id)) {
+                  this.deps.store.updateSession({
+                    sessionId: session.id,
+                    externalSessionId,
+                  });
+                }
+              }
+              break;
+            case 'text_delta':
+              if (firstNonThinkingMs === null) {
+                firstNonThinkingMs = nowMs;
+              }
+              if (reasoningStartMs !== null && reasoningEndMs === null) {
+                reasoningEndMs = nowMs;
+              }
+              fullText += ev.text;
+              this.deps.eventBus.publish(
+                {
+                  type: 'session.delta',
+                  sessionId: session.id,
+                  turnId,
+                  text: ev.text,
+                },
+                eventMeta,
+              );
+              break;
+            case 'reasoning_delta':
+              if (reasoningStartMs === null) {
+                reasoningStartMs = nowMs;
+              }
+              reasoningEndMs = nowMs;
+              reasoning += ev.text;
+              this.deps.eventBus.publish(
+                {
+                  type: 'session.reasoning',
+                  sessionId: session.id,
+                  turnId,
+                  text: ev.text,
+                },
+                eventMeta,
+              );
+              break;
+            case 'tool_start': {
+              if (firstNonThinkingMs === null) {
+                firstNonThinkingMs = nowMs;
+              }
+              if (reasoningStartMs !== null && reasoningEndMs === null) {
+                reasoningEndMs = nowMs;
+              }
+              const inputSummary =
+                ev.inputSummary ?? summarizeToolInput(ev.toolName, ev.input);
+              const rawInput = truncateRawPayload(ev.input);
+              const existing = toolTracker.get(ev.toolCallId);
+              if (!existing) {
+                toolTracker.set(ev.toolCallId, {
+                  toolCallId: ev.toolCallId,
+                  toolName: ev.toolName,
+                  status: 'running',
+                  ...(inputSummary !== undefined ? { inputSummary } : {}),
+                  ...(rawInput !== undefined ? { rawInput } : {}),
+                  startedAtMs: nowMs,
+                });
+              } else {
+                existing.toolName = ev.toolName || existing.toolName;
+                if (inputSummary !== undefined) existing.inputSummary = inputSummary;
+                if (rawInput !== undefined) existing.rawInput = rawInput;
+              }
+
+              // Publish synchronously first for zero-latency live tool cards
+              this.deps.eventBus.publish(
+                {
+                  type: 'session.tool_call',
+                  sessionId: session.id,
+                  turnId,
+                  toolCallId: ev.toolCallId,
+                  toolName: ev.toolName,
+                  ...(inputSummary !== undefined
+                    ? { inputSummary, argsSummary: inputSummary }
+                    : {}),
+                  ...(rawInput !== undefined ? { rawInput } : {}),
+                },
+                eventMeta,
+              );
+              enqueueTranscriptAppend({
+                id: makeId('evt'),
+                sessionId: session.id,
+                timestamp: new Date(nowMs).toISOString(),
+                type: 'tool_call',
+                turnId,
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                ...(inputSummary !== undefined ? { inputSummary } : {}),
+                ...(rawInput !== undefined ? { rawInput } : {}),
+              });
+              break;
+            }
+            case 'tool_end': {
+              const tracked = toolTracker.get(ev.toolCallId);
+              const toolName = ev.toolName ?? tracked?.toolName ?? 'tool';
+              const outputSummary =
+                ev.outputSummary ?? summarizeToolOutput(ev.output);
+              const rawOutput = truncateRawPayload(ev.output);
+              const toolDurationMs =
+                typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)
+                  ? Math.max(0, Math.round(ev.durationMs))
+                  : tracked
+                    ? Math.max(0, nowMs - tracked.startedAtMs)
+                    : undefined;
+
+              if (tracked) {
+                tracked.status = ev.ok ? 'completed' : 'error';
+                tracked.ok = ev.ok;
+                if (outputSummary !== undefined) tracked.outputSummary = outputSummary;
+                if (rawOutput !== undefined) tracked.rawOutput = rawOutput;
+                if (toolDurationMs !== undefined) tracked.durationMs = toolDurationMs;
+              } else {
+                toolTracker.set(ev.toolCallId, {
+                  toolCallId: ev.toolCallId,
+                  toolName,
+                  status: ev.ok ? 'completed' : 'error',
+                  ok: ev.ok,
+                  ...(outputSummary !== undefined ? { outputSummary } : {}),
+                  ...(rawOutput !== undefined ? { rawOutput } : {}),
+                  ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+                  startedAtMs: nowMs,
+                });
+              }
+
+              // Publish synchronously first for zero-latency live tool result updates
+              this.deps.eventBus.publish(
+                {
+                  type: 'session.tool_result',
+                  sessionId: session.id,
+                  turnId,
+                  toolCallId: ev.toolCallId,
+                  toolName,
+                  ok: ev.ok,
+                  ...(outputSummary !== undefined ? { outputSummary } : {}),
+                  ...(rawOutput !== undefined ? { rawOutput } : {}),
+                  ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+                },
+                eventMeta,
+              );
+              enqueueTranscriptAppend({
+                id: makeId('evt'),
+                sessionId: session.id,
+                timestamp: new Date(nowMs).toISOString(),
+                type: 'tool_result',
+                turnId,
+                toolCallId: ev.toolCallId,
+                toolName,
+                ok: ev.ok,
+                ...(outputSummary !== undefined ? { outputSummary } : {}),
+                ...(rawOutput !== undefined ? { rawOutput } : {}),
+                ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+              });
+              break;
+            }
+            case 'usage':
+              hasUsage = true;
+              usageTotals.inputTokens += ev.inputTokens;
+              usageTotals.outputTokens += ev.outputTokens;
+              usageTotals.cacheReadTokens += ev.cacheReadTokens ?? 0;
+              usageTotals.cacheWriteTokens += ev.cacheWriteTokens ?? 0;
+              usageTotals.estimatedCostUsd += ev.estimatedCostUsd ?? 0;
+              if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
+                thinkingTokens = (thinkingTokens ?? 0) + ev.thinkingTokens;
+              }
+              break;
+            case 'turn_completed':
+              if (ev.finalText && !fullText) {
+                fullText = ev.finalText;
+              }
+              if (ev.externalSessionId) {
+                externalSessionId = ev.externalSessionId;
+                activeRun.externalSessionId = ev.externalSessionId;
+              }
+              if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
+                thinkingTokens = ev.thinkingTokens;
+              }
+              if (
+                typeof ev.thinkingDurationMs === 'number' &&
+                ev.thinkingDurationMs > 0
+              ) {
+                thinkingDurationMs = Math.round(ev.thinkingDurationMs);
+              }
+              break;
+            case 'aborted':
+              aborted = true;
+              break;
+            case 'error':
+              errorMessage = ev.message;
+              break;
+          }
+        }
+      } finally {
+        await pendingTranscriptChain;
+      }
+
+      if (thinkingDurationMs === null) {
+        if (reasoningStartMs !== null) {
+          const endMs = reasoningEndMs ?? firstNonThinkingMs ?? Date.now();
+          thinkingDurationMs = Math.max(1, endMs - reasoningStartMs);
+        } else if (thinkingTokens !== null && thinkingTokens > 0) {
+          const endMs = firstNonThinkingMs ?? Date.now();
+          thinkingDurationMs = Math.max(1, endMs - startedAtMs);
+        }
+      }
+
+      const completedToolCalls = Array.from(toolTracker.values()).map((tc) => ({
+        toolCallId: tc.toolCallId,
+        toolName: tc.toolName,
+        status:
+          tc.status === 'running'
+            ? tc.ok === false
+              ? ('error' as const)
+              : ('completed' as const)
+            : tc.status,
+        ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
+        ...(tc.ok !== undefined ? { ok: tc.ok } : {}),
+        ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
+        ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+      }));
+
+      // If the session was deleted while this turn was aborting, exit cleanly without
+      // writing back to removed SQLite rows or recreating its JSONL transcript.
+      if (!this.deps.store.getSession(session.id)) {
+        return {
+          turnId,
+          workerId: worker.id,
+          text: fullText,
+          reasoning: reasoning || null,
+          thinkingTokens,
+          thinkingDurationMs,
+          ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
+          aborted: true,
+          commitSha: null,
+          diffSummary: null,
+          memoryInjected,
+        };
+      }
+
+      const finishedAt = new Date().toISOString();
+      const durationMs = Date.now() - startedAtMs;
+      const currentWorker = this.deps.store.getWorker(worker.id);
+      const wasInterrupted = activeRun.cancelKind === 'interrupt_now';
+
+      let turnCommitSha: string | null = null;
+      let turnDiffSummary: TurnDiffSummary | null = null;
+
+      if (
+        aborted ||
+        activeRun.cancelled ||
+        controller.signal.aborted ||
+        currentWorker?.status === 'cancelled'
+      ) {
+        aborted = true;
+        if (currentWorker && currentWorker.status !== 'cancelled') {
+          this.deps.store.updateWorker({
+            workerId: worker.id,
+            status: 'cancelled',
+            finishedAt,
+            durationMs,
+          });
+        }
         this.deps.store.updateSession({
           sessionId: session.id,
           status: 'aborted',
+          externalSessionId,
           lastActivityAt: finishedAt,
         });
+
         await this.deps.transcripts.append(session.id, {
           id: makeId('evt'),
           sessionId: session.id,
           timestamp: finishedAt,
           type: 'turn_assistant',
           turnId,
-          content: '',
-          reasoning: null,
+          content: fullText,
+          reasoning: reasoning || null,
+          ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+          ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
           harnessId,
           modelId,
           thinkingLevel: session.thinkingLevel,
           aborted: true,
+          ...(wasInterrupted ? { interrupted: true } : {}),
           memoryInjected,
         });
-      }
-      return {
-        turnId,
-        workerId: worker.id,
-        text: '',
-        reasoning: null,
-        thinkingTokens: null,
-        thinkingDurationMs: null,
-        aborted: true,
-        commitSha: null,
-        diffSummary: null,
-        memoryInjected,
-      };
-    }
-
-    if (startError || !handle) {
-      releaseActiveRun();
-      const err = startError ?? new Error('Harness failed to start');
-      const finishedAt = new Date().toISOString();
-      const message = err instanceof Error ? err.message : String(err);
-      if (this.deps.store.getWorker(worker.id)) {
+      } else if (errorMessage) {
         this.deps.store.updateWorker({
           workerId: worker.id,
           status: 'failed',
           finishedAt,
-          durationMs: Date.now() - startedAtMs,
-          errorMessage: message,
+          durationMs,
+          errorMessage,
         });
-      }
-      if (this.deps.store.getSession(session.id)) {
         this.deps.store.updateSession({
           sessionId: session.id,
           status: 'idle',
+          externalSessionId,
           lastActivityAt: finishedAt,
         });
         await this.deps.transcripts.append(session.id, {
@@ -931,544 +1793,154 @@ export class ControlPlane {
           timestamp: finishedAt,
           type: 'system_note',
           level: 'error',
-          message,
+          message: errorMessage,
         });
-      }
-      this.deps.eventBus.publish(
-        {
-          type: 'worker.status',
+        this.deps.eventBus.publish(
+          {
+            type: 'worker.status',
+            workerId: worker.id,
+            sessionId: session.id,
+            status: 'failed',
+            errorMessage,
+          },
+          eventMeta,
+        );
+        this.deps.eventBus.publish(
+          {
+            type: 'session.error',
+            sessionId: session.id,
+            turnId,
+            workerId: worker.id,
+            level: 'error',
+            message: errorMessage,
+          },
+          eventMeta,
+        );
+        throw new TinaError('INTERNAL_ERROR', errorMessage);
+      } else {
+        if (diffTargetDir) {
+          const headAfter = await getGitHeadSha(diffTargetDir);
+          const liveDiff = await summarizeWorktreeDiff({ worktreePath: diffTargetDir });
+          if (liveDiff) {
+            turnDiffSummary = liveDiff;
+            if (headAfter && headAfter !== headBefore) {
+              turnCommitSha = headAfter;
+              turnDiffSummary = { ...liveDiff, commitSha: headAfter };
+            }
+          } else if (headAfter && headAfter !== headBefore) {
+            turnCommitSha = headAfter;
+            turnDiffSummary = await summarizeWorktreeDiff({
+              worktreePath: diffTargetDir,
+              commitSha: headAfter,
+            });
+          }
+        }
+
+        this.deps.store.updateWorker({
           workerId: worker.id,
+          status: 'completed',
+          finishedAt,
+          durationMs,
+          exitCode: 0,
+        });
+        this.deps.store.updateSession({
           sessionId: session.id,
-          status: 'failed',
-          errorMessage: message,
-        },
-        { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
-      );
-      this.deps.eventBus.publish(
-        {
-          type: 'session.error',
+          status: 'idle',
+          externalSessionId,
+          lastActivityAt: finishedAt,
+        });
+
+        await this.deps.transcripts.append(session.id, {
+          id: makeId('evt'),
           sessionId: session.id,
+          timestamp: finishedAt,
+          type: 'turn_assistant',
           turnId,
-          workerId: worker.id,
-          level: 'error',
-          message,
-        },
-        { sessionId: session.id, itemId: session.itemId ?? undefined, botId: session.botId },
-      );
-      throw err;
-    }
+          content: fullText,
+          reasoning: reasoning || null,
+          ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+          ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+          harnessId,
+          modelId,
+          thinkingLevel: session.thinkingLevel,
+          aborted: false,
+          commitSha: turnCommitSha,
+          diffSummary: turnDiffSummary,
+          memoryInjected,
+        });
 
-    const runHandle: HarnessRunHandle = handle;
-
-    let fullText = '';
-    let reasoning = '';
-    let aborted = false;
-    let errorMessage: string | null = null;
-    let externalSessionId = session.externalSessionId;
-    let hasUsage = false;
-    let thinkingTokens: number | null = null;
-    let thinkingDurationMs: number | null = null;
-    let reasoningStartMs: number | null = null;
-    let reasoningEndMs: number | null = null;
-    let firstNonThinkingMs: number | null = null;
-    const toolTracker = new Map<
-      string,
-      {
-        toolCallId: string;
-        toolName: string;
-        status: 'running' | 'completed' | 'error';
-        inputSummary?: string;
-        rawInput?: unknown;
-        ok?: boolean;
-        outputSummary?: string;
-        rawOutput?: unknown;
-        durationMs?: number;
-        startedAtMs: number;
-      }
-    >();
-    const usageTotals = {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      estimatedCostUsd: 0,
-    };
-
-    const eventMeta = {
-      sessionId: session.id,
-      itemId: session.itemId ?? undefined,
-      botId: session.botId,
-    };
-
-    // Serialize non-blocking transcript appends so EventBus publishes happen synchronously with 0ms delay.
-    let pendingTranscriptChain = Promise.resolve();
-    const enqueueTranscriptAppend = (
-      entry: Parameters<TranscriptStore['append']>[1],
-    ): void => {
-      pendingTranscriptChain = pendingTranscriptChain
-        .then(async () => {
-          if (this.deps.store.getSession(session.id)) {
-            await this.deps.transcripts.append(session.id, entry);
-          }
-        })
-        .catch(() => undefined);
-    };
-
-    try {
-      for await (const ev of runHandle.events) {
-        if (activeRun.cancelled || controller.signal.aborted) {
-          aborted = true;
-          break;
+        if (hasUsage) {
+          this.deps.store.recordUsage({
+            sessionId: session.id,
+            workerId: worker.id,
+            botId: session.botId,
+            itemId: session.itemId,
+            harnessId,
+            modelId,
+            inputTokens: usageTotals.inputTokens,
+            outputTokens: usageTotals.outputTokens,
+            cacheReadTokens: usageTotals.cacheReadTokens,
+            cacheWriteTokens: usageTotals.cacheWriteTokens,
+            estimatedCostUsd: usageTotals.estimatedCostUsd,
+            durationMs,
+          });
         }
-        const nowMs = Date.now();
-        switch (ev.type) {
-          case 'turn_started':
-            if (ev.externalSessionId) {
-              externalSessionId = ev.externalSessionId;
-            }
-            break;
-          case 'text_delta':
-            if (firstNonThinkingMs === null) {
-              firstNonThinkingMs = nowMs;
-            }
-            if (reasoningStartMs !== null && reasoningEndMs === null) {
-              reasoningEndMs = nowMs;
-            }
-            fullText += ev.text;
-            this.deps.eventBus.publish(
-              {
-                type: 'session.delta',
-                sessionId: session.id,
-                turnId,
-                text: ev.text,
-              },
-              eventMeta,
-            );
-            break;
-          case 'reasoning_delta':
-            if (reasoningStartMs === null) {
-              reasoningStartMs = nowMs;
-            }
-            reasoningEndMs = nowMs;
-            reasoning += ev.text;
-            this.deps.eventBus.publish(
-              {
-                type: 'session.reasoning',
-                sessionId: session.id,
-                turnId,
-                text: ev.text,
-              },
-              eventMeta,
-            );
-            break;
-          case 'tool_start': {
-            if (firstNonThinkingMs === null) {
-              firstNonThinkingMs = nowMs;
-            }
-            if (reasoningStartMs !== null && reasoningEndMs === null) {
-              reasoningEndMs = nowMs;
-            }
-            const inputSummary =
-              ev.inputSummary ?? summarizeToolInput(ev.toolName, ev.input);
-            const rawInput = truncateRawPayload(ev.input);
-            const existing = toolTracker.get(ev.toolCallId);
-            if (!existing) {
-              toolTracker.set(ev.toolCallId, {
-                toolCallId: ev.toolCallId,
-                toolName: ev.toolName,
-                status: 'running',
-                ...(inputSummary !== undefined ? { inputSummary } : {}),
-                ...(rawInput !== undefined ? { rawInput } : {}),
-                startedAtMs: nowMs,
-              });
-            } else {
-              existing.toolName = ev.toolName || existing.toolName;
-              if (inputSummary !== undefined) existing.inputSummary = inputSummary;
-              if (rawInput !== undefined) existing.rawInput = rawInput;
-            }
 
-            // Publish synchronously first for zero-latency live tool cards
-            this.deps.eventBus.publish(
-              {
-                type: 'session.tool_call',
-                sessionId: session.id,
-                turnId,
-                toolCallId: ev.toolCallId,
-                toolName: ev.toolName,
-                ...(inputSummary !== undefined
-                  ? { inputSummary, argsSummary: inputSummary }
-                  : {}),
-                ...(rawInput !== undefined ? { rawInput } : {}),
-              },
-              eventMeta,
-            );
-            enqueueTranscriptAppend({
-              id: makeId('evt'),
-              sessionId: session.id,
-              timestamp: new Date(nowMs).toISOString(),
-              type: 'tool_call',
-              turnId,
-              toolCallId: ev.toolCallId,
-              toolName: ev.toolName,
-              ...(inputSummary !== undefined ? { inputSummary } : {}),
-              ...(rawInput !== undefined ? { rawInput } : {}),
-            });
-            break;
-          }
-          case 'tool_end': {
-            const tracked = toolTracker.get(ev.toolCallId);
-            const toolName = ev.toolName ?? tracked?.toolName ?? 'tool';
-            const outputSummary =
-              ev.outputSummary ?? summarizeToolOutput(ev.output);
-            const rawOutput = truncateRawPayload(ev.output);
-            const toolDurationMs =
-              typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)
-                ? Math.max(0, Math.round(ev.durationMs))
-                : tracked
-                  ? Math.max(0, nowMs - tracked.startedAtMs)
-                  : undefined;
-
-            if (tracked) {
-              tracked.status = ev.ok ? 'completed' : 'error';
-              tracked.ok = ev.ok;
-              if (outputSummary !== undefined) tracked.outputSummary = outputSummary;
-              if (rawOutput !== undefined) tracked.rawOutput = rawOutput;
-              if (toolDurationMs !== undefined) tracked.durationMs = toolDurationMs;
-            } else {
-              toolTracker.set(ev.toolCallId, {
-                toolCallId: ev.toolCallId,
-                toolName,
-                status: ev.ok ? 'completed' : 'error',
-                ok: ev.ok,
-                ...(outputSummary !== undefined ? { outputSummary } : {}),
-                ...(rawOutput !== undefined ? { rawOutput } : {}),
-                ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
-                startedAtMs: nowMs,
-              });
-            }
-
-            // Publish synchronously first for zero-latency live tool result updates
-            this.deps.eventBus.publish(
-              {
-                type: 'session.tool_result',
-                sessionId: session.id,
-                turnId,
-                toolCallId: ev.toolCallId,
-                toolName,
-                ok: ev.ok,
-                ...(outputSummary !== undefined ? { outputSummary } : {}),
-                ...(rawOutput !== undefined ? { rawOutput } : {}),
-                ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
-              },
-              eventMeta,
-            );
-            enqueueTranscriptAppend({
-              id: makeId('evt'),
-              sessionId: session.id,
-              timestamp: new Date(nowMs).toISOString(),
-              type: 'tool_result',
-              turnId,
-              toolCallId: ev.toolCallId,
-              toolName,
-              ok: ev.ok,
-              ...(outputSummary !== undefined ? { outputSummary } : {}),
-              ...(rawOutput !== undefined ? { rawOutput } : {}),
-              ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
-            });
-            break;
-          }
-          case 'usage':
-            hasUsage = true;
-            usageTotals.inputTokens += ev.inputTokens;
-            usageTotals.outputTokens += ev.outputTokens;
-            usageTotals.cacheReadTokens += ev.cacheReadTokens ?? 0;
-            usageTotals.cacheWriteTokens += ev.cacheWriteTokens ?? 0;
-            usageTotals.estimatedCostUsd += ev.estimatedCostUsd ?? 0;
-            if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
-              thinkingTokens = (thinkingTokens ?? 0) + ev.thinkingTokens;
-            }
-            break;
-          case 'turn_completed':
-            if (ev.finalText && !fullText) {
-              fullText = ev.finalText;
-            }
-            if (ev.externalSessionId) {
-              externalSessionId = ev.externalSessionId;
-            }
-            if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
-              thinkingTokens = ev.thinkingTokens;
-            }
-            if (
-              typeof ev.thinkingDurationMs === 'number' &&
-              ev.thinkingDurationMs > 0
-            ) {
-              thinkingDurationMs = Math.round(ev.thinkingDurationMs);
-            }
-            break;
-          case 'aborted':
-            aborted = true;
-            break;
-          case 'error':
-            errorMessage = ev.message;
-            break;
-        }
+        this.deps.eventBus.publish(
+          {
+            type: 'worker.status',
+            workerId: worker.id,
+            sessionId: session.id,
+            status: 'completed',
+            exitCode: 0,
+          },
+          eventMeta,
+        );
+        this.deps.eventBus.publish(
+          {
+            type: 'session.turn_completed',
+            sessionId: session.id,
+            turnId,
+            inputTokens: hasUsage ? usageTotals.inputTokens : undefined,
+            outputTokens: hasUsage ? usageTotals.outputTokens : undefined,
+            ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+            ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+            commitSha: turnCommitSha,
+            diffSummary: turnDiffSummary,
+            memoryInjected,
+          },
+          eventMeta,
+        );
       }
-    } finally {
-      releaseActiveRun();
-      await pendingTranscriptChain;
-    }
 
-    if (thinkingDurationMs === null) {
-      if (reasoningStartMs !== null) {
-        const endMs = reasoningEndMs ?? firstNonThinkingMs ?? Date.now();
-        thinkingDurationMs = Math.max(1, endMs - reasoningStartMs);
-      } else if (thinkingTokens !== null && thinkingTokens > 0) {
-        const endMs = firstNonThinkingMs ?? Date.now();
-        thinkingDurationMs = Math.max(1, endMs - startedAtMs);
-      }
-    }
-
-    const completedToolCalls = Array.from(toolTracker.values()).map((tc) => ({
-      toolCallId: tc.toolCallId,
-      toolName: tc.toolName,
-      status:
-        tc.status === 'running'
-          ? tc.ok === false
-            ? ('error' as const)
-            : ('completed' as const)
-          : tc.status,
-      ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
-      ...(tc.ok !== undefined ? { ok: tc.ok } : {}),
-      ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
-      ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
-    }));
-
-    // If the session was deleted while this turn was aborting, exit cleanly without
-    // writing back to removed SQLite rows or recreating its JSONL transcript.
-    if (!this.deps.store.getSession(session.id)) {
       return {
         turnId,
         workerId: worker.id,
         text: fullText,
         reasoning: reasoning || null,
-        thinkingTokens,
-        thinkingDurationMs,
+        ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+        ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
         ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
-        aborted: true,
-        commitSha: null,
-        diffSummary: null,
-        memoryInjected,
-      };
-    }
-
-    const finishedAt = new Date().toISOString();
-    const durationMs = Date.now() - startedAtMs;
-    const currentWorker = this.deps.store.getWorker(worker.id);
-
-    let turnCommitSha: string | null = null;
-    let turnDiffSummary: TurnDiffSummary | null = null;
-
-    if (
-      aborted ||
-      activeRun.cancelled ||
-      controller.signal.aborted ||
-      currentWorker?.status === 'cancelled'
-    ) {
-      aborted = true;
-      if (currentWorker && currentWorker.status !== 'cancelled') {
-        this.deps.store.updateWorker({
-          workerId: worker.id,
-          status: 'cancelled',
-          finishedAt,
-          durationMs,
-        });
-      }
-      this.deps.store.updateSession({
-        sessionId: session.id,
-        status: 'aborted',
-        externalSessionId,
-        lastActivityAt: finishedAt,
-      });
-
-      await this.deps.transcripts.append(session.id, {
-        id: makeId('evt'),
-        sessionId: session.id,
-        timestamp: finishedAt,
-        type: 'turn_assistant',
-        turnId,
-        content: fullText,
-        reasoning: reasoning || null,
-        ...(thinkingTokens !== null ? { thinkingTokens } : {}),
-        ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
-        harnessId,
-        modelId,
-        thinkingLevel: session.thinkingLevel,
-        aborted: true,
-        memoryInjected,
-      });
-    } else if (errorMessage) {
-      this.deps.store.updateWorker({
-        workerId: worker.id,
-        status: 'failed',
-        finishedAt,
-        durationMs,
-        errorMessage,
-      });
-      this.deps.store.updateSession({
-        sessionId: session.id,
-        status: 'idle',
-        externalSessionId,
-        lastActivityAt: finishedAt,
-      });
-      await this.deps.transcripts.append(session.id, {
-        id: makeId('evt'),
-        sessionId: session.id,
-        timestamp: finishedAt,
-        type: 'system_note',
-        level: 'error',
-        message: errorMessage,
-      });
-      this.deps.eventBus.publish(
-        {
-          type: 'worker.status',
-          workerId: worker.id,
-          sessionId: session.id,
-          status: 'failed',
-          errorMessage,
-        },
-        eventMeta,
-      );
-      this.deps.eventBus.publish(
-        {
-          type: 'session.error',
-          sessionId: session.id,
-          turnId,
-          workerId: worker.id,
-          level: 'error',
-          message: errorMessage,
-        },
-        eventMeta,
-      );
-      throw new TinaError('INTERNAL_ERROR', errorMessage);
-    } else {
-      if (diffTargetDir) {
-        const headAfter = await getGitHeadSha(diffTargetDir);
-        const liveDiff = await summarizeWorktreeDiff({ worktreePath: diffTargetDir });
-        if (liveDiff) {
-          turnDiffSummary = liveDiff;
-          if (headAfter && headAfter !== headBefore) {
-            turnCommitSha = headAfter;
-            turnDiffSummary = { ...liveDiff, commitSha: headAfter };
-          }
-        } else if (headAfter && headAfter !== headBefore) {
-          turnCommitSha = headAfter;
-          turnDiffSummary = await summarizeWorktreeDiff({
-            worktreePath: diffTargetDir,
-            commitSha: headAfter,
-          });
-        }
-      }
-
-      this.deps.store.updateWorker({
-        workerId: worker.id,
-        status: 'completed',
-        finishedAt,
-        durationMs,
-        exitCode: 0,
-      });
-      this.deps.store.updateSession({
-        sessionId: session.id,
-        status: 'idle',
-        externalSessionId,
-        lastActivityAt: finishedAt,
-      });
-
-      await this.deps.transcripts.append(session.id, {
-        id: makeId('evt'),
-        sessionId: session.id,
-        timestamp: finishedAt,
-        type: 'turn_assistant',
-        turnId,
-        content: fullText,
-        reasoning: reasoning || null,
-        ...(thinkingTokens !== null ? { thinkingTokens } : {}),
-        ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
-        harnessId,
-        modelId,
-        thinkingLevel: session.thinkingLevel,
-        aborted: false,
+        aborted,
+        ...(aborted && wasInterrupted ? { interrupted: true } : {}),
         commitSha: turnCommitSha,
         diffSummary: turnDiffSummary,
         memoryInjected,
-      });
-
-      if (hasUsage) {
-        this.deps.store.recordUsage({
-          sessionId: session.id,
-          workerId: worker.id,
-          botId: session.botId,
-          itemId: session.itemId,
-          harnessId,
-          modelId,
-          inputTokens: usageTotals.inputTokens,
-          outputTokens: usageTotals.outputTokens,
-          cacheReadTokens: usageTotals.cacheReadTokens,
-          cacheWriteTokens: usageTotals.cacheWriteTokens,
-          estimatedCostUsd: usageTotals.estimatedCostUsd,
-          durationMs,
-        });
-      }
-
-      this.deps.eventBus.publish(
-        {
-          type: 'worker.status',
-          workerId: worker.id,
-          sessionId: session.id,
-          status: 'completed',
-          exitCode: 0,
-        },
-        eventMeta,
-      );
-      this.deps.eventBus.publish(
-        {
-          type: 'session.turn_completed',
-          sessionId: session.id,
-          turnId,
-          inputTokens: hasUsage ? usageTotals.inputTokens : undefined,
-          outputTokens: hasUsage ? usageTotals.outputTokens : undefined,
-          ...(thinkingTokens !== null ? { thinkingTokens } : {}),
-          ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
-          commitSha: turnCommitSha,
-          diffSummary: turnDiffSummary,
-          memoryInjected,
-        },
-        eventMeta,
-      );
+        ...(hasUsage
+          ? {
+              usage: {
+                inputTokens: usageTotals.inputTokens,
+                outputTokens: usageTotals.outputTokens,
+                ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+                estimatedCostUsd: usageTotals.estimatedCostUsd,
+              },
+            }
+          : {}),
+      };
+    } finally {
+      releaseActiveRun();
+      activeRun.resolveCompletion();
     }
-
-    return {
-      turnId,
-      workerId: worker.id,
-      text: fullText,
-      reasoning: reasoning || null,
-      ...(thinkingTokens !== null ? { thinkingTokens } : {}),
-      ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
-      ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
-      aborted,
-      commitSha: turnCommitSha,
-      diffSummary: turnDiffSummary,
-      memoryInjected,
-      ...(hasUsage
-        ? {
-            usage: {
-              inputTokens: usageTotals.inputTokens,
-              outputTokens: usageTotals.outputTokens,
-              ...(thinkingTokens !== null ? { thinkingTokens } : {}),
-              estimatedCostUsd: usageTotals.estimatedCostUsd,
-            },
-          }
-        : {}),
-    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1480,8 +1952,12 @@ export class ControlPlane {
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
-    if (this.activeRuns.has(sessionId)) {
-      await this.stopSession(sessionId, 'session_deleted');
+    this.clearSessionQueue(sessionId, true);
+    if (this.activeRuns.has(sessionId) || this.startingSessions.has(sessionId)) {
+      await this.stopSession(sessionId, 'session_deleted', {
+        cancelKind: 'system',
+        waitForCompletion: true,
+      });
     }
     this.pendingHandoffs.delete(sessionId);
     return this.deps.store.deleteSession(sessionId);
@@ -1490,15 +1966,23 @@ export class ControlPlane {
   async stopSession(
     sessionId: string,
     reason = 'user_stop',
+    options?: { cancelKind?: CancelKind; waitForCompletion?: boolean },
   ): Promise<{ stopped: boolean; workerIds: string[] }> {
     const active = this.activeRuns.get(sessionId);
     if (!active) {
+      if (this.startingSessions.has(sessionId)) {
+        this.cancelledStartingSessions.add(sessionId);
+        return { stopped: true, workerIds: [] };
+      }
       return { stopped: false, workerIds: [] };
     }
+
+    const cancelKind: CancelKind = options?.cancelKind ?? 'manual_stop';
 
     if (!active.stopPromise) {
       active.cancelled = true;
       active.cancelReason = reason;
+      active.cancelKind = cancelKind;
       active.stopPromise = (async () => {
         try {
           active.controller.abort();
@@ -1511,6 +1995,10 @@ export class ControlPlane {
               await startedHandle.abort(reason);
             }
           }
+
+          // Wait for executeTurn to flush partial JSONL (thinking/tools/partialText)
+          // and persist externalSessionId before returning or launching an interrupt turn.
+          await active.completionPromise;
 
           const now = new Date().toISOString();
           const session = this.deps.store.getSession(sessionId);
@@ -1561,6 +2049,7 @@ export class ControlPlane {
               turnId: active.turnId,
               workerId: active.workerId,
               reason,
+              ...(cancelKind === 'interrupt_now' ? { interrupted: true } : {}),
             },
             meta,
           );
@@ -2399,8 +2888,9 @@ export class ControlPlane {
     const now = new Date().toISOString();
 
     for (const sess of itemSessions) {
+      this.clearSessionQueue(sess.id);
       if (this.activeRuns.has(sess.id)) {
-        await this.stopSession(sess.id, `item_${targetStatus}`);
+        await this.stopSession(sess.id, `item_${targetStatus}`, { cancelKind: 'system' });
       }
 
       if (sess.status !== 'archived') {
@@ -2648,8 +3138,9 @@ export class ControlPlane {
       );
     }
 
+    this.clearSessionQueue(target.id);
     if (this.activeRuns.has(target.id)) {
-      await this.stopSession(target.id, 'session_rollover');
+      await this.stopSession(target.id, 'session_rollover', { cancelKind: 'system' });
     }
 
     const reason: SessionRolloverReason = input?.reason ?? 'manual';

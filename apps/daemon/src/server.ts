@@ -138,6 +138,25 @@ export class TinaDaemon {
         deleted: await controlPlane.deleteSession(params.sessionId),
       }))
       .register('sessions.send', (params) => controlPlane.sendMessage(params))
+      .register('turns.send', (params) => controlPlane.sendMessage(params))
+      .register('sessions.queueList', (params) =>
+        controlPlane.listQueuedMessages(params.sessionId),
+      )
+      .register('turns.queueList', (params) =>
+        controlPlane.listQueuedMessages(params.sessionId),
+      )
+      .register('sessions.queueRemove', (params) =>
+        controlPlane.removeQueuedMessage(params.sessionId, params.queueId),
+      )
+      .register('turns.queueRemove', (params) =>
+        controlPlane.removeQueuedMessage(params.sessionId, params.queueId),
+      )
+      .register('sessions.queueInterruptNow', (params) =>
+        controlPlane.interruptNowQueuedMessage(params.sessionId, params.queueId),
+      )
+      .register('turns.queueInterruptNow', (params) =>
+        controlPlane.interruptNowQueuedMessage(params.sessionId, params.queueId),
+      )
       .register('sessions.dispatch', (params) => controlPlane.dispatchSession(params))
       .register('sessions.list', (params) => ({
         sessions: store.listSessions(params),
@@ -178,6 +197,9 @@ export class TinaDaemon {
         controlPlane.switchHarness(params),
       )
       .register('sessions.stop', (params) =>
+        controlPlane.stopSession(params.sessionId, params.reason),
+      )
+      .register('turns.cancel', (params) =>
         controlPlane.stopSession(params.sessionId, params.reason),
       )
       .register('workers.list', (params) => ({ workers: store.listWorkers(params) }))

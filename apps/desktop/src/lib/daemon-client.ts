@@ -224,6 +224,7 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       'session.tool_result',
       'session.turn_completed',
       'session.aborted',
+      'session.queue_updated',
       'session.error',
       'session.model_switched',
       'session.harness_switched',

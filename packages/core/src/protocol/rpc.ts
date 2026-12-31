@@ -9,6 +9,7 @@ import type {
   ChannelType,
   CronJob,
   CronTriggerResult,
+  DeliveryMode,
   FilterRule,
   FilterRuleAction,
   GlobalGuardrailSettings,
@@ -22,6 +23,7 @@ import type {
   ItemStatus,
   MemoryInjectionSummary,
   Project,
+  QueuedMessage,
   Session,
   SessionKind,
   SessionRolloverReason,
@@ -129,6 +131,7 @@ export interface SessionTurnResult {
     durationMs?: number;
   }>;
   aborted: boolean;
+  interrupted?: boolean;
   commitSha?: string | null;
   diffSummary?: TurnDiffSummary | null;
   memoryInjected?: MemoryInjectionSummary;
@@ -377,13 +380,58 @@ export interface RpcMethodMap {
       thinkingLevel?: ThinkingLevel;
       cwd?: string;
       execute?: boolean;
+      deliveryMode?: DeliveryMode;
     };
     result: {
       session: Session;
       turn?: SessionTurnResult;
+      queued?: boolean;
+      queueItem?: QueuedMessage;
+      queueLength?: number;
+      steered?: boolean;
       syncedItemId?: string | null;
       syncedSessionId?: string | null;
       rollover?: SessionRolloverResult | null;
+    };
+  };
+  'turns.send': {
+    params: RpcMethodMap['sessions.send']['params'];
+    result: RpcMethodMap['sessions.send']['result'];
+  };
+  'sessions.queueList': {
+    params: { sessionId: string };
+    result: { sessionId: string; queue: QueuedMessage[] };
+  };
+  'turns.queueList': {
+    params: { sessionId: string };
+    result: { sessionId: string; queue: QueuedMessage[] };
+  };
+  'sessions.queueRemove': {
+    params: { sessionId: string; queueId: string };
+    result: { sessionId: string; removed: boolean; queue: QueuedMessage[] };
+  };
+  'turns.queueRemove': {
+    params: { sessionId: string; queueId: string };
+    result: { sessionId: string; removed: boolean; queue: QueuedMessage[] };
+  };
+  'sessions.queueInterruptNow': {
+    params: { sessionId: string; queueId: string };
+    result: {
+      session: Session;
+      interrupted: boolean;
+      steered?: boolean;
+      queueItem: QueuedMessage;
+      queue: QueuedMessage[];
+    };
+  };
+  'turns.queueInterruptNow': {
+    params: { sessionId: string; queueId: string };
+    result: {
+      session: Session;
+      interrupted: boolean;
+      steered?: boolean;
+      queueItem: QueuedMessage;
+      queue: QueuedMessage[];
     };
   };
   'sessions.dispatch': {
@@ -392,6 +440,7 @@ export interface RpcMethodMap {
       itemId: string;
       projectId?: string | null;
       prompt?: string;
+      attachments?: Array<{ path: string; mimeType?: string }>;
       execute?: boolean;
       harnessId?: HarnessId;
       modelId?: string;
@@ -401,11 +450,16 @@ export interface RpcMethodMap {
       worktreeSlug?: string;
       baseRef?: string;
       repoPath?: string;
+      deliveryMode?: DeliveryMode;
     };
     result: {
       session: Session;
       created: boolean;
       turn?: SessionTurnResult;
+      queued?: boolean;
+      queueItem?: QueuedMessage;
+      queueLength?: number;
+      steered?: boolean;
     };
   };
   'sessions.list': {
@@ -467,6 +521,10 @@ export interface RpcMethodMap {
     };
   };
   'sessions.stop': {
+    params: { sessionId: string; reason?: string };
+    result: { stopped: boolean; workerIds: string[] };
+  };
+  'turns.cancel': {
     params: { sessionId: string; reason?: string };
     result: { stopped: boolean; workerIds: string[] };
   };

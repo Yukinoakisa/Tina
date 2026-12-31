@@ -40,6 +40,7 @@ export interface TurnAssistantEntry extends TranscriptBaseEntry {
   modelId: string;
   thinkingLevel: ThinkingLevel;
   aborted?: boolean;
+  interrupted?: boolean;
   commitSha?: string | null;
   diffSummary?: TurnDiffSummary | null;
   memoryInjected?: MemoryInjectionSummary | null;
@@ -181,6 +182,7 @@ export interface TranscriptTurnSummary {
   modelId?: string;
   thinkingLevel?: ThinkingLevel;
   aborted?: boolean;
+  interrupted?: boolean;
   commitSha?: string | null;
   diffSummary?: TurnDiffSummary | null;
   memoryInjected?: MemoryInjectionSummary | null;
@@ -301,6 +303,7 @@ export function reconstructActiveTurns(
         modelId: entry.modelId,
         thinkingLevel: entry.thinkingLevel,
         ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
+        ...(entry.interrupted !== undefined ? { interrupted: entry.interrupted } : {}),
         ...(entry.commitSha !== undefined ? { commitSha: entry.commitSha } : {}),
         ...(entry.diffSummary !== undefined ? { diffSummary: entry.diffSummary } : {}),
         ...(entry.memoryInjected !== undefined

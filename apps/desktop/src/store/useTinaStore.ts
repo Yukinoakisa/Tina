@@ -21,6 +21,7 @@ import {
   type CronJob,
   type CronTriggerResult,
   type DaemonEventEnvelope,
+  type DeliveryMode,
   type FilterRule,
   type FilterRuleAction,
   type GlobalGuardrailSettings,
@@ -38,6 +39,7 @@ import {
   type PreviewFileResult,
   type PreviewTarget,
   type Project,
+  type QueuedMessage,
   type Session,
   type SessionRolloverResult,
   type ThemeMode,
@@ -172,6 +174,7 @@ export interface TinaStoreValue {
   // Transcripts & Streaming
   turnsBySessionId: Record<string, TranscriptTurnSummary[]>;
   streamingBySessionId: Record<string, StreamingBuffer>;
+  queueBySessionId: Record<string, QueuedMessage[]>;
   pendingItemByItemId: Record<string, PendingItemOptimisticTurn>;
   liveSessionIdByItemId: Record<string, string>;
   itemErrorsByItemId: Record<string, string>;
@@ -180,6 +183,9 @@ export interface TinaStoreValue {
   toggleTurnToolsOpen: (activityKey: string) => void;
   toggleTurnToolDetailOpen: (activityKey: string, toolCallId: string) => void;
   loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
+  loadSessionQueue: (sessionId: string) => Promise<QueuedMessage[]>;
+  removeQueuedMessage: (sessionId: string, queueId: string) => Promise<void>;
+  interruptNowQueuedMessage: (sessionId: string, queueId: string) => Promise<void>;
 
   // Preview Split Pane (multi-tab)
   previewTabs: PreviewTab[];
@@ -210,6 +216,7 @@ export interface TinaStoreValue {
     harnessId?: HarnessId;
     modelId?: string;
     thinkingLevel?: ThinkingLevel;
+    deliveryMode?: DeliveryMode;
   }) => Promise<void>;
   sendItemMessage: (itemId: string, prompt: string) => Promise<void>;
   stopSession: (sessionId: string) => Promise<void>;
@@ -520,6 +527,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const [streamingBySessionId, setStreamingBySessionId] = useState<
     Record<string, StreamingBuffer>
   >({});
+  const [queueBySessionId, setQueueBySessionId] = useState<
+    Record<string, QueuedMessage[]>
+  >({});
   const [pendingItemByItemId, setPendingItemByItemId] = useState<
     Record<string, PendingItemOptimisticTurn>
   >({});
@@ -712,6 +722,82 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     [client],
   );
 
+  const loadSessionQueue = useCallback(
+    async (sessionId: string): Promise<QueuedMessage[]> => {
+      try {
+        const res = await client.call('sessions.queueList', { sessionId });
+        const queue = Array.isArray(res?.queue) ? res.queue : [];
+        setQueueBySessionId((prev) => ({
+          ...prev,
+          [sessionId]: queue,
+        }));
+        return queue;
+      } catch {
+        return [];
+      }
+    },
+    [client],
+  );
+
+  const removeQueuedMessage = useCallback(
+    async (sessionId: string, queueId: string): Promise<void> => {
+      try {
+        const res = await client.call('sessions.queueRemove', { sessionId, queueId });
+        if (Array.isArray(res?.queue)) {
+          setQueueBySessionId((prev) => ({
+            ...prev,
+            [sessionId]: res.queue,
+          }));
+        } else {
+          setQueueBySessionId((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? []).filter((q) => q.queueId !== queueId),
+          }));
+        }
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to remove queued message',
+          'error',
+        );
+      }
+    },
+    [client, notify],
+  );
+
+  const interruptNowQueuedMessage = useCallback(
+    async (sessionId: string, queueId: string): Promise<void> => {
+      try {
+        const res = await client.call('sessions.queueInterruptNow', {
+          sessionId,
+          queueId,
+        });
+        if (Array.isArray(res?.queue)) {
+          setQueueBySessionId((prev) => ({
+            ...prev,
+            [sessionId]: res.queue,
+          }));
+        } else {
+          setQueueBySessionId((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? []).filter((q) => q.queueId !== queueId),
+          }));
+        }
+        if (res?.session) {
+          setSessions((prev) =>
+            prev.map((s) => (s.id === res.session.id ? res.session : s)),
+          );
+        }
+        void loadSessionHistory(sessionId);
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to interrupt with queued message',
+          'error',
+        );
+      }
+    },
+    [client, loadSessionHistory, notify],
+  );
+
   const refreshUsageAndAutomation = useCallback(async () => {
     try {
       const [usageRes, cronRes, chanRes, ruleRes, statsRes, recentRes] = await Promise.all([
@@ -856,14 +942,15 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     void refreshAll();
   }, [refreshAll]);
 
-  // Load history whenever active main session changes
+  // Load history & pending queue whenever active main session changes
   useEffect(() => {
     if (activeSessionId) {
       void loadSessionHistory(activeSessionId);
+      void loadSessionQueue(activeSessionId);
     }
-  }, [activeSessionId, loadSessionHistory]);
+  }, [activeSessionId, loadSessionHistory, loadSessionQueue]);
 
-  // Load history for selected Item's primary session
+  // Load history & pending queue for selected Item's primary session
   useEffect(() => {
     if (!selectedItemId) return;
     const itemSession = sessions.find(
@@ -871,8 +958,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     );
     if (itemSession) {
       void loadSessionHistory(itemSession.id);
+      void loadSessionQueue(itemSession.id);
     }
-  }, [selectedItemId, sessions, loadSessionHistory]);
+  }, [selectedItemId, sessions, loadSessionHistory, loadSessionQueue]);
 
   // Real-time event stream (WS with SSE fallback & auto-reconnect)
   useEffect(() => {
@@ -1145,6 +1233,14 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             break;
           }
 
+          case 'session.queue_updated': {
+            setQueueBySessionId((prev) => ({
+              ...prev,
+              [ev.sessionId]: ev.queue,
+            }));
+            break;
+          }
+
           case 'session.turn_completed': {
             const completedTurnId = ev.turnId;
             setSessions((prev) =>
@@ -1350,6 +1446,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                   },
                 };
               });
+              void loadSessionHistory(ev.sessionId);
             }
             setSessions((prev) =>
               prev.map((s) =>
@@ -1532,6 +1629,12 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         delete copy[sessionId];
         return copy;
       });
+      setQueueBySessionId((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
 
       const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
       sessionsRef.current = remaining;
@@ -1581,7 +1684,49 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       harnessId?: HarnessId;
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
+      deliveryMode?: DeliveryMode;
     }) => {
+      const isCurrentlyStreaming =
+        Boolean(streamingBySessionIdRef.current[params.sessionId]?.active) ||
+        sessionsRef.current.some(
+          (s) => s.id === params.sessionId && s.status === 'streaming',
+        );
+
+      // Default queue path when a turn is already actively running:
+      // never overwrite active streaming state or inject a premature user bubble.
+      if (isCurrentlyStreaming && params.deliveryMode !== 'interrupt') {
+        try {
+          const res = await client.call('sessions.send', {
+            ...params,
+            deliveryMode: params.deliveryMode ?? 'queue',
+          });
+          if (res?.queued && res.queueItem) {
+            const added = res.queueItem;
+            setQueueBySessionId((prev) => {
+              const existing = prev[params.sessionId] ?? [];
+              if (existing.some((q) => q.queueId === added.queueId)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [params.sessionId]: [...existing, added],
+              };
+            });
+            return;
+          }
+          if (res?.session) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === res.session.id ? res.session : s)),
+            );
+          }
+          await loadSessionHistory(params.sessionId);
+        } catch (err) {
+          const errorMsg = err instanceof Error ? err.message : 'Failed to queue message';
+          notify(errorMsg, 'error');
+        }
+        return;
+      }
+
       const nowMs = Date.now();
       const optimisticId = `pending_${nowMs}`;
       setTurnsBySessionId((prev) => ({
@@ -1615,6 +1760,27 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
       try {
         const res = await client.call('sessions.send', params);
+        if (res?.queued && res.queueItem) {
+          const added = res.queueItem;
+          setTurnsBySessionId((prev) => ({
+            ...prev,
+            [params.sessionId]: (prev[params.sessionId] ?? []).filter(
+              (t) => t.turnId !== optimisticId,
+            ),
+          }));
+          setQueueBySessionId((prev) => {
+            const existing = prev[params.sessionId] ?? [];
+            if (existing.some((q) => q.queueId === added.queueId)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [params.sessionId]: [...existing, added],
+            };
+          });
+          await loadSessionHistory(params.sessionId);
+          return;
+        }
         setSessions((prev) => {
           let next = prev.map((s) => (s.id === res.session.id ? res.session : s));
           if (res.rollover) {
@@ -1705,7 +1871,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const sendItemMessage = useCallback(
     async (itemId: string, prompt: string) => {
-      const existing = sessions.find(
+      const existing = sessionsRef.current.find(
         (s) => s.itemId === itemId && s.kind === 'item_primary',
       );
       const resolved = resolvePreferredHarnessAndModel(
@@ -1720,6 +1886,50 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         delete copy[itemId];
         return copy;
       });
+
+      const isItemCurrentlyStreaming = Boolean(
+        existing &&
+          (streamingBySessionIdRef.current[existing.id]?.active ||
+            existing.status === 'streaming'),
+      );
+
+      if (existing && isItemCurrentlyStreaming) {
+        try {
+          const res = await client.call('sessions.send', {
+            sessionId: existing.id,
+            prompt,
+            harnessId: resolved.harnessId,
+            modelId: resolved.modelId,
+            deliveryMode: 'queue',
+          });
+          if (res?.queued && res.queueItem) {
+            const added = res.queueItem;
+            setQueueBySessionId((prev) => {
+              const curr = prev[existing.id] ?? [];
+              if (curr.some((q) => q.queueId === added.queueId)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [existing.id]: [...curr, added],
+              };
+            });
+            return;
+          }
+          if (res?.session) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === res.session.id ? res.session : s)),
+            );
+          }
+          await loadSessionHistory(existing.id);
+        } catch (err) {
+          notify(
+            err instanceof Error ? err.message : 'Failed to queue Item message',
+            'error',
+          );
+        }
+        return;
+      }
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -1779,6 +1989,21 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             ? prev.map((s) => (s.id === res.session.id ? res.session : s))
             : [res.session, ...prev];
         });
+        if (res.queued && res.queueItem) {
+          const added = res.queueItem;
+          setQueueBySessionId((prev) => {
+            const curr = prev[res.session.id] ?? [];
+            if (curr.some((q) => q.queueId === added.queueId)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [res.session.id]: [...curr, added],
+            };
+          });
+          await loadSessionHistory(res.session.id);
+          return;
+        }
         setStreamingBySessionId((prev) => {
           if (!prev[res.session.id]) return prev;
           const copy = { ...prev };
@@ -2421,6 +2646,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     setCommandPaletteOpen,
     turnsBySessionId,
     streamingBySessionId,
+    queueBySessionId,
     pendingItemByItemId,
     liveSessionIdByItemId,
     itemErrorsByItemId,
@@ -2429,6 +2655,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     toggleTurnToolsOpen,
     toggleTurnToolDetailOpen,
     loadSessionHistory,
+    loadSessionQueue,
+    removeQueuedMessage,
+    interruptNowQueuedMessage,
     previewTabs,
     activePreviewTabId,
     openPreview,

@@ -10,11 +10,13 @@ import {
   GitCompareArrows,
   Globe,
   Plus,
+  Square,
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@tina/core';
 import { extractPreviewChips } from '../lib/content-parser.js';
 import { useImeGuard } from '../lib/ime-guard.js';
 import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
+import { QueuedMessagesCard } from './QueuedMessagesCard.js';
 import {
   LiveTurnActivity,
   PersistedTurnActivity,
@@ -69,6 +71,7 @@ export function RightItemsPane() {
     sessions,
     turnsBySessionId,
     streamingBySessionId,
+    queueBySessionId,
     pendingItemByItemId,
     liveSessionIdByItemId,
     itemErrorsByItemId,
@@ -79,6 +82,9 @@ export function RightItemsPane() {
     setProjectFilterId,
     createItem,
     sendItemMessage,
+    stopSession,
+    removeQueuedMessage,
+    interruptNowQueuedMessage,
     resolveApproval,
     openPreview,
   } = useTinaStore();
@@ -87,7 +93,6 @@ export function RightItemsPane() {
   const [creatingItem, setCreatingItem] = useState(false);
   const [newItemTitle, setNewItemTitle] = useState('');
   const [itemDraft, setItemDraft] = useState('');
-  const [sendingItem, setSendingItem] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const itemThreadRef = useRef<HTMLDivElement | null>(null);
   const itemComposerIme = useImeGuard();
@@ -163,10 +168,13 @@ export function RightItemsPane() {
       (t) => t.role === 'user' && t.content === pendingItemTurn?.prompt,
     );
   const activeItemError = selectedItemId ? itemErrorsByItemId[selectedItemId] : undefined;
-  const isItemBusy =
-    sendingItem ||
+  const activeItemQueue = effectiveItemSessionId
+    ? queueBySessionId[effectiveItemSessionId] ?? []
+    : [];
+  const isItemStreaming =
     Boolean(activeItemStreaming?.active) ||
     activeItemSession?.status === 'streaming';
+  const hasItemDraft = itemDraft.trim().length > 0;
 
   useEffect(() => {
     const el = itemThreadRef.current;
@@ -198,16 +206,11 @@ export function RightItemsPane() {
   };
 
   const handleSendItemMessage = async () => {
-    if (!selectedItem || isItemBusy) return;
+    if (!selectedItem) return;
     const text = itemDraft.trim();
     if (!text) return;
     setItemDraft('');
-    setSendingItem(true);
-    try {
-      await sendItemMessage(selectedItem.id, text);
-    } finally {
-      setSendingItem(false);
-    }
+    await sendItemMessage(selectedItem.id, text);
   };
 
   const handleItemKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -347,16 +350,27 @@ export function RightItemsPane() {
                     />
                   </div>
                 )}
-                <div
-                  data-role={turn.role}
-                  className={`max-w-[88%] rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap ${
-                    isUser
-                      ? 'rounded-br-[4px] bg-[var(--bg-bubble-user)] text-ink'
-                      : 'rounded-bl-[4px] bg-[var(--bg-bubble-ai)] text-ink shadow-[var(--shadow-card)]'
-                  }`}
-                >
-                  {turn.content}
-                </div>
+                {!isUser && (turn.interrupted || turn.aborted) && (
+                  <span
+                    className={`px-1 text-[10.5px] ${
+                      turn.interrupted ? 'text-ink-muted' : 'text-danger'
+                    }`}
+                  >
+                    {turn.interrupted ? '已中断' : 'Stopped'}
+                  </span>
+                )}
+                {turn.content && (
+                  <div
+                    data-role={turn.role}
+                    className={`max-w-[88%] rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap ${
+                      isUser
+                        ? 'rounded-br-[4px] bg-[var(--bg-bubble-user)] text-ink'
+                        : 'rounded-bl-[4px] bg-[var(--bg-bubble-ai)] text-ink shadow-[var(--shadow-card)]'
+                    }`}
+                  >
+                    {turn.content}
+                  </div>
+                )}
 
                 {chips.length > 0 && (
                   <div className="flex flex-wrap gap-1">
@@ -510,8 +524,21 @@ export function RightItemsPane() {
           })}
         </div>
 
-        {/* Dedicated compact Item composer */}
-        <div className="shrink-0 p-3">
+        {/* Dedicated compact Item composer with consistent queue card & stop/queue controls */}
+        <div className="shrink-0 p-3 space-y-1.5">
+          {effectiveItemSessionId && (
+            <QueuedMessagesCard
+              compact
+              testIdPrefix="item-queued-messages"
+              queue={activeItemQueue}
+              onInterruptNow={(queueId) =>
+                void interruptNowQueuedMessage(effectiveItemSessionId, queueId)
+              }
+              onRemove={(queueId) =>
+                void removeQueuedMessage(effectiveItemSessionId, queueId)
+              }
+            />
+          )}
           <div className="flex items-end gap-1.5 rounded-[11px] bg-surface p-2 shadow-[var(--shadow-card)]">
             <textarea
               value={itemDraft}
@@ -520,19 +547,55 @@ export function RightItemsPane() {
               onCompositionStart={itemComposerIme.onCompositionStart}
               onCompositionEnd={itemComposerIme.onCompositionEnd}
               rows={1}
-              placeholder="Reply in this Item..."
+              placeholder={
+                isItemStreaming
+                  ? '生成中可继续输入，按 Enter 排队...'
+                  : 'Reply in this Item...'
+              }
               aria-label="Reply in this Item"
               className="max-h-28 flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={() => void handleSendItemMessage()}
-              disabled={isItemBusy || itemDraft.trim().length === 0}
-              aria-label="Send Item reply"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30"
-            >
-              <ArrowUp size={14} strokeWidth={1.75} />
-            </button>
+            {isItemStreaming && effectiveItemSessionId ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="item-stop-generation-btn"
+                  onClick={() => void stopSession(effectiveItemSessionId)}
+                  aria-label="Stop Item generation"
+                  title="停止生成"
+                  className={`flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors ${
+                    hasItemDraft
+                      ? 'bg-[var(--bg-surface-soft)] text-ink hover:bg-[var(--status-error-soft)] hover:text-danger'
+                      : 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90'
+                  }`}
+                >
+                  <Square size={10} strokeWidth={2} className="fill-current" />
+                </button>
+                {hasItemDraft && (
+                  <button
+                    type="button"
+                    data-testid="item-queue-send-btn"
+                    onClick={() => void handleSendItemMessage()}
+                    aria-label="Queue Item reply"
+                    title="排队发送 (Enter)"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:opacity-90"
+                  >
+                    <ArrowUp size={14} strokeWidth={1.75} />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="item-send-btn"
+                onClick={() => void handleSendItemMessage()}
+                disabled={!hasItemDraft}
+                aria-label="Send Item reply"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] disabled:opacity-30"
+              >
+                <ArrowUp size={14} strokeWidth={1.75} />
+              </button>
+            )}
           </div>
         </div>
       </aside>
