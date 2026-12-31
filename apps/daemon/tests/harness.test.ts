@@ -243,6 +243,7 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
         modelId: 'mock-fast',
         prompt: 'Analyze app.ts',
         cwd: repoDir,
+        wait: true,
       });
       expect(first.turn?.text).toContain('agy:mock-fast');
 
@@ -274,6 +275,7 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
         itemId: item.id,
         prompt: 'Continue refactor',
         cwd: repoDir,
+        wait: true,
       });
       expect(engineB.recordedInputs).toHaveLength(1);
       expect(engineB.recordedInputs[0]?.handoffContext?.previousHarnessId).toBe('agy');

@@ -407,6 +407,7 @@ describe('M3 Worktree isolation, safe cleanup, real preview.readDiff, and turn d
         prompt: 'Add greeting helper and bump version',
         harnessId: 'mock',
         modelId: 'mock-edit',
+        wait: true,
       });
 
       expect('result' in dispatchRes).toBe(true);

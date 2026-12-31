@@ -614,7 +614,6 @@ export interface TinaStoreValue {
   sendMessage: (params: {
     sessionId: string;
     prompt: string;
-    linkedItemId?: string | null;
     attachments?: Array<{ path: string; mimeType?: string }>;
     harnessId?: HarnessId;
     modelId?: string;
@@ -2509,7 +2508,6 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     async (params: {
       sessionId: string;
       prompt: string;
-      linkedItemId?: string | null;
       attachments?: Array<{ path: string; mimeType?: string }>;
       harnessId?: HarnessId;
       modelId?: string;

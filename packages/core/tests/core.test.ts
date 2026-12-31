@@ -194,6 +194,8 @@ describe('@tina/core schema & primitives', () => {
     expect(prompt).toContain('Monorepo using pnpm workspace and Drizzle ORM.');
     expect(prompt).toContain('Builder (`builder`');
     expect(prompt).toContain('Anti-Duplication Rules');
+    expect(prompt).toContain('Async Delegation & Auto-Timeline Rules');
+    expect(prompt).toContain('NEVER** manually call `items.addEvent` with `kind: "dispatched"`');
     expect(prompt).toContain('items.addEvent');
     expect(prompt).toContain('Local Control Plane HTTP JSON-RPC Quick Reference');
   });

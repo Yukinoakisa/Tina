@@ -162,6 +162,7 @@ describe('TinaDaemon end-to-end integration', () => {
           harnessId: 'mock',
           modelId: 'mock-fast',
           prompt: 'Hello Tina',
+          wait: true,
         },
         daemon.authToken,
       );

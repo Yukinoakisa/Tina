@@ -679,4 +679,433 @@ describe('Item Event Stream (item_events), Silent Tina Wake & Anti-Duplication',
       await daemon.stop();
     }
   });
+
+  it('sessions.dispatch returns immediately asynchronously with workerId, logs unique dispatched, auto-writes deliverable and wakes Tina upon completion, prevents duplicate/post-done dispatched, and supports wait: true', async () => {
+    const dataDir = await makeTempDir();
+    const wakePrompts: string[] = [];
+
+    const baseMock = new MockHarnessAdapter({ id: 'mock' });
+    const delayedAdapter: HarnessAdapter = {
+      id: 'mock',
+      supportsMidTurnSteer: false,
+      probe: () => baseMock.probe(),
+      async run(req) {
+        if (req.botId === TINA_SYSTEM_BOT_ID) {
+          wakePrompts.push(req.prompt);
+          const events = (async function* () {
+            yield {
+              type: 'turn_started' as const,
+              turnId: req.turnId,
+              externalSessionId: `ext_${req.turnId}`,
+            };
+            yield {
+              type: 'text_delta' as const,
+              turnId: req.turnId,
+              text: '已验收杰斯的交付成果，一切达标。',
+            };
+            yield {
+              type: 'turn_completed' as const,
+              turnId: req.turnId,
+              finalText: '已验收杰斯的交付成果，一切达标。',
+            };
+          })();
+          return { events, abort: async () => undefined };
+        }
+
+        // Specialist Bot takes ~220ms so we can verify async dispatch returns immediately
+        let aborted = false;
+        const events = (async function* () {
+          yield {
+            type: 'turn_started' as const,
+            turnId: req.turnId,
+            externalSessionId: `ext_${req.turnId}`,
+          };
+          for (let i = 0; i < 11; i++) {
+            if (aborted || req.signal.aborted) {
+              yield { type: 'aborted' as const, turnId: req.turnId };
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const finalReply = `已完成页面交付：hello-world.html（prompt: ${req.prompt}）`;
+          yield { type: 'text_delta' as const, turnId: req.turnId, text: finalReply };
+          yield { type: 'turn_completed' as const, turnId: req.turnId, finalText: finalReply };
+        })();
+        return {
+          events,
+          abort: async () => {
+            aborted = true;
+          },
+        };
+      },
+    };
+
+    const cfg = loadDaemonConfig({ TINA_DATA_DIR: dataDir, TINA_HTTP_PORT: '0' });
+    const daemon = new TinaDaemon(cfg, {
+      harnesses: new Map<HarnessId, HarnessAdapter>([['mock', delayedAdapter]]),
+    });
+    await daemon.start();
+
+    const busEvents: DaemonEventEnvelope[] = [];
+    const unsub = daemon.services.eventBus.subscribe((env) => busEvents.push(env));
+
+    try {
+      const baseUrl = daemon.httpTransport.baseUrl;
+      const token = daemon.authToken;
+
+      const { bot: jace } = await rpcCall<{ bot: Bot }>(baseUrl, token, 'bots.create', {
+        name: '杰斯',
+        description: 'Frontend engineer',
+        defaultHarnessId: 'mock',
+      });
+
+      const { item } = await rpcCall<{ item: Item }>(baseUrl, token, 'items.create', {
+        title: '制作 Hello World 页面',
+      });
+
+      // 1. Default sessions.dispatch is non-blocking async and returns far faster than the 220ms turn
+      const t0 = Date.now();
+      const dispatched = await rpcCall<{
+        session: Session;
+        sessionId: string;
+        created: boolean;
+        workerId?: string;
+        status?: string;
+        async?: boolean;
+        turn?: unknown;
+      }>(baseUrl, token, 'sessions.dispatch', {
+        botId: jace.id,
+        itemId: item.id,
+        prompt: '实现 hello-world.html',
+      });
+      const elapsedMs = Date.now() - t0;
+
+      expect(elapsedMs).toBeLessThan(150);
+      expect(dispatched.created).toBe(true);
+      expect(dispatched.sessionId).toBe(dispatched.session.id);
+      expect(dispatched.workerId).toBeTruthy();
+      expect(dispatched.status).toBe('started');
+      expect(dispatched.async).toBe(true);
+      expect(dispatched.turn).toBeUndefined();
+
+      // Only ONE dispatched event exists immediately
+      const rightAfterDispatch = await rpcCall<{ events: ItemEvent[] }>(
+        baseUrl,
+        token,
+        'items.events',
+        { itemId: item.id },
+      );
+      const dispatchedEventsBefore = rightAfterDispatch.events.filter(
+        (e) => e.kind === 'dispatched',
+      );
+      expect(dispatchedEventsBefore).toHaveLength(1);
+      expect(dispatchedEventsBefore[0]?.linkedSessionId).toBe(dispatched.sessionId);
+
+      // 2. Manual duplicate items.addEvent(kind: 'dispatched', linkedSessionId) is idempotent (no duplicate row, no extra broadcast)
+      const eventCountBeforeManual = busEvents.filter(
+        (e) => e.event.type === 'item.event_created' && e.event.itemId === item.id,
+      ).length;
+      const manualDup = await rpcCall<{ event: ItemEvent }>(
+        baseUrl,
+        token,
+        'items.addEvent',
+        {
+          itemId: item.id,
+          kind: 'dispatched',
+          authorRole: 'tina',
+          authorBotId: TINA_SYSTEM_BOT_ID,
+          linkedSessionId: dispatched.sessionId,
+          content: '重复派发给杰斯（应被幂等忽略）',
+        },
+      );
+      expect(manualDup.event.id).toBe(dispatchedEventsBefore[0]?.id);
+      const eventCountAfterManual = busEvents.filter(
+        (e) => e.event.type === 'item.event_created' && e.event.itemId === item.id,
+      ).length;
+      expect(eventCountAfterManual).toBe(eventCountBeforeManual);
+
+      // 3. Wait for specialist background run -> auto-writes `deliverable` + wakes Tina (`tina_reply`)
+      await waitForCondition(() =>
+        busEvents.some(
+          (e) =>
+            e.event.type === 'item.tina_wake_status' &&
+            e.event.itemId === item.id &&
+            e.event.status === 'idle',
+        ),
+      );
+
+      const afterCompletion = await rpcCall<{ events: ItemEvent[] }>(
+        baseUrl,
+        token,
+        'items.events',
+        { itemId: item.id },
+      );
+      expect(afterCompletion.events.map((e) => e.kind)).toEqual([
+        'created',
+        'dispatched',
+        'deliverable',
+        'tina_reply',
+      ]);
+
+      const deliverableEvent = afterCompletion.events.find((e) => e.kind === 'deliverable');
+      expect(deliverableEvent?.authorRole).toBe('bot');
+      expect(deliverableEvent?.authorBotId).toBe(jace.id);
+      expect(deliverableEvent?.linkedSessionId).toBe(dispatched.sessionId);
+      expect(deliverableEvent?.content).toContain('已完成页面交付：hello-world.html');
+      expect(deliverableEvent?.metadata?.['workerId']).toBe(dispatched.workerId);
+
+      // Duplicate deliverable with the same workerId is also idempotent
+      const dupDeliverable = await rpcCall<{ event: ItemEvent }>(
+        baseUrl,
+        token,
+        'items.addEvent',
+        {
+          itemId: item.id,
+          kind: 'deliverable',
+          authorRole: 'bot',
+          authorBotId: jace.id,
+          linkedSessionId: dispatched.sessionId,
+          content: 'duplicate deliverable',
+          metadata: { workerId: dispatched.workerId },
+        },
+      );
+      expect(dupDeliverable.event.id).toBe(deliverableEvent?.id);
+
+      // Verify Tina callback wake received specialist context and wrote tina_reply
+      expect(wakePrompts).toHaveLength(1);
+      expect(wakePrompts[0]).toContain('杰斯');
+      expect(wakePrompts[0]).toContain(dispatched.sessionId);
+      expect(wakePrompts[0]).toContain('已完成页面交付');
+      expect(
+        afterCompletion.events.find((e) => e.kind === 'tina_reply')?.content,
+      ).toContain('已验收杰斯的交付成果');
+
+      // 4. Close Item to `done`, then verify calling items.addEvent(kind: 'dispatched') NEVER appends a ghost dispatched after `done`
+      await rpcCall(baseUrl, token, 'items.close', {
+        itemId: item.id,
+        status: 'done',
+        distillMemory: false,
+      });
+
+      const postDoneRes = await rpcCall<{ event: ItemEvent }>(
+        baseUrl,
+        token,
+        'items.addEvent',
+        {
+          itemId: item.id,
+          kind: 'dispatched',
+          authorRole: 'tina',
+          authorBotId: TINA_SYSTEM_BOT_ID,
+          content: '幽灵派发（不应出现在已完成下方）',
+        },
+      );
+      expect(postDoneRes.event.id).toBe(dispatchedEventsBefore[0]?.id);
+
+      const finalTimeline = await rpcCall<{ events: ItemEvent[] }>(
+        baseUrl,
+        token,
+        'items.events',
+        { itemId: item.id },
+      );
+      expect(finalTimeline.events.filter((e) => e.kind === 'dispatched')).toHaveLength(1);
+      expect(finalTimeline.events[finalTimeline.events.length - 1]?.kind).toBe(
+        'status_changed',
+      );
+
+      // Item closed without any prior dispatched rejects ghost dispatched with CONFLICT
+      const { item: neverDispatchedItem } = await rpcCall<{ item: Item }>(
+        baseUrl,
+        token,
+        'items.create',
+        { title: 'Closed without dispatch' },
+      );
+      await rpcCall(baseUrl, token, 'items.close', {
+        itemId: neverDispatchedItem.id,
+        status: 'done',
+        distillMemory: false,
+      });
+      await expect(
+        rpcCall(baseUrl, token, 'items.addEvent', {
+          itemId: neverDispatchedItem.id,
+          kind: 'dispatched',
+          content: 'Should be rejected after done',
+        }),
+      ).rejects.toThrow(/completed item/i);
+
+      // 5. Synchronous compatibility mode (`wait: true`) still awaits full turn completion
+      const { item: syncItem } = await rpcCall<{ item: Item }>(
+        baseUrl,
+        token,
+        'items.create',
+        { title: 'Sync wait compatibility check' },
+      );
+      const syncDispatched = await rpcCall<{
+        session: Session;
+        sessionId: string;
+        workerId?: string;
+        status?: string;
+        async?: boolean;
+        turn?: { text: string; workerId: string };
+      }>(baseUrl, token, 'sessions.dispatch', {
+        botId: jace.id,
+        itemId: syncItem.id,
+        prompt: '同步模式测试',
+        wait: true,
+      });
+      expect(syncDispatched.async).toBe(false);
+      expect(syncDispatched.status).toBe('completed');
+      expect(syncDispatched.turn?.text).toContain('同步模式测试');
+      expect(syncDispatched.workerId).toBe(syncDispatched.turn?.workerId);
+
+      // Wait briefly for the background wake from syncItem so shutdown is clean
+      await waitForCondition(() =>
+        busEvents.some(
+          (e) =>
+            e.event.type === 'item.tina_wake_status' &&
+            e.event.itemId === syncItem.id &&
+            e.event.status === 'idle',
+        ),
+      );
+    } finally {
+      unsub();
+      await daemon.stop();
+    }
+  });
+
+  it('records progress error event (never deliverable) on specialist failure and skips deliverable when manually stopped', async () => {
+    const dataDir = await makeTempDir();
+    const baseMock = new MockHarnessAdapter({ id: 'mock' });
+    let mode: 'fail' | 'hang' = 'fail';
+
+    const testAdapter: HarnessAdapter = {
+      id: 'mock',
+      supportsMidTurnSteer: false,
+      probe: () => baseMock.probe(),
+      async run(req) {
+        if (mode === 'fail') {
+          const events = (async function* () {
+            yield {
+              type: 'turn_started' as const,
+              turnId: req.turnId,
+              externalSessionId: `ext_${req.turnId}`,
+            };
+            await new Promise((r) => setTimeout(r, 20));
+            yield {
+              type: 'error' as const,
+              turnId: req.turnId,
+              message: 'specialist build crashed',
+            };
+          })();
+          return { events, abort: async () => undefined };
+        }
+
+        let aborted = false;
+        const events = (async function* () {
+          yield {
+            type: 'turn_started' as const,
+            turnId: req.turnId,
+            externalSessionId: `ext_${req.turnId}`,
+          };
+          while (!aborted && !req.signal.aborted) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          yield { type: 'aborted' as const, turnId: req.turnId };
+        })();
+        return {
+          events,
+          abort: async () => {
+            aborted = true;
+          },
+        };
+      },
+    };
+
+    const cfg = loadDaemonConfig({ TINA_DATA_DIR: dataDir, TINA_HTTP_PORT: '0' });
+    const daemon = new TinaDaemon(cfg, {
+      harnesses: new Map<HarnessId, HarnessAdapter>([['mock', testAdapter]]),
+    });
+    await daemon.start();
+
+    const busEvents: DaemonEventEnvelope[] = [];
+    const unsub = daemon.services.eventBus.subscribe((env) => busEvents.push(env));
+
+    try {
+      const baseUrl = daemon.httpTransport.baseUrl;
+      const token = daemon.authToken;
+
+      const { bot: jace } = await rpcCall<{ bot: Bot }>(baseUrl, token, 'bots.create', {
+        name: '杰斯',
+        defaultHarnessId: 'mock',
+      });
+
+      // Case A: Specialist fails -> records error `progress` event, NO `deliverable`, NO unhandled rejection
+      const { item: failItem } = await rpcCall<{ item: Item }>(
+        baseUrl,
+        token,
+        'items.create',
+        { title: 'Failing specialist task' },
+      );
+      const dispFail = await rpcCall<{ sessionId: string; workerId: string }>(
+        baseUrl,
+        token,
+        'sessions.dispatch',
+        {
+          botId: jace.id,
+          itemId: failItem.id,
+          prompt: 'trigger failure',
+        },
+      );
+      await waitForCondition(() =>
+        busEvents.some(
+          (e) =>
+            e.event.type === 'worker.status' &&
+            e.event.workerId === dispFail.workerId &&
+            e.event.status === 'failed',
+        ),
+      );
+      // Give background catch handler a tick to persist progress error event
+      await waitForCondition(() =>
+        daemon.services.store
+          .listItemEvents(failItem.id)
+          .some((ev) => ev.kind === 'progress' && ev.metadata?.['error'] === true),
+      );
+      const failEvents = daemon.services.store.listItemEvents(failItem.id);
+      expect(failEvents.some((ev) => ev.kind === 'deliverable')).toBe(false);
+      expect(
+        failEvents.find((ev) => ev.kind === 'progress')?.content,
+      ).toContain('specialist build crashed');
+
+      // Case B: Specialist manually stopped -> NO `deliverable` written
+      mode = 'hang';
+      const { item: stopItem } = await rpcCall<{ item: Item }>(
+        baseUrl,
+        token,
+        'items.create',
+        { title: 'Stopped specialist task' },
+      );
+      const dispStop = await rpcCall<{ sessionId: string; workerId: string }>(
+        baseUrl,
+        token,
+        'sessions.dispatch',
+        {
+          botId: jace.id,
+          itemId: stopItem.id,
+          prompt: 'long task to stop',
+        },
+      );
+      const stopRes = await rpcCall<{ stopped: boolean }>(
+        baseUrl,
+        token,
+        'sessions.stop',
+        { sessionId: dispStop.sessionId, reason: 'user_stop' },
+      );
+      expect(stopRes.stopped).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+      const stopEvents = daemon.services.store.listItemEvents(stopItem.id);
+      expect(stopEvents.some((ev) => ev.kind === 'deliverable')).toBe(false);
+    } finally {
+      unsub();
+      await daemon.stop();
+    }
+  });
 });

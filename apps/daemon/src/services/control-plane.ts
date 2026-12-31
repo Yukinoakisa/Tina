@@ -492,6 +492,7 @@ export class ControlPlane {
   private readonly interruptingSessions = new Set<string>();
   private readonly itemWakeChains = new Map<string, Promise<void>>();
   private readonly activeItemWakes = new Map<string, ActiveItemWake>();
+  private readonly backgroundDispatches = new Set<Promise<void>>();
   private httpUrlProvider: (() => string) | null = null;
   private disposed = false;
   private tinaMainCreateInFlight: Promise<Session> | null = null;
@@ -527,11 +528,13 @@ export class ControlPlane {
       const runningSessionIds = Array.from(this.activeRuns.keys());
       const activeWakes = Array.from(this.activeItemWakes.entries());
       const wakeChains = Array.from(this.itemWakeChains.values());
+      const bgDispatches = Array.from(this.backgroundDispatches.values());
 
       if (
         runningSessionIds.length === 0 &&
         activeWakes.length === 0 &&
-        wakeChains.length === 0
+        wakeChains.length === 0 &&
+        bgDispatches.length === 0
       ) {
         break;
       }
@@ -560,11 +563,16 @@ export class ControlPlane {
         tasks.push(chain.catch(() => undefined));
       }
 
+      for (const bg of bgDispatches) {
+        tasks.push(bg.catch(() => undefined));
+      }
+
       await Promise.allSettled(tasks);
     }
 
     this.activeItemWakes.clear();
     this.itemWakeChains.clear();
+    this.backgroundDispatches.clear();
     this.pendingQueues.clear();
     this.startingSessions.clear();
     this.cancelledStartingSessions.clear();
@@ -687,6 +695,64 @@ export class ControlPlane {
       throw new TinaError('VALIDATION_ERROR', 'Item event content cannot be empty');
     }
 
+    const existingItem = this.deps.store.getItem(input.itemId);
+    if (!existingItem) {
+      throw new TinaError('NOT_FOUND', `Item not found: ${input.itemId}`);
+    }
+
+    const resolvedLinkedSessionId =
+      input.linkedSessionId && this.deps.store.getSession(input.linkedSessionId)
+        ? input.linkedSessionId
+        : null;
+
+    // Idempotency & post-done ordering guard for `dispatched` events:
+    // 1. Same itemId + linkedSessionId returns the existing dispatched event without duplicating or rebroadcasting.
+    // 2. When Item is already `done` (not reopened), never append a ghost dispatched event after completion.
+    if (input.kind === 'dispatched') {
+      const existingEvents = this.deps.store.listItemEvents(existingItem.id);
+      if (resolvedLinkedSessionId) {
+        const duplicate = existingEvents.find(
+          (ev) =>
+            ev.kind === 'dispatched' &&
+            ev.linkedSessionId === resolvedLinkedSessionId,
+        );
+        if (duplicate) {
+          return duplicate;
+        }
+      }
+      if (existingItem.status === 'done') {
+        const existingDispatched = [...existingEvents]
+          .reverse()
+          .find((ev) => ev.kind === 'dispatched');
+        if (existingDispatched) {
+          return existingDispatched;
+        }
+        throw new TinaError(
+          'CONFLICT',
+          `Cannot append dispatched event to completed item ${existingItem.id}; reopen the item first`,
+        );
+      }
+    }
+
+    // Idempotency guard for `deliverable` events carrying a workerId.
+    if (input.kind === 'deliverable') {
+      const workerId =
+        typeof input.metadata?.['workerId'] === 'string'
+          ? input.metadata['workerId'].trim()
+          : '';
+      if (workerId) {
+        const existingEvents = this.deps.store.listItemEvents(existingItem.id);
+        const duplicate = existingEvents.find(
+          (ev) =>
+            ev.kind === 'deliverable' &&
+            ev.metadata?.['workerId'] === workerId,
+        );
+        if (duplicate) {
+          return duplicate;
+        }
+      }
+    }
+
     const authorRole: ItemEventAuthorRole =
       input.authorRole ??
       inferItemEventAuthorRole(input.kind, input.authorBotId ?? null);
@@ -696,7 +762,7 @@ export class ControlPlane {
       kind: input.kind,
       authorRole,
       authorBotId: input.authorBotId ?? null,
-      linkedSessionId: input.linkedSessionId ?? null,
+      linkedSessionId: resolvedLinkedSessionId,
       content: trimmedContent,
       metadata: input.metadata ?? null,
     });
@@ -790,11 +856,16 @@ export class ControlPlane {
 
   private enqueueSilentTinaWakeForItem(input: {
     itemId: string;
-    trigger: 'owner_comment' | 'approval_resolved';
+    trigger: 'owner_comment' | 'approval_resolved' | 'specialist_completed';
     ownerComment?: string;
     attachments?: Array<{ path: string; mimeType?: string }>;
     approval?: Approval;
     chosenLabel?: string;
+    specialistBotId?: string;
+    specialistBotName?: string;
+    specialistSessionId?: string;
+    specialistWorkerId?: string;
+    deliverableSummary?: string;
   }): void {
     if (this.disposed) return;
 
@@ -814,11 +885,16 @@ export class ControlPlane {
 
   private async runSilentTinaWakeForItem(input: {
     itemId: string;
-    trigger: 'owner_comment' | 'approval_resolved';
+    trigger: 'owner_comment' | 'approval_resolved' | 'specialist_completed';
     ownerComment?: string;
     attachments?: Array<{ path: string; mimeType?: string }>;
     approval?: Approval;
     chosenLabel?: string;
+    specialistBotId?: string;
+    specialistBotName?: string;
+    specialistSessionId?: string;
+    specialistWorkerId?: string;
+    deliverableSummary?: string;
   }): Promise<void> {
     if (this.disposed) return;
 
@@ -897,6 +973,11 @@ export class ControlPlane {
         attachments: input.attachments,
         approval: input.approval,
         chosenLabel: input.chosenLabel,
+        specialistBotId: input.specialistBotId,
+        specialistBotName: input.specialistBotName,
+        specialistSessionId: input.specialistSessionId,
+        specialistWorkerId: input.specialistWorkerId,
+        deliverableSummary: input.deliverableSummary,
       });
 
       const runHandle = await adapter.run({
@@ -942,16 +1023,26 @@ export class ControlPlane {
 
       if (errorMessage) {
         if (!wakeState.tinaRepliedViaRpc) {
+          const errorPrefix =
+            input.trigger === 'specialist_completed'
+              ? '验收子 Bot 交付结果时遇到错误：'
+              : '处理本次指令时遇到错误：';
           this.addItemEvent({
             itemId: item.id,
             kind: 'tina_reply',
             authorRole: 'tina',
             authorBotId: TINA_SYSTEM_BOT_ID,
-            content: `处理本次指令时遇到错误：${errorMessage}`,
+            content: `${errorPrefix}${errorMessage}`,
             metadata: {
               trigger: input.trigger,
               wakeId,
               error: true,
+              ...(input.specialistSessionId
+                ? { specialistSessionId: input.specialistSessionId }
+                : {}),
+              ...(input.specialistWorkerId
+                ? { specialistWorkerId: input.specialistWorkerId }
+                : {}),
             },
           });
         }
@@ -961,7 +1052,10 @@ export class ControlPlane {
 
       if (!wakeState.tinaRepliedViaRpc) {
         const replyText =
-          fullText.trim() || '已收到你的批示，我会继续跟进该待办并在右侧更新进展。';
+          fullText.trim() ||
+          (input.trigger === 'specialist_completed'
+            ? `已收到 ${input.specialistBotName ?? '子 Bot'} 的交付结果并完成验收跟进。`
+            : '已收到你的批示，我会继续跟进该待办并在右侧更新进展。');
         this.addItemEvent({
           itemId: item.id,
           kind: 'tina_reply',
@@ -971,6 +1065,12 @@ export class ControlPlane {
           metadata: {
             trigger: input.trigger,
             wakeId,
+            ...(input.specialistSessionId
+              ? { specialistSessionId: input.specialistSessionId }
+              : {}),
+            ...(input.specialistWorkerId
+              ? { specialistWorkerId: input.specialistWorkerId }
+              : {}),
           },
         });
       }
@@ -1440,6 +1540,33 @@ export class ControlPlane {
     syncedSessionId?: string | null;
     rollover?: SessionRolloverResult | null;
   }> {
+    return this.sendMessageInternal(input);
+  }
+
+  private async sendMessageInternal(input: {
+    sessionId: string;
+    prompt: string;
+    linkedItemId?: string | null;
+    attachments?: Array<{ path: string; mimeType?: string }>;
+    harnessId?: HarnessId;
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+    cwd?: string;
+    execute?: boolean;
+    deliveryMode?: DeliveryMode;
+    source?: 'send' | 'dispatch';
+    skipAttachmentValidation?: boolean;
+  }): Promise<{
+    session: Session;
+    turn?: SessionTurnResult;
+    queued?: boolean;
+    queueItem?: QueuedMessage;
+    queueLength?: number;
+    steered?: boolean;
+    syncedItemId?: string | null;
+    syncedSessionId?: string | null;
+    rollover?: SessionRolloverResult | null;
+  }> {
     if (this.disposed) {
       throw new TinaError('CONFLICT', 'Daemon is shutting down');
     }
@@ -1456,7 +1583,9 @@ export class ControlPlane {
     if (!input.prompt || !input.prompt.trim()) {
       throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
     }
-    await this.validateAttachments(input.attachments);
+    if (!input.skipAttachmentValidation) {
+      await this.validateAttachments(input.attachments);
+    }
 
     const resolvedLinkedItemId = this.resolveLinkedItemId(
       session,
@@ -1544,6 +1673,8 @@ export class ControlPlane {
         modelId: input.modelId,
         thinkingLevel: input.thinkingLevel,
         cwd: input.cwd,
+        source: input.source,
+        skipAttachmentValidation: true,
       });
     }
 
@@ -1558,6 +1689,8 @@ export class ControlPlane {
       modelId: input.modelId,
       thinkingLevel: input.thinkingLevel,
       cwd: input.cwd,
+      source: input.source,
+      skipAttachmentValidation: true,
     });
   }
 
@@ -1606,6 +1739,9 @@ export class ControlPlane {
     modelId?: string;
     thinkingLevel?: ThinkingLevel;
     cwd?: string;
+    source?: 'send' | 'dispatch';
+    skipAttachmentValidation?: boolean;
+    onRegistered?: (info: { workerId: string; session: Session }) => void;
   }): Promise<{
     session: Session;
     turn?: SessionTurnResult;
@@ -1615,7 +1751,10 @@ export class ControlPlane {
   }> {
     let turn: SessionTurnResult;
     let session: Session;
+    let registeredWorkerId: string | null = null;
+    let activeSessionSnapshot: Session | null = null;
     const resolvedLinkedItemId = input.linkedItemId ?? null;
+    const source = input.source ?? 'send';
 
     try {
       const latest = this.deps.store.getSession(input.sessionId);
@@ -1642,6 +1781,7 @@ export class ControlPlane {
         modelId: input.modelId,
         thinkingLevel: input.thinkingLevel,
       });
+      activeSessionSnapshot = session;
 
       if (this.disposed || this.cancelledStartingSessions.has(input.sessionId)) {
         this.cancelledStartingSessions.delete(input.sessionId);
@@ -1660,10 +1800,43 @@ export class ControlPlane {
         prompt: input.prompt,
         attachments: input.attachments,
         cwd: input.cwd,
+        skipAttachmentValidation: input.skipAttachmentValidation,
+        onRegistered: (info) => {
+          registeredWorkerId = info.workerId;
+          activeSessionSnapshot = info.session;
+          input.onRegistered?.(info);
+        },
       });
+    } catch (err) {
+      if (
+        !this.disposed &&
+        activeSessionSnapshot &&
+        activeSessionSnapshot.itemId &&
+        activeSessionSnapshot.botId !== TINA_SYSTEM_BOT_ID
+      ) {
+        this.recordSpecialistTurnError({
+          session: activeSessionSnapshot,
+          workerId: registeredWorkerId,
+          error: err,
+        });
+      }
+      throw err;
     } finally {
       this.startingSessions.delete(input.sessionId);
       this.cancelledStartingSessions.delete(input.sessionId);
+    }
+
+    if (
+      !this.disposed &&
+      !turn.aborted &&
+      session.itemId &&
+      session.botId !== TINA_SYSTEM_BOT_ID
+    ) {
+      this.handleSpecialistTurnCompleted({
+        session,
+        turn,
+        source,
+      });
     }
 
     let syncedSessionId: string | null = null;
@@ -1712,6 +1885,140 @@ export class ControlPlane {
       syncedSessionId,
       rollover,
     };
+  }
+
+  private handleSpecialistTurnCompleted(input: {
+    session: Session;
+    turn: SessionTurnResult;
+    source: 'send' | 'dispatch';
+  }): void {
+    const { session, turn, source } = input;
+    if (this.disposed || turn.aborted || !session.itemId) return;
+    if (session.botId === TINA_SYSTEM_BOT_ID) return;
+
+    const item = this.safeGetItem(session.itemId);
+    if (!item) return;
+
+    // For casual user follow-up messages on already-closed specialist sessions,
+    // do not re-trigger automated deliverable recording or Tina wake.
+    if (source !== 'dispatch' && (item.status === 'done' || item.status === 'cancelled')) {
+      return;
+    }
+
+    const existingEvents = this.deps.store.listItemEvents(item.id);
+    if (
+      existingEvents.some(
+        (ev) =>
+          ev.kind === 'deliverable' &&
+          ev.metadata?.['workerId'] === turn.workerId,
+      )
+    ) {
+      return;
+    }
+
+    const bot = this.safeGetBot(session.botId);
+    const botDisplayName = bot?.name ?? session.botId;
+    const rawDeliverable = turn.text.trim();
+    const deliverableContent = rawDeliverable
+      ? rawDeliverable.length > 16_000
+        ? `${rawDeliverable.slice(0, 16_000)}\n\n…（完整内容请前往工作会话查看）`
+        : rawDeliverable
+      : `${botDisplayName} 已完成本轮任务（详情请前往工作会话查看）。`;
+
+    try {
+      this.addItemEvent({
+        itemId: item.id,
+        kind: 'deliverable',
+        authorRole: 'bot',
+        authorBotId: session.botId,
+        linkedSessionId: session.id,
+        content: deliverableContent,
+        metadata: {
+          workerId: turn.workerId,
+          turnId: turn.turnId,
+          botId: session.botId,
+          targetBotId: session.botId,
+          botName: botDisplayName,
+          targetBotName: botDisplayName,
+          sessionId: session.id,
+          autoRecorded: true,
+          ...(turn.commitSha ? { commitSha: turn.commitSha } : {}),
+          ...(turn.diffSummary ? { filesChanged: turn.diffSummary.filesChanged } : {}),
+        },
+      });
+    } catch {
+      // Ignore write failures during shutdown/deletion races.
+      return;
+    }
+
+    const deliverableSummary =
+      deliverableContent.length > 1200
+        ? `${deliverableContent.slice(0, 1200)}…`
+        : deliverableContent;
+
+    this.enqueueSilentTinaWakeForItem({
+      itemId: item.id,
+      trigger: 'specialist_completed',
+      specialistBotId: session.botId,
+      specialistBotName: botDisplayName,
+      specialistSessionId: session.id,
+      specialistWorkerId: turn.workerId,
+      deliverableSummary,
+    });
+  }
+
+  private recordSpecialistTurnError(input: {
+    session: Session;
+    workerId: string | null;
+    error: unknown;
+  }): void {
+    const { session, workerId, error } = input;
+    if (this.disposed || !session.itemId) return;
+    if (session.botId === TINA_SYSTEM_BOT_ID) return;
+
+    const item = this.safeGetItem(session.itemId);
+    if (!item) return;
+
+    if (workerId) {
+      const existingEvents = this.deps.store.listItemEvents(item.id);
+      if (
+        existingEvents.some(
+          (ev) =>
+            ev.kind === 'progress' &&
+            ev.metadata?.['error'] === true &&
+            ev.metadata?.['workerId'] === workerId,
+        )
+      ) {
+        return;
+      }
+    }
+
+    const bot = this.safeGetBot(session.botId);
+    const botDisplayName = bot?.name ?? session.botId;
+    const errMsg = error instanceof Error ? error.message : String(error);
+
+    try {
+      this.addItemEvent({
+        itemId: item.id,
+        kind: 'progress',
+        authorRole: 'bot',
+        authorBotId: session.botId,
+        linkedSessionId: session.id,
+        content: `${botDisplayName} 执行出错：${errMsg}`,
+        metadata: {
+          error: true,
+          errorMessage: errMsg,
+          ...(workerId ? { workerId } : {}),
+          botId: session.botId,
+          targetBotId: session.botId,
+          botName: botDisplayName,
+          targetBotName: botDisplayName,
+          sessionId: session.id,
+        },
+      });
+    } catch {
+      // Ignore write failures during shutdown/deletion races.
+    }
   }
 
   private async tryNativeSteer(
@@ -2103,6 +2410,8 @@ export class ControlPlane {
     prompt?: string;
     attachments?: Array<{ path: string; mimeType?: string }>;
     execute?: boolean;
+    wait?: boolean;
+    async?: boolean;
     harnessId?: HarnessId;
     modelId?: string;
     thinkingLevel?: ThinkingLevel;
@@ -2117,9 +2426,14 @@ export class ControlPlane {
       fromBotName?: string;
       reason?: string;
     };
+    _onTurnSettled?: (outcome: { turn?: SessionTurnResult; error?: unknown }) => void;
   }): Promise<{
     session: Session;
+    sessionId: string;
     created: boolean;
+    workerId?: string;
+    status?: 'started' | 'queued' | 'steered' | 'completed' | 'idle';
+    async?: boolean;
     turn?: SessionTurnResult;
     queued?: boolean;
     queueItem?: QueuedMessage;
@@ -2220,69 +2534,237 @@ export class ControlPlane {
     }
 
     if (input.botId !== TINA_SYSTEM_BOT_ID) {
-      const targetBot = botForDispatch ?? this.deps.store.getBot(input.botId);
-      const botDisplayName = targetBot?.name ?? input.botId;
-      const reasonOrPrompt = (
-        input._dispatchContext?.reason?.trim() ||
-        input.prompt?.trim() ||
-        ''
-      ).slice(0, 200);
-      const fromBotName = input._dispatchContext?.fromBotName;
-      const dispatchContent = fromBotName
-        ? reasonOrPrompt
-          ? `已由 ${fromBotName} 派发给 ${botDisplayName}：${reasonOrPrompt}`
-          : `已由 ${fromBotName} 派发给 ${botDisplayName}`
-        : reasonOrPrompt
-          ? `已派发给 ${botDisplayName}：${reasonOrPrompt}`
-          : `已派发给 ${botDisplayName}`;
-      this.addItemEvent({
-        itemId: input.itemId,
-        kind: 'dispatched',
-        authorRole:
-          input._dispatchContext?.fromBotId &&
-          input._dispatchContext.fromBotId !== TINA_SYSTEM_BOT_ID
-            ? 'bot'
-            : 'tina',
-        authorBotId: input.botId,
-        linkedSessionId: session.id,
-        content: dispatchContent,
-        metadata: {
-          botId: input.botId,
-          botName: botDisplayName,
-          sessionId: session.id,
-          ...(input._dispatchContext?.fromBotId
-            ? { fromBotId: input._dispatchContext.fromBotId }
-            : {}),
-          ...(input._dispatchContext?.reason
-            ? { reason: input._dispatchContext.reason }
-            : {}),
-        },
-      });
+      const currentItem = this.deps.store.getItem(input.itemId);
+      if (currentItem && currentItem.status !== 'done') {
+        const targetBot = botForDispatch ?? this.deps.store.getBot(input.botId);
+        const botDisplayName = targetBot?.name ?? input.botId;
+        const reasonOrPrompt = (
+          input._dispatchContext?.reason?.trim() ||
+          input.prompt?.trim() ||
+          ''
+        ).slice(0, 200);
+        const fromBotName = input._dispatchContext?.fromBotName;
+        const dispatchContent = fromBotName
+          ? reasonOrPrompt
+            ? `已由 ${fromBotName} 派发给 ${botDisplayName}：${reasonOrPrompt}`
+            : `已由 ${fromBotName} 派发给 ${botDisplayName}`
+          : reasonOrPrompt
+            ? `已派发给 ${botDisplayName}：${reasonOrPrompt}`
+            : `已派发给 ${botDisplayName}`;
+        this.addItemEvent({
+          itemId: input.itemId,
+          kind: 'dispatched',
+          authorRole:
+            input._dispatchContext?.fromBotId &&
+            input._dispatchContext.fromBotId !== TINA_SYSTEM_BOT_ID
+              ? 'bot'
+              : 'tina',
+          authorBotId: input.botId,
+          linkedSessionId: session.id,
+          content: dispatchContent,
+          metadata: {
+            botId: input.botId,
+            targetBotId: input.botId,
+            botName: botDisplayName,
+            targetBotName: botDisplayName,
+            sessionId: session.id,
+            fromBotId: input._dispatchContext?.fromBotId ?? TINA_SYSTEM_BOT_ID,
+            ...(input._dispatchContext?.reason
+              ? { reason: input._dispatchContext.reason }
+              : {}),
+          },
+        });
+      }
     }
 
     if (!input.prompt || input.execute === false) {
-      return { session, created };
+      return {
+        session,
+        sessionId: session.id,
+        created,
+        status: 'idle',
+      };
     }
 
-    const sendRes = await this.sendMessage({
+    const shouldWait = input.wait === true || input.async === false;
+
+    if (shouldWait) {
+      const sendRes = await this.sendMessageInternal({
+        sessionId: session.id,
+        prompt: input.prompt,
+        attachments: input.attachments,
+        harnessId: input.harnessId,
+        modelId: input.modelId,
+        thinkingLevel: input.thinkingLevel,
+        cwd: input.cwd,
+        deliveryMode: input.deliveryMode,
+        source: 'dispatch',
+        skipAttachmentValidation: true,
+      });
+      input._onTurnSettled?.({ turn: sendRes.turn });
+
+      return {
+        session: sendRes.session,
+        sessionId: sendRes.session.id,
+        created,
+        ...(sendRes.turn?.workerId ? { workerId: sendRes.turn.workerId } : {}),
+        status: sendRes.queued
+          ? 'queued'
+          : sendRes.steered
+            ? 'steered'
+            : 'completed',
+        async: false,
+        ...(sendRes.turn ? { turn: sendRes.turn } : {}),
+        ...(sendRes.queued ? { queued: sendRes.queued } : {}),
+        ...(sendRes.queueItem ? { queueItem: sendRes.queueItem } : {}),
+        ...(sendRes.queueLength !== undefined ? { queueLength: sendRes.queueLength } : {}),
+        ...(sendRes.steered ? { steered: sendRes.steered } : {}),
+      };
+    }
+
+    // Default non-blocking asynchronous dispatch
+    if (this.disposed) {
+      throw new TinaError('CONFLICT', 'Daemon is shutting down');
+    }
+    if (session.status === 'archived') {
+      throw new TinaError(
+        'CONFLICT',
+        `Session ${session.id} is archived and read-only; start a new session instead`,
+      );
+    }
+    if (!input.prompt.trim()) {
+      throw new TinaError('VALIDATION_ERROR', 'Message prompt cannot be empty');
+    }
+
+    const deliveryMode: DeliveryMode = input.deliveryMode ?? 'queue';
+
+    if (this.isSessionBusy(session.id)) {
+      if (deliveryMode === 'queue') {
+        const queueItem: QueuedMessage = {
+          queueId: makeId('q'),
+          sessionId: session.id,
+          content: input.prompt,
+          ...(input.attachments && input.attachments.length > 0
+            ? { attachments: input.attachments }
+            : {}),
+          ...(input.modelId ? { modelOverride: input.modelId } : {}),
+          ...(input.thinkingLevel ? { effortOverride: input.thinkingLevel } : {}),
+          ...(input.harnessId ? { harnessOverride: input.harnessId } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        const queue = this.pendingQueues.get(session.id) ?? [];
+        queue.push(queueItem);
+        this.pendingQueues.set(session.id, queue);
+        this.publishQueueUpdated(session.id);
+
+        return {
+          session,
+          sessionId: session.id,
+          created,
+          status: 'queued',
+          async: true,
+          queued: true,
+          queueItem,
+          queueLength: queue.length,
+        };
+      }
+
+      // deliveryMode === 'interrupt'
+      const steered = await this.tryNativeSteer(session, {
+        prompt: input.prompt,
+        attachments: input.attachments,
+      });
+      if (steered) {
+        const refreshed = this.deps.store.getSession(session.id) ?? session;
+        return {
+          session: refreshed,
+          sessionId: refreshed.id,
+          created,
+          status: 'steered',
+          async: true,
+          steered: true,
+        };
+      }
+
+      this.interruptingSessions.add(session.id);
+      try {
+        if (this.activeRuns.has(session.id)) {
+          await this.stopSession(session.id, 'queue_interrupt', {
+            cancelKind: 'interrupt_now',
+            waitForCompletion: true,
+          });
+        }
+        this.startingSessions.add(session.id);
+      } finally {
+        this.interruptingSessions.delete(session.id);
+      }
+    } else {
+      this.startingSessions.add(session.id);
+    }
+
+    let settledRegistered = false;
+    let resolveRegistered!: (info: { workerId: string; session: Session }) => void;
+    let rejectRegistered!: (err: unknown) => void;
+    const registeredPromise = new Promise<{ workerId: string; session: Session }>(
+      (resolve, reject) => {
+        resolveRegistered = (info) => {
+          if (settledRegistered) return;
+          settledRegistered = true;
+          resolve(info);
+        };
+        rejectRegistered = (err) => {
+          if (settledRegistered) return;
+          settledRegistered = true;
+          reject(err);
+        };
+      },
+    );
+
+    const bgTask = this.executeMessageOnReservedSlot({
       sessionId: session.id,
       prompt: input.prompt,
+      linkedItemId: null,
       attachments: input.attachments,
       harnessId: input.harnessId,
       modelId: input.modelId,
       thinkingLevel: input.thinkingLevel,
       cwd: input.cwd,
-      deliveryMode: input.deliveryMode,
+      source: 'dispatch',
+      skipAttachmentValidation: true,
+      onRegistered: (info) => {
+        resolveRegistered(info);
+      },
+    })
+      .then((res) => {
+        if (!settledRegistered) {
+          resolveRegistered({
+            workerId: res.turn?.workerId ?? '',
+            session: res.session,
+          });
+        }
+        input._onTurnSettled?.({ turn: res.turn });
+      })
+      .catch((err) => {
+        if (!settledRegistered) {
+          rejectRegistered(err);
+        }
+        input._onTurnSettled?.({ error: err });
+      });
+
+    this.backgroundDispatches.add(bgTask);
+    void bgTask.finally(() => {
+      this.backgroundDispatches.delete(bgTask);
     });
 
+    const registered = await registeredPromise;
     return {
-      session: sendRes.session,
+      session: registered.session,
+      sessionId: registered.session.id,
       created,
-      ...(sendRes.turn ? { turn: sendRes.turn } : {}),
-      ...(sendRes.queued ? { queued: sendRes.queued } : {}),
-      ...(sendRes.queueItem ? { queueItem: sendRes.queueItem } : {}),
-      ...(sendRes.queueLength !== undefined ? { queueLength: sendRes.queueLength } : {}),
-      ...(sendRes.steered ? { steered: sendRes.steered } : {}),
+      ...(registered.workerId ? { workerId: registered.workerId } : {}),
+      status: 'started',
+      async: true,
     };
   }
 
@@ -2291,9 +2773,13 @@ export class ControlPlane {
     prompt: string;
     attachments?: Array<{ path: string; mimeType?: string }>;
     cwd?: string;
+    skipAttachmentValidation?: boolean;
+    onRegistered?: (info: { workerId: string; session: Session }) => void;
   }): Promise<SessionTurnResult> {
     const { session } = input;
-    await this.validateAttachments(input.attachments);
+    if (!input.skipAttachmentValidation) {
+      await this.validateAttachments(input.attachments);
+    }
     if (this.activeRuns.has(session.id)) {
       throw new TinaError(
         'SESSION_BUSY',
@@ -2364,6 +2850,7 @@ export class ControlPlane {
     this.activeRuns.set(session.id, activeRun);
     this.workerToSession.set(worker.id, session.id);
     this.startingSessions.delete(session.id);
+    input.onRegistered?.({ workerId: worker.id, session: streamingSession });
 
     const releaseActiveRun = (): void => {
       if (this.activeRuns.get(session.id) === activeRun) {
@@ -3393,6 +3880,8 @@ export class ControlPlane {
     reason: string;
     prompt?: string;
     execute?: boolean;
+    wait?: boolean;
+    async?: boolean;
     maxHops?: number;
     tokenBudget?: number;
     tokensHint?: number;
@@ -3401,6 +3890,9 @@ export class ControlPlane {
     hop: BotHop;
     approval?: Approval;
     targetSession?: Session;
+    workerId?: string;
+    status?: 'started' | 'queued' | 'steered' | 'completed' | 'idle';
+    async?: boolean;
     turn?: SessionTurnResult;
   }> {
     if (!input.itemId || !input.itemId.trim()) {
@@ -3544,12 +4036,47 @@ export class ControlPlane {
       itemId: item.id,
       prompt: input.prompt,
       execute: input.execute,
+      wait: input.wait,
+      async: input.async,
       _dispatchContext: {
         fromBotId: fromBot.id,
         fromBotName: fromBot.name,
         reason: input.reason,
       },
+      _onTurnSettled: ({ turn, error }) => {
+        if (this.disposed) return;
+        const settledTokens = turn?.usage
+          ? turn.usage.inputTokens + turn.usage.outputTokens
+          : input.tokensHint ?? 0;
+        try {
+          this.deps.store.updateBotHop({
+            hopId: hop.id,
+            tokensUsed: settledTokens,
+            cumulativeTokens: stats.effectiveTokens + settledTokens,
+            status: error ? 'failed' : turn?.aborted ? 'cancelled' : 'completed',
+            resolvedAt: new Date().toISOString(),
+          });
+        } catch {
+          // Ignore update races during shutdown.
+        }
+      },
     });
+
+    if (dispatched.async) {
+      const runningHop = this.deps.store.updateBotHop({
+        hopId: hop.id,
+        toSessionId: dispatched.session.id,
+        status: 'running',
+      });
+      return {
+        tripped: false,
+        hop: runningHop,
+        targetSession: dispatched.session,
+        ...(dispatched.workerId ? { workerId: dispatched.workerId } : {}),
+        ...(dispatched.status ? { status: dispatched.status } : {}),
+        async: true,
+      };
+    }
 
     const turnTokens = dispatched.turn?.usage
       ? dispatched.turn.usage.inputTokens + dispatched.turn.usage.outputTokens
@@ -3568,6 +4095,9 @@ export class ControlPlane {
       tripped: false,
       hop: updatedHop,
       targetSession: dispatched.session,
+      ...(dispatched.workerId ? { workerId: dispatched.workerId } : {}),
+      ...(dispatched.status ? { status: dispatched.status } : {}),
+      async: false,
       turn: dispatched.turn,
     };
   }
@@ -4769,11 +5299,16 @@ function buildSilentItemWakePrompt(input: {
   recentEvents: ItemEvent[];
   linkedSessions: Session[];
   botNameById: Map<string, string>;
-  trigger: 'owner_comment' | 'approval_resolved';
+  trigger: 'owner_comment' | 'approval_resolved' | 'specialist_completed';
   ownerComment?: string;
   attachments?: Array<{ path: string; mimeType?: string }>;
   approval?: Approval;
   chosenLabel?: string;
+  specialistBotId?: string;
+  specialistBotName?: string;
+  specialistSessionId?: string;
+  specialistWorkerId?: string;
+  deliverableSummary?: string;
 }): string {
   const lines: string[] = [
     '[SILENT ITEM WAKE — DO NOT SPAM MAIN CHAT]',
@@ -4829,6 +5364,19 @@ function buildSilentItemWakePrompt(input: {
       }
       lines.push('</attached_files>');
     }
+  } else if (input.trigger === 'specialist_completed') {
+    lines.push(
+      `Specialist Bot "${input.specialistBotName ?? input.specialistBotId ?? 'Specialist'}" just finished a background turn on this Item:`,
+      `- Specialist Bot: ${input.specialistBotName ?? input.specialistBotId ?? 'Specialist'} (${input.specialistBotId ?? 'unknown'})`,
+      `- Specialist Session ID: ${input.specialistSessionId ?? 'unknown'}`,
+      ...(input.specialistWorkerId ? [`- Worker ID: ${input.specialistWorkerId}`] : []),
+      `- Item Status: ${input.item.status} (version: ${input.item.version})`,
+      '',
+      'The control plane has ALREADY persisted the specialist deliverable to this Item timeline (`kind: "deliverable"`).',
+      '',
+      '### Deliverable Summary',
+      input.deliverableSummary ?? '(see specialist session for details)',
+    );
   } else {
     lines.push(
       `The owner just resolved a Needs you decision card on this Item:`,
@@ -4843,9 +5391,18 @@ function buildSilentItemWakePrompt(input: {
   lines.push(
     '',
     '## Silent Execution Instructions',
-    '- If the owner is asking for status, details, explanation, or next steps, answer concisely in Markdown directly. The control plane will automatically persist your final text as a `tina_reply` on this Item (unless you explicitly call `items.addEvent` with `kind: "tina_reply"`).',
-    '- If code changes, specialist work, or reopening a `done` Item are required, call the local control plane RPC (`items.update`, `sessions.dispatch`, `bots.hop`, `items.addEvent`) to advance the work and report back concisely.',
-    '- NEVER post duplicate replies into the main chat (`Tina · Main`) for this silent wake.',
+    ...(input.trigger === 'specialist_completed'
+      ? [
+          '- Review the specialist deliverable and verify whether the Item acceptance criteria are met.',
+          '- If complete, close or update the Item (`items.close` / `items.update`) and reply concisely with an acceptance wrap-up (your final text is automatically persisted as `tina_reply` on this Item unless you explicitly call `items.addEvent` with `kind: "tina_reply"`).',
+          '- If follow-up fixes or owner input are needed, dispatch the next step (`sessions.dispatch`) or create a `Needs you` approval card (`approvals.create`).',
+          '- NEVER duplicate `dispatched` or `deliverable` events, and NEVER paste long reports into the main chat (`Tina · Main`).',
+        ]
+      : [
+          '- If the owner is asking for status, details, explanation, or next steps, answer concisely in Markdown directly. The control plane will automatically persist your final text as a `tina_reply` on this Item (unless you explicitly call `items.addEvent` with `kind: "tina_reply"`).',
+          '- If code changes, specialist work, or reopening a `done` Item are required, call the local control plane RPC (`items.update`, `sessions.dispatch`, `bots.hop`, `items.addEvent`) to advance the work and report back concisely.',
+          '- NEVER post duplicate replies into the main chat (`Tina · Main`) for this silent wake.',
+        ]),
   );
 
   return lines.join('\n');

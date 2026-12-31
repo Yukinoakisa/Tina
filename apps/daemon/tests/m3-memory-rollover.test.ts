@@ -227,6 +227,7 @@ describe('M3 Three-layer memory auto-injection, Item close distillation without 
         prompt: 'Refactor pool lifecycle',
         harnessId: 'mock',
         modelId: 'mock-capture',
+        wait: true,
       });
       expect('result' in dispatchRes).toBe(true);
       const specialistSession =
@@ -234,8 +235,9 @@ describe('M3 Three-layer memory auto-injection, Item close distillation without 
       expect(specialistSession).toBeTruthy();
 
       // Verify all 3 memory layers were auto-injected into systemPrompt and tracked
-      expect(adapter.calls).toHaveLength(1);
-      const sysPrompt = adapter.calls[0]?.systemPrompt ?? '';
+      const specialistCalls = adapter.calls.filter((c) => c.botId === botId);
+      expect(specialistCalls).toHaveLength(1);
+      const sysPrompt = specialistCalls[0]?.systemPrompt ?? '';
       expect(sysPrompt).toContain('Always prefer deterministic migrations');
       expect(sysPrompt).toContain('database reliability specialist');
       expect(sysPrompt).toContain('Verify WAL checkpoint latency');
@@ -579,6 +581,7 @@ describe('M3 Three-layer memory auto-injection, Item close distillation without 
           prompt: 'Audit token budget',
           harnessId: 'mock',
           modelId: 'mock-capture',
+          wait: true,
         },
       );
       const itemSess = 'result' in dispRes ? dispRes.result.session : null;

@@ -270,6 +270,8 @@ export interface RpcMethodMap {
       reason: string;
       prompt?: string;
       execute?: boolean;
+      wait?: boolean;
+      async?: boolean;
       maxHops?: number;
       tokenBudget?: number;
       tokensHint?: number;
@@ -279,6 +281,9 @@ export interface RpcMethodMap {
       hop: BotHop;
       approval?: Approval;
       targetSession?: Session;
+      workerId?: string;
+      status?: 'started' | 'queued' | 'steered' | 'completed' | 'idle';
+      async?: boolean;
       turn?: SessionTurnResult;
     };
   };
@@ -469,6 +474,8 @@ export interface RpcMethodMap {
       prompt?: string;
       attachments?: Array<{ path: string; mimeType?: string }>;
       execute?: boolean;
+      wait?: boolean;
+      async?: boolean;
       harnessId?: HarnessId;
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
@@ -481,7 +488,11 @@ export interface RpcMethodMap {
     };
     result: {
       session: Session;
+      sessionId: string;
       created: boolean;
+      workerId?: string;
+      status?: 'started' | 'queued' | 'steered' | 'completed' | 'idle';
+      async?: boolean;
       turn?: SessionTurnResult;
       queued?: boolean;
       queueItem?: QueuedMessage;

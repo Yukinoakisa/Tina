@@ -329,6 +329,48 @@ export function RightItemsPane() {
     return '子 Bot';
   };
 
+  /**
+   * Resolves the target specialist Bot name for a `linkedSessionId` jump capsule
+   * (and `dispatched` card header). Always prioritizes the owner Bot of the target
+   * linked session or explicit `metadata.targetBotId` over `event.authorBotId` so
+   * a dispatch authored by Tina targeting Jace never mislabels the capsule as Tina.
+   */
+  const resolveTargetSessionBotName = (event: ItemEvent): string => {
+    if (event.linkedSessionId) {
+      const sess = sessionById.get(event.linkedSessionId);
+      if (sess && botNameById.has(sess.botId)) {
+        return botNameById.get(sess.botId)!;
+      }
+    }
+    const metaTargetBotId = event.metadata?.['targetBotId'];
+    if (typeof metaTargetBotId === 'string' && botNameById.has(metaTargetBotId)) {
+      return botNameById.get(metaTargetBotId)!;
+    }
+    const metaTargetBotName = event.metadata?.['targetBotName'];
+    if (typeof metaTargetBotName === 'string' && metaTargetBotName.trim()) {
+      return metaTargetBotName.trim();
+    }
+    const metaBotId = event.metadata?.['botId'];
+    if (typeof metaBotId === 'string' && botNameById.has(metaBotId)) {
+      return botNameById.get(metaBotId)!;
+    }
+    const metaBotName = event.metadata?.['botName'];
+    if (typeof metaBotName === 'string' && metaBotName.trim()) {
+      return metaBotName.trim();
+    }
+    if (
+      event.authorBotId &&
+      event.authorBotId !== TINA_SYSTEM_BOT_ID &&
+      botNameById.has(event.authorBotId)
+    ) {
+      return botNameById.get(event.authorBotId)!;
+    }
+    if (event.authorBotId && botNameById.has(event.authorBotId)) {
+      return botNameById.get(event.authorBotId)!;
+    }
+    return '子 Bot';
+  };
+
   const appendAttachments = (incoming: ItemComposerAttachment[]) => {
     if (incoming.length === 0) return;
     const accepted: ItemComposerAttachment[] = [];
@@ -790,17 +832,18 @@ export function RightItemsPane() {
             }
 
             // 3. Left-aligned Tina / Bot event cards (`tina_reply`, `progress`, `deliverable`, `dispatched`)
-            const botName = resolveBotNameForEvent(event);
+            const authorBotName = resolveBotNameForEvent(event);
+            const targetSessionBotName = resolveTargetSessionBotName(event);
             const isDeliverable = event.kind === 'deliverable';
             const isDispatched = event.kind === 'dispatched';
             const kindTag =
               event.kind === 'tina_reply'
                 ? 'Tina'
                 : event.kind === 'deliverable'
-                  ? `交付物 · ${botName}`
+                  ? `交付物 · ${authorBotName}`
                   : event.kind === 'dispatched'
-                    ? `派发 · ${botName}`
-                    : `进展 · ${botName}`;
+                    ? `派发 · ${targetSessionBotName}`
+                    : `进展 · ${authorBotName}`;
 
             return (
               <div
@@ -842,8 +885,8 @@ export function RightItemsPane() {
                       >
                         <span className="truncate">
                           {isDispatched
-                            ? `查看 ${botName} 工作会话`
-                            : `前往 ${botName} 工作会话`}
+                            ? `查看 ${targetSessionBotName} 工作会话`
+                            : `前往 ${targetSessionBotName} 工作会话`}
                         </span>
                         <ArrowUpRight size={12} strokeWidth={1.75} className="shrink-0" />
                       </button>

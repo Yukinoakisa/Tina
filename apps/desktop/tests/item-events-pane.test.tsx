@@ -519,4 +519,63 @@ describe('RightItemsPane pure item_events stream, sub-Bot session jump capsule, 
       await within(right).findByText('请帮我复盘迁移耗时并按需重开。'),
     ).toBeInTheDocument();
   });
+
+  it('resolves jump capsule Bot name from linkedSessionId owner (never authorBotId Tina) and never shows legacy blind-sync bar in CenterChatPane', async () => {
+    const user = userEvent.setup();
+    const { client, calls, emit } = createItemEventsPaneMockClient();
+    render(<App client={client} />);
+
+    const right = await screen.findByTestId('right-items-pane');
+    const center = await screen.findByTestId('center-chat-pane');
+
+    // Open active Item in right pane
+    await user.click(await within(right).findByText('制作 Hello World 交互演示页'));
+    const thread = await within(right).findByTestId('item-detail-thread');
+
+    // Push a `dispatched` event whose `authorBotId` is Tina (`bot_tina`) and metadata has NO botName,
+    // while `linkedSessionId` belongs to specialist Bot 杰斯 (`sess_jace_work_1`).
+    emit({
+      type: 'item.event_created',
+      itemId: 'item_active_1',
+      event: {
+        id: 'ievt_dispatched_by_tina_to_jace',
+        itemId: 'item_active_1',
+        kind: 'dispatched',
+        authorRole: 'tina',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        linkedSessionId: 'sess_jace_work_1',
+        content: 'Tina 已将任务派发给杰斯处理。',
+        metadata: null,
+        createdAt: '2026-12-31T10:36:00.000Z',
+      },
+    });
+
+    const tinaAuthoredDispatchCard = await within(thread).findByTestId(
+      'item-event-ievt_dispatched_by_tina_to_jace',
+    );
+    const capsuleBtn = within(tinaAuthoredDispatchCard).getByTestId(
+      'jump-bot-session-sess_jace_work_1',
+    );
+    expect(capsuleBtn).toHaveTextContent('查看 杰斯 工作会话');
+    expect(capsuleBtn).not.toHaveTextContent('查看 Tina 工作会话');
+    expect(tinaAuthoredDispatchCard).toHaveTextContent('派发 · 杰斯');
+
+    // CenterChatPane must NOT render any legacy blind-sync strip when an Item is open on the right
+    expect(within(center).queryByText(/Syncing messages to Item/i)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/Pause sync/i)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/正将对话同步至待办/)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/暂停同步/)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/关联此待办/)).not.toBeInTheDocument();
+
+    // Sending a normal chat message in CenterChatPane must NOT blindly attach `linkedItemId`
+    const centerComposer = within(center).getByLabelText('Message composer') as HTMLTextAreaElement;
+    fireEvent.change(centerComposer, { target: { value: '顺便问一下今天天气怎么样' } });
+    fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
+
+    await waitFor(() => {
+      const sendCall = calls.find((c) => c.method === 'sessions.send');
+      expect(sendCall).toBeDefined();
+      expect((sendCall?.params as Record<string, unknown>)?.['linkedItemId']).toBeUndefined();
+    });
+  });
 });

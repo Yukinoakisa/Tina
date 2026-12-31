@@ -1135,7 +1135,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     });
   });
 
-  it('sends linkedItemId from center main chat and receives real-time item.event_created updates in the right pane', async () => {
+  it('keeps center main chat decoupled from selected right-pane Item (no blind sync bar or linkedItemId) while receiving real-time item.event_created updates', async () => {
     const user = userEvent.setup();
     const { client, calls, emit } = createMockDaemonClient();
     render(<App client={client} />);
@@ -1146,6 +1146,13 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     const center = screen.getByTestId('center-chat-pane');
     await within(center).findByText('Tina · Main');
+
+    // Legacy blind-sync banner must not appear above center composer
+    expect(within(center).queryByText(/Syncing messages to Item/i)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/Pause sync/i)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/正将对话同步至待办/)).not.toBeInTheDocument();
+    expect(within(center).queryByText(/暂停同步/)).not.toBeInTheDocument();
+
     const composer = within(center).getByLabelText('Message composer') as HTMLTextAreaElement;
     fireEvent.change(composer, {
       target: { value: 'Apply the 7-day retention limit' },
@@ -1158,9 +1165,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await waitFor(() => {
       const sendCall = calls.find((c) => c.method === 'sessions.send');
       expect(sendCall).toBeDefined();
-      expect((sendCall?.params as { linkedItemId?: string })?.linkedItemId).toBe(
-        'item_wal',
-      );
+      expect((sendCall?.params as { linkedItemId?: string })?.linkedItemId).toBeUndefined();
     });
 
     // Real-time item.event_created updates the right pane timeline immediately

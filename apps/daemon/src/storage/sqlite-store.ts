@@ -752,14 +752,59 @@ export class TinaStore {
       throw new TinaError('NOT_FOUND', `Item not found: ${input.itemId}`);
     }
 
-    const id = input.id ?? makeId('ievt');
-    const createdAt = input.createdAt ?? new Date().toISOString();
     const resolvedAuthorBotId =
       input.authorBotId && this.getBot(input.authorBotId) ? input.authorBotId : null;
     const resolvedLinkedSessionId =
       input.linkedSessionId && this.getSession(input.linkedSessionId)
         ? input.linkedSessionId
         : null;
+
+    if (input.kind === 'dispatched') {
+      const existingEvents = this.listItemEvents(input.itemId);
+      if (resolvedLinkedSessionId) {
+        const duplicate = existingEvents.find(
+          (ev) =>
+            ev.kind === 'dispatched' &&
+            ev.linkedSessionId === resolvedLinkedSessionId,
+        );
+        if (duplicate) {
+          return duplicate;
+        }
+      }
+      if (existingItem.status === 'done') {
+        const existingDispatched = [...existingEvents]
+          .reverse()
+          .find((ev) => ev.kind === 'dispatched');
+        if (existingDispatched) {
+          return existingDispatched;
+        }
+        throw new TinaError(
+          'CONFLICT',
+          `Cannot append dispatched event to completed item ${input.itemId}; reopen the item first`,
+        );
+      }
+    }
+
+    if (input.kind === 'deliverable') {
+      const workerId =
+        typeof input.metadata?.['workerId'] === 'string'
+          ? input.metadata['workerId'].trim()
+          : '';
+      if (workerId) {
+        const existingEvents = this.listItemEvents(input.itemId);
+        const duplicate = existingEvents.find(
+          (ev) =>
+            ev.kind === 'deliverable' &&
+            ev.metadata?.['workerId'] === workerId,
+        );
+        if (duplicate) {
+          return duplicate;
+        }
+      }
+    }
+
+    const id = input.id ?? makeId('ievt');
+    const createdAt = input.createdAt ?? new Date().toISOString();
 
     this.db
       .insert(itemEvents)

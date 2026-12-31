@@ -21,7 +21,6 @@ import {
   GitCompareArrows,
   Globe,
   Image as ImageIcon,
-  Link2,
   PanelLeftOpen,
   Paperclip,
   Plus,
@@ -127,7 +126,6 @@ export function CenterChatPane() {
     projects,
     activeSession,
     activeBot,
-    selectedItem,
     sidebarCollapsed,
     setSidebarCollapsed,
     turnsBySessionId,
@@ -154,7 +152,6 @@ export function CenterChatPane() {
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [activeProviderTab, setActiveProviderTab] = useState<string>('');
-  const [syncWithSelectedItem, setSyncWithSelectedItem] = useState(true);
   const [focusedComposer, setFocusedComposer] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -507,9 +504,6 @@ export function CenterChatPane() {
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
 
-    const linkedItemId =
-      selectedItem && syncWithSelectedItem ? selectedItem.id : null;
-
     setDraft('');
     const outgoingAttachments = attachments;
     setAttachments([]);
@@ -527,7 +521,6 @@ export function CenterChatPane() {
     await sendMessage({
       sessionId: activeSession.id,
       prompt: promptText,
-      linkedItemId,
       attachments:
         outgoingAttachments.length > 0
           ? outgoingAttachments.map((a) => ({
@@ -1040,26 +1033,6 @@ export function CenterChatPane() {
                   }
                 />
               )}
-
-              {selectedItem && (
-            <div className="flex items-center justify-between px-2 text-[11.5px] text-ink-muted">
-              <span className="flex items-center gap-1.5 truncate">
-                <Link2 size={12} strokeWidth={1.5} className="text-accent shrink-0" />
-                <span className="truncate">
-                  {syncWithSelectedItem
-                    ? `正将对话同步至待办：${selectedItem.title}`
-                    : `右侧已打开待办：${selectedItem.title}`}
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={() => setSyncWithSelectedItem((v) => !v)}
-                className="shrink-0 rounded-xs px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
-              >
-                {syncWithSelectedItem ? '暂停同步' : '关联此待办'}
-              </button>
-            </div>
-          )}
 
           <div
             data-testid="center-chat-composer"
