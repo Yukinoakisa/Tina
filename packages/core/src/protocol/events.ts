@@ -225,6 +225,10 @@ export type DaemonEvent =
       approval: Approval;
     }
   | {
+      type: 'approval.updated';
+      approval: Approval;
+    }
+  | {
       type: 'bot_hop.created';
       hop: BotHop;
     }

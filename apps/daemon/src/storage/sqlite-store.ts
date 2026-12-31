@@ -1069,6 +1069,66 @@ export class TinaStore {
     return res.changes > 0;
   }
 
+  clearWorktreeReferences(worktreePaths: readonly string[]): {
+    updatedSessions: Session[];
+    updatedWorkerCount: number;
+  } {
+    const normalizedTargets = new Set<string>();
+    for (const raw of worktreePaths) {
+      if (!raw || !raw.trim()) continue;
+      normalizedTargets.add(raw);
+      normalizedTargets.add(path.resolve(raw));
+    }
+    if (normalizedTargets.size === 0) {
+      return { updatedSessions: [], updatedWorkerCount: 0 };
+    }
+
+    const now = new Date().toISOString();
+    const updatedSessions: Session[] = [];
+    const allSessions = this.listSessions({ includeArchived: true });
+    for (const sess of allSessions) {
+      if (!sess.worktreePath) continue;
+      if (
+        normalizedTargets.has(sess.worktreePath) ||
+        normalizedTargets.has(path.resolve(sess.worktreePath))
+      ) {
+        this.db
+          .update(sessions)
+          .set({
+            worktreePath: null,
+            branchName: null,
+            updatedAt: now,
+          })
+          .where(eq(sessions.id, sess.id))
+          .run();
+        const refreshed = this.getSession(sess.id);
+        if (refreshed) updatedSessions.push(refreshed);
+      }
+    }
+
+    let updatedWorkerCount = 0;
+    const allWorkers = this.listWorkers();
+    for (const wrk of allWorkers) {
+      if (!wrk.worktreePath) continue;
+      if (
+        normalizedTargets.has(wrk.worktreePath) ||
+        normalizedTargets.has(path.resolve(wrk.worktreePath))
+      ) {
+        this.db
+          .update(workers)
+          .set({
+            worktreePath: null,
+            branchName: null,
+          })
+          .where(eq(workers.id, wrk.id))
+          .run();
+        updatedWorkerCount += 1;
+      }
+    }
+
+    return { updatedSessions, updatedWorkerCount };
+  }
+
   // ---------------------------------------------------------------------------
   // Workers
   // ---------------------------------------------------------------------------

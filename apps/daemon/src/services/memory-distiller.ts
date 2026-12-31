@@ -144,6 +144,10 @@ export async function distillItemMemory(
 
       if (turn.diffSummary && turn.diffSummary.filesChanged > 0) {
         for (const f of turn.diffSummary.files) {
+          const normalized = f.path.replace(/\\/g, '/');
+          if (normalized === '.tina/context.md' || normalized.startsWith('.tina/')) {
+            continue;
+          }
           const prev = touchedFiles.get(f.path);
           if (!prev || f.additions + f.deletions > prev.additions + prev.deletions) {
             touchedFiles.set(f.path, { additions: f.additions, deletions: f.deletions });

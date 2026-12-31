@@ -228,7 +228,7 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
 }
 
 function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) {
-  const { readPreviewFile } = useTinaStore();
+  const { readPreviewFile, sessions, projects } = useTinaStore();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<PreviewFileResult | null>(null);
@@ -236,6 +236,19 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
 
   const filePath = tab.target.kind === 'file' ? tab.target.path : '';
   const fileSessionId = tab.target.kind === 'file' ? tab.target.sessionId : undefined;
+  const explicitBaseDir = tab.target.kind === 'file' ? tab.target.baseDir : undefined;
+  const resolvedBaseDir = (() => {
+    if (explicitBaseDir) return explicitBaseDir;
+    if (!fileSessionId) return undefined;
+    const sess = sessions.find((s) => s.id === fileSessionId);
+    if (!sess) return undefined;
+    if (sess.worktreePath) return sess.worktreePath;
+    if (sess.repoPath) return sess.repoPath;
+    if (sess.projectId) {
+      return projects.find((p) => p.id === sess.projectId)?.rootPath;
+    }
+    return undefined;
+  })();
 
   useEffect(() => {
     setHtmlViewMode('preview');
@@ -246,7 +259,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void readPreviewFile(filePath, undefined, fileSessionId)
+    void readPreviewFile(filePath, resolvedBaseDir, fileSessionId)
       .then((res) => {
         if (!cancelled) setFile(res);
       })
@@ -262,7 +275,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
     return () => {
       cancelled = true;
     };
-  }, [filePath, fileSessionId, readPreviewFile]);
+  }, [filePath, resolvedBaseDir, fileSessionId, readPreviewFile]);
 
   if (loading) {
     return <div className="p-6 text-[12.5px] text-ink-muted">Loading {filePath}...</div>;
@@ -371,6 +384,7 @@ function FilePreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
               content={file.content}
               theme={theme}
               sessionId={fileSessionId}
+              baseDir={resolvedBaseDir}
             />
           </div>
         ) : file.content !== null ? (

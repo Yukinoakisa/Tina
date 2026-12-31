@@ -26,12 +26,14 @@ export function extractPreviewChips(input: {
   sessionId: string;
   turnId?: string;
   worktreePath?: string | null;
+  baseDir?: string | null;
   commitSha?: string | null;
   diffSummary?: TurnDiffSummary | null;
   attachments?: Array<{ path: string; mimeType?: string }>;
 }): MessagePreviewChip[] {
   const chips: MessagePreviewChip[] = [];
   const seen = new Set<string>();
+  const resolvedBaseDir = input.baseDir ?? input.worktreePath ?? undefined;
 
   const pushUnique = (key: string, chip: MessagePreviewChip): void => {
     if (seen.has(key)) return;
@@ -131,6 +133,7 @@ export function extractPreviewChips(input: {
       target: {
         kind: 'file',
         path: att.path,
+        ...(resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
         sessionId: input.sessionId,
         mimeType: att.mimeType,
         title: base,
@@ -155,6 +158,7 @@ export function extractPreviewChips(input: {
       target: {
         kind: 'file',
         path: token,
+        ...(resolvedBaseDir ? { baseDir: resolvedBaseDir } : {}),
         sessionId: input.sessionId,
         title: base,
       },

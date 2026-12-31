@@ -139,6 +139,11 @@ export async function readPreviewFile(input: {
         `Preview path escapes allowed directory: ${input.path}`,
       );
     }
+  } else if (!path.isAbsolute(input.path)) {
+    throw new TinaError(
+      'VALIDATION_ERROR',
+      `Relative preview path requires a valid session or project baseDir: ${input.path}`,
+    );
   } else {
     resolvedPath = path.resolve(input.path);
   }

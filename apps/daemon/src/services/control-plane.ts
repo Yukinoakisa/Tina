@@ -3693,13 +3693,70 @@ export class ControlPlane {
     return { approval: resolved, item: updatedItem };
   }
 
-  cancelApproval(approvalId: string, reason?: string): Approval {
+  cancelApproval(
+    approvalId: string,
+    reason?: string,
+  ): { approval: Approval; item?: Item } {
     const cancelled = this.deps.store.cancelApproval(approvalId, reason);
-    this.deps.eventBus.publish(
-      { type: 'approval.cancelled', approval: cancelled },
-      { itemId: cancelled.itemId, sessionId: cancelled.sessionId ?? undefined },
-    );
-    return cancelled;
+    const currentItem = this.deps.store.getItem(cancelled.itemId);
+
+    const remainingPending = this.deps.store.listApprovals({
+      itemId: cancelled.itemId,
+      status: 'pending',
+    });
+
+    let updatedItem: Item | undefined = currentItem ?? undefined;
+    const shouldRestoreInProgress =
+      remainingPending.length === 0 && currentItem?.status === 'needs_you';
+
+    if (shouldRestoreInProgress && currentItem) {
+      updatedItem = this.deps.store.updateItem({
+        itemId: currentItem.id,
+        expectedVersion: currentItem.version,
+        status: 'in_progress',
+      });
+    }
+
+    const meta = {
+      itemId: cancelled.itemId,
+      sessionId: cancelled.sessionId ?? undefined,
+      botId: cancelled.botId,
+    };
+
+    this.deps.eventBus.publish({ type: 'approval.cancelled', approval: cancelled }, meta);
+    this.deps.eventBus.publish({ type: 'approval.updated', approval: cancelled }, meta);
+
+    if (updatedItem && currentItem && updatedItem.version !== currentItem.version) {
+      this.deps.eventBus.publish({ type: 'item.updated', item: updatedItem }, meta);
+    }
+
+    if (currentItem) {
+      const reasonSuffix = reason?.trim() ? `（原因：${reason.trim()}）` : '';
+      const eventContent = shouldRestoreInProgress
+        ? `审批「${cancelled.title}」已取消${reasonSuffix}，待办已恢复为进行中`
+        : `审批「${cancelled.title}」已取消${reasonSuffix}`;
+      this.addItemEvent({
+        itemId: currentItem.id,
+        kind: 'status_changed',
+        authorRole: 'system',
+        authorBotId: null,
+        linkedSessionId: cancelled.sessionId ?? null,
+        content: eventContent,
+        metadata: {
+          approvalId: cancelled.id,
+          approvalStatus: cancelled.status,
+          ...(shouldRestoreInProgress
+            ? { fromStatus: 'needs_you', toStatus: 'in_progress' }
+            : {}),
+          ...(reason?.trim() ? { reason: reason.trim() } : {}),
+        },
+      });
+    }
+
+    return {
+      approval: cancelled,
+      ...(updatedItem ? { item: updatedItem } : {}),
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -4132,6 +4189,20 @@ export class ControlPlane {
     });
   }
 
+  private async clearCleanedWorktreeReferences(worktreePath: string): Promise<Session[]> {
+    const resolved = path.resolve(worktreePath);
+    const real = await resolveRealPathSafe(resolved);
+    const { updatedSessions } = this.deps.store.clearWorktreeReferences([
+      worktreePath,
+      resolved,
+      real,
+    ]);
+    for (const updated of updatedSessions) {
+      this.publishSessionUpdated(updated);
+    }
+    return updatedSessions;
+  }
+
   async cleanupWorktree(input: {
     worktreePath?: string;
     sessionId?: string;
@@ -4161,6 +4232,14 @@ export class ControlPlane {
       forceDeleteBranch: input.forceDeleteBranch,
       forceRemoveDirty: input.forceRemoveDirty,
     });
+
+    const stillExists = await fs
+      .access(path.resolve(worktreePath))
+      .then(() => true)
+      .catch(() => false);
+    if (cleanup.removedWorktree || !stillExists) {
+      await this.clearCleanedWorktreeReferences(worktreePath);
+    }
 
     this.deps.eventBus.publish(
       {
@@ -4268,6 +4347,13 @@ export class ControlPlane {
             deleteBranchIfMerged: input.deleteBranchIfMerged,
             forceDeleteBranch: input.forceDeleteBranch,
           });
+          const wtStillExists = await fs
+            .access(normalizedWt)
+            .then(() => true)
+            .catch(() => false);
+          if (cleanup.removedWorktree || !wtStillExists) {
+            await this.clearCleanedWorktreeReferences(normalizedWt);
+          }
           worktreeCleanups.push(cleanup);
           this.deps.eventBus.publish(
             {

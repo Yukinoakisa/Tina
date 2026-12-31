@@ -391,6 +391,7 @@ export interface DiffPreviewTarget {
 export interface FilePreviewTarget {
   kind: 'file';
   path: string;
+  baseDir?: string;
   sessionId?: string;
   lineStart?: number;
   lineEnd?: number;

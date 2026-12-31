@@ -12,6 +12,7 @@ import {
 import {
   DEFAULT_BOT_HOP_MAX_DEPTH,
   DEFAULT_BOT_HOP_TOKEN_BUDGET,
+  JsonRpcErrorCode,
   TINA_SYSTEM_BOT_ID,
   type AccentPalette,
   type Approval,
@@ -55,6 +56,7 @@ import {
   type UsageLedgerEntry,
 } from '@tina/core';
 import {
+  DaemonRpcError,
   TinaDaemonClient,
   type ConnectionState,
   type TinaDaemonClientLike,
@@ -674,7 +676,7 @@ export interface TinaStoreValue {
     approvalId: string;
     selectedOptionId: string;
     userNote?: string;
-  }) => Promise<void>;
+  }) => Promise<{ ok: boolean; conflict?: boolean; message?: string }>;
 
   scanHarnesses: (forceRescan?: boolean) => Promise<HarnessDescriptor[]>;
 
@@ -797,11 +799,42 @@ function previewTabKey(target: PreviewTarget): string {
   switch (target.kind) {
     case 'diff':
       return `diff:${target.sessionId}:${target.scope}:${target.commitSha ?? target.turnId ?? target.filePath ?? 'worktree'}`;
-    case 'file':
+    case 'file': {
+      const isAbsolute =
+        target.path.startsWith('/') ||
+        /^[a-zA-Z]:[\\/]/.test(target.path) ||
+        target.path.startsWith('\\\\');
+      if (!isAbsolute && (target.baseDir || target.sessionId)) {
+        return `file:${target.baseDir ?? target.sessionId}:${target.path}`;
+      }
       return `file:${target.path}`;
+    }
     case 'url':
       return `url:${target.url}`;
   }
+}
+
+function isApprovalConflictError(err: unknown): boolean {
+  const conflictCodes = new Set<number>([
+    JsonRpcErrorCode.OPTIMISTIC_LOCK_CONFLICT,
+    JsonRpcErrorCode.APPROVAL_ALREADY_RESOLVED,
+  ]);
+  if (err instanceof DaemonRpcError && conflictCodes.has(err.code)) {
+    return true;
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'number' &&
+    conflictCodes.has((err as { code: number }).code)
+  ) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /\bCONFLICT\b|already\s+(?:resolved|cancelled)/i.test(err.message);
+  }
+  return false;
 }
 
 export function findLatestActiveSessionForBot(
@@ -992,6 +1025,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const sessionsRef = useRef<Session[]>(sessions);
   sessionsRef.current = sessions;
+  const approvalsRef = useRef<Approval[]>(approvals);
+  approvalsRef.current = approvals;
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const selectedItemIdRef = useRef<string | null>(selectedItemId);
@@ -2115,8 +2150,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
           case 'approval.resolved':
           case 'approval.cancelled':
+          case 'approval.updated':
             setApprovals((prev) =>
-              prev.map((a) => (a.id === ev.approval.id ? ev.approval : a)),
+              prev.some((a) => a.id === ev.approval.id)
+                ? prev.map((a) => (a.id === ev.approval.id ? ev.approval : a))
+                : [ev.approval, ...prev],
             );
             break;
 
@@ -2973,15 +3011,38 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       approvalId: string;
       selectedOptionId: string;
       userNote?: string;
-    }) => {
-      const res = await client.call('approvals.resolve', params);
-      setApprovals((prev) =>
-        prev.map((a) => (a.id === res.approval.id ? res.approval : a)),
-      );
-      setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
-      notify('Decision recorded', 'success');
+    }): Promise<{ ok: boolean; conflict?: boolean; message?: string }> => {
+      try {
+        const res = await client.call('approvals.resolve', params);
+        setApprovals((prev) =>
+          prev.map((a) => (a.id === res.approval.id ? res.approval : a)),
+        );
+        setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+        notify('Decision recorded', 'success');
+        return { ok: true };
+      } catch (err) {
+        const isConflict = isApprovalConflictError(err);
+        const message = isConflict
+          ? '该决策已被其他窗口处理，已为你刷新最新状态'
+          : err instanceof Error
+            ? `提交决策失败：${err.message}`
+            : '提交决策失败，已刷新最新状态';
+
+        const targetItemId =
+          approvalsRef.current.find((a) => a.id === params.approvalId)?.itemId ??
+          selectedItemIdRef.current;
+
+        await Promise.allSettled([
+          client.call('items.list').then((r) => setItems(r.items)),
+          client.call('approvals.list').then((r) => setApprovals(r.approvals)),
+          targetItemId ? loadItemEvents(targetItemId) : Promise.resolve(),
+        ]);
+
+        notify(message, isConflict ? 'warning' : 'error');
+        return { ok: false, conflict: isConflict, message };
+      }
     },
-    [client, notify],
+    [client, loadItemEvents, notify],
   );
 
   const scanHarnesses = useCallback(

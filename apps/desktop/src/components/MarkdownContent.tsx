@@ -347,6 +347,7 @@ function MarkdownTable({ children, className, node: _node, ...rest }: TableProps
 }
 
 const MarkdownSessionContext = createContext<string | undefined>(undefined);
+const MarkdownBaseDirContext = createContext<string | undefined>(undefined);
 
 /**
  * Converts a `file://` (or internal `tina-file://` passthrough) URL (including
@@ -426,7 +427,20 @@ function MarkdownLink({
 }: AnchorProps) {
   const store = useOptionalTinaStore();
   const contextSessionId = useContext(MarkdownSessionContext);
+  const contextBaseDir = useContext(MarkdownBaseDirContext);
   const effectiveSessionId = contextSessionId ?? store?.activeSessionId ?? undefined;
+  const effectiveBaseDir = (() => {
+    if (contextBaseDir) return contextBaseDir;
+    if (!store || !effectiveSessionId) return undefined;
+    const sess = store.sessions.find((s) => s.id === effectiveSessionId);
+    if (!sess) return undefined;
+    if (sess.worktreePath) return sess.worktreePath;
+    if (sess.repoPath) return sess.repoPath;
+    if (sess.projectId) {
+      return store.projects.find((p) => p.id === sess.projectId)?.rootPath;
+    }
+    return undefined;
+  })();
 
   if (!href || href === 'streamdown:incomplete-link') {
     return (
@@ -455,6 +469,7 @@ function MarkdownLink({
       store?.openPreview({
         kind: 'file',
         path: localFilePath,
+        ...(effectiveBaseDir ? { baseDir: effectiveBaseDir } : {}),
         sessionId: effectiveSessionId,
         title: fileName,
       });
@@ -584,6 +599,7 @@ interface MarkdownContentProps {
   isAnimating?: boolean;
   theme?: ThemeMode;
   sessionId?: string;
+  baseDir?: string;
   compact?: boolean;
   className?: string;
 }
@@ -599,6 +615,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   isAnimating = false,
   theme,
   sessionId,
+  baseDir,
   compact = false,
   className = '',
 }: MarkdownContentProps) {
@@ -619,23 +636,25 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   return (
     <MarkdownSessionContext.Provider value={sessionId}>
-      <div
-        data-markdown-theme={theme ?? 'auto'}
-        className={`tina-prose ${compact ? 'tina-prose-compact ' : ''}w-full min-w-0 max-w-full overflow-x-hidden break-words ${className}`.trim()}
-      >
-        <Streamdown
-          isAnimating={isAnimating}
-          plugins={STREAMDOWN_PLUGINS}
-          rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
-          shikiTheme={shikiTheme}
-          components={MARKDOWN_COMPONENTS}
-          controls={STREAMDOWN_CONTROLS}
-          linkSafety={STREAMDOWN_LINK_SAFETY}
-          tableMaxHeight={0}
+      <MarkdownBaseDirContext.Provider value={baseDir}>
+        <div
+          data-markdown-theme={theme ?? 'auto'}
+          className={`tina-prose ${compact ? 'tina-prose-compact ' : ''}w-full min-w-0 max-w-full overflow-x-hidden break-words ${className}`.trim()}
         >
-          {content}
-        </Streamdown>
-      </div>
+          <Streamdown
+            isAnimating={isAnimating}
+            plugins={STREAMDOWN_PLUGINS}
+            rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
+            shikiTheme={shikiTheme}
+            components={MARKDOWN_COMPONENTS}
+            controls={STREAMDOWN_CONTROLS}
+            linkSafety={STREAMDOWN_LINK_SAFETY}
+            tableMaxHeight={0}
+          >
+            {content}
+          </Streamdown>
+        </div>
+      </MarkdownBaseDirContext.Provider>
     </MarkdownSessionContext.Provider>
   );
 });

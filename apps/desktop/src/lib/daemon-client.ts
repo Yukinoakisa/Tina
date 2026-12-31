@@ -412,6 +412,7 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       'approval.created',
       'approval.resolved',
       'approval.cancelled',
+      'approval.updated',
       'bot_hop.created',
       'bot_hop.tripped',
       'worker.status',

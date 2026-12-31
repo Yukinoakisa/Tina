@@ -193,9 +193,11 @@ export function RightItemsPane() {
   const [attachments, setAttachments] = useState<ItemComposerAttachment[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState<string | null>(null);
 
   const itemThreadRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
+  const approvalNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const itemComposerIme = useImeGuard();
   const newItemIme = useImeGuard();
 
@@ -258,12 +260,41 @@ export function RightItemsPane() {
     el.scrollTop = el.scrollHeight;
   }, [activeItemEvents.length, isTinaWaking]);
 
-  // Clear pending attachments when switching between Items
+  // Clear pending attachments & transient notices when switching between Items
   useEffect(() => {
     setAttachments([]);
     setIsDraggingFiles(false);
+    setApprovalNotice(null);
+    if (approvalNoticeTimerRef.current) {
+      clearTimeout(approvalNoticeTimerRef.current);
+      approvalNoticeTimerRef.current = null;
+    }
     dragDepthRef.current = 0;
   }, [selectedItemId]);
+
+  useEffect(() => {
+    return () => {
+      if (approvalNoticeTimerRef.current) {
+        clearTimeout(approvalNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showApprovalNotice = (message: string) => {
+    setApprovalNotice(message);
+    if (approvalNoticeTimerRef.current) {
+      clearTimeout(approvalNoticeTimerRef.current);
+    }
+    approvalNoticeTimerRef.current = setTimeout(() => {
+      setApprovalNotice(null);
+      approvalNoticeTimerRef.current = null;
+    }, 6000);
+  };
+
+  const selectedItemProjectRoot = useMemo(() => {
+    if (!selectedItem?.projectId) return undefined;
+    return projects.find((p) => p.id === selectedItem.projectId)?.rootPath;
+  }, [projects, selectedItem]);
 
   const activeItemApprovals = useMemo(() => {
     if (!selectedItemId) return [];
@@ -499,10 +530,19 @@ export function RightItemsPane() {
   const handleDecisionClick = async (approval: Approval, optionId: string) => {
     setResolvingId(approval.id);
     try {
-      await resolveApproval({
+      const result = await resolveApproval({
         approvalId: approval.id,
         selectedOptionId: optionId,
       });
+      if (result && !result.ok && result.message) {
+        showApprovalNotice(result.message);
+      }
+    } catch (err) {
+      showApprovalNotice(
+        err instanceof Error
+          ? err.message
+          : '该决策已被其他窗口处理，已为你刷新最新状态',
+      );
     } finally {
       setResolvingId(null);
     }
@@ -558,6 +598,27 @@ export function RightItemsPane() {
           )}
         </div>
         <div className="tina-inset-divider" />
+
+        {approvalNotice && (
+          <div
+            data-testid="approval-conflict-notice"
+            role="status"
+            className="mx-3.5 mt-2.5 flex items-start justify-between gap-2 rounded-md border border-[var(--status-needs-you-soft)] bg-[var(--status-needs-you-soft)] px-2.5 py-2 text-[12px] text-ink"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertCircle size={14} strokeWidth={1.6} className="mt-0.5 shrink-0 text-needs-you" />
+              <span className="leading-snug">{approvalNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setApprovalNotice(null)}
+              aria-label="关闭提示"
+              className="shrink-0 rounded-xs p-0.5 text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink"
+            >
+              <X size={13} strokeWidth={1.5} />
+            </button>
+          </div>
+        )}
 
         {/* Chronological Item Event Stream + Needs You Decision Cards */}
         <div
@@ -644,6 +705,9 @@ export function RightItemsPane() {
                               openPreview({
                                 kind: 'file',
                                 path: att.path,
+                                ...(selectedItemProjectRoot
+                                  ? { baseDir: selectedItemProjectRoot }
+                                  : {}),
                                 mimeType: att.mimeType,
                                 title: fileName,
                               })
@@ -705,6 +769,11 @@ export function RightItemsPane() {
                     content={event.content}
                     theme={theme}
                     sessionId={event.linkedSessionId ?? undefined}
+                    baseDir={
+                      (event.linkedSessionId
+                        ? sessionById.get(event.linkedSessionId)?.worktreePath
+                        : undefined) ?? selectedItemProjectRoot
+                    }
                     compact
                   />
 
@@ -744,9 +813,13 @@ export function RightItemsPane() {
                     Needs you
                   </span>
                   {!isPending && (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-done">
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] ${
+                        approval.status === 'cancelled' ? 'text-ink-muted' : 'text-done'
+                      }`}
+                    >
                       <CheckCircle2 size={12} strokeWidth={1.75} />
-                      Resolved
+                      {approval.status === 'cancelled' ? 'Cancelled' : 'Resolved'}
                     </span>
                   )}
                 </div>

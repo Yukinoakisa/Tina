@@ -658,7 +658,7 @@ export interface RpcMethodMap {
   };
   'approvals.cancel': {
     params: { approvalId: string; reason?: string };
-    result: { approval: Approval };
+    result: { approval: Approval; item?: Item };
   };
 
   // Three-layer Markdown Memory

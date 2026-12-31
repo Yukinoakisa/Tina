@@ -345,9 +345,9 @@ export class TinaDaemon {
         approvals: store.listApprovals(params),
       }))
       .register('approvals.resolve', (params) => controlPlane.resolveApproval(params))
-      .register('approvals.cancel', (params) => ({
-        approval: controlPlane.cancelApproval(params.approvalId, params.reason),
-      }))
+      .register('approvals.cancel', (params) =>
+        controlPlane.cancelApproval(params.approvalId, params.reason),
+      )
 
       // Memory
       .register('memory.read', (params) =>
@@ -456,10 +456,35 @@ export class TinaDaemon {
 
       // Preview Split Pane (safe read-only file & diff readers)
       .register('preview.readFile', async (params) => {
+        let effectiveBaseDir = params.baseDir;
+        if (!effectiveBaseDir && params.sessionId) {
+          const session = store.getSession(params.sessionId);
+          if (session) {
+            const directProject = session.projectId
+              ? store.getProject(session.projectId)
+              : null;
+            const itemProject =
+              !directProject && session.itemId
+                ? (() => {
+                    const item = store.getItem(session.itemId);
+                    return item?.projectId ? store.getProject(item.projectId) : null;
+                  })()
+                : null;
+            const project = directProject ?? itemProject;
+            effectiveBaseDir =
+              session.worktreePath ?? session.repoPath ?? project?.rootPath ?? undefined;
+          }
+        }
+        if (!path.isAbsolute(params.path) && !effectiveBaseDir) {
+          throw new TinaError(
+            'VALIDATION_ERROR',
+            `Relative preview path requires a valid session or project baseDir: ${params.path}`,
+          );
+        }
         const policy = await this.buildPreviewAccessPolicy(params.sessionId);
         return readPreviewFile({
           path: params.path,
-          baseDir: params.baseDir,
+          baseDir: effectiveBaseDir,
           maxBytes: params.maxBytes,
           policy,
         });

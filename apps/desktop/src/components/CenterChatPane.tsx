@@ -123,6 +123,7 @@ function hasDraggedFiles(dt: DataTransfer | null): boolean {
 export function CenterChatPane() {
   const {
     theme,
+    projects,
     activeSession,
     activeBot,
     selectedItem,
@@ -164,6 +165,15 @@ export function CenterChatPane() {
   const turns = activeSession ? turnsBySessionId[activeSession.id] ?? [] : [];
   const streaming = activeSession ? streamingBySessionId[activeSession.id] : undefined;
   const sessionQueue = activeSession ? queueBySessionId[activeSession.id] ?? [] : [];
+  const activeSessionBaseDir = useMemo(() => {
+    if (!activeSession) return undefined;
+    if (activeSession.worktreePath) return activeSession.worktreePath;
+    if (activeSession.repoPath) return activeSession.repoPath;
+    if (activeSession.projectId) {
+      return projects.find((p) => p.id === activeSession.projectId)?.rootPath;
+    }
+    return undefined;
+  }, [activeSession, projects]);
   const isStreaming =
     Boolean(streaming?.active) || activeSession?.status === 'streaming';
   const isArchived = activeSession?.status === 'archived';
@@ -749,6 +759,7 @@ export function CenterChatPane() {
                   sessionId: activeSession.id,
                   turnId: turn.turnId,
                   worktreePath: activeSession.worktreePath,
+                  baseDir: activeSessionBaseDir,
                   commitSha: turn.commitSha,
                   diffSummary: turn.diffSummary,
                   attachments: turn.attachments,
@@ -897,6 +908,7 @@ export function CenterChatPane() {
                   content={turn.content}
                   theme={theme}
                   sessionId={activeSession?.id}
+                  baseDir={activeSessionBaseDir}
                 />
 
                 {/* Interactive Diff / File / URL cards that slide out the Preview Split Pane */}
