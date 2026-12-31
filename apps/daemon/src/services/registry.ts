@@ -10,6 +10,7 @@ import type { HarnessScanOptions } from '../harness/discovery.js';
 import { MemoryStore } from '../storage/memory-store.js';
 import { TinaStore } from '../storage/sqlite-store.js';
 import { TranscriptStore } from '../storage/transcript-store.js';
+import { WorktreeManager } from '../worktree/manager.js';
 import { ControlPlane } from './control-plane.js';
 
 export type EventSubscriber = (envelope: DaemonEventEnvelope) => void;
@@ -72,6 +73,7 @@ export interface DaemonServiceContainer {
   readonly store: TinaStore;
   readonly transcripts: TranscriptStore;
   readonly memory: MemoryStore;
+  readonly worktrees: WorktreeManager;
   readonly eventBus: DaemonEventBus;
   readonly harnesses: Map<HarnessId, HarnessAdapter>;
   readonly controlPlane: ControlPlane;
@@ -81,6 +83,10 @@ export interface DaemonServiceContainer {
 export interface ServiceContainerOptions {
   harnesses?: Map<HarnessId, HarnessAdapter>;
   scanOptions?: HarnessScanOptions;
+  homeRollover?: {
+    maxTurns?: number;
+    maxTokens?: number;
+  };
 }
 
 export function createServiceContainer(
@@ -94,6 +100,7 @@ export function createServiceContainer(
   });
   const transcripts = new TranscriptStore(config.transcriptsDir);
   const memory = new MemoryStore(config.dataDir);
+  const worktrees = new WorktreeManager(config.worktreesDir);
   const eventBus = new DaemonEventBus();
   const harnesses =
     options?.harnesses ?? createDefaultHarnessAdapters(options?.scanOptions);
@@ -102,9 +109,14 @@ export function createServiceContainer(
     store,
     transcripts,
     memory,
+    worktrees,
     eventBus,
     harnesses,
     scanOptions: options?.scanOptions,
+    homeRolloverMaxTurns:
+      options?.homeRollover?.maxTurns ?? config.homeRolloverMaxTurns,
+    homeRolloverMaxTokens:
+      options?.homeRollover?.maxTokens ?? config.homeRolloverMaxTokens,
   });
 
   return {
@@ -112,6 +124,7 @@ export function createServiceContainer(
     store,
     transcripts,
     memory,
+    worktrees,
     eventBus,
     harnesses,
     controlPlane,

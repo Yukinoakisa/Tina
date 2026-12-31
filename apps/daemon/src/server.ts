@@ -110,14 +110,19 @@ export class TinaDaemon {
         eventBus.publish({ type: 'item.created', item }, { itemId: item.id });
         return { item };
       })
-      .register('items.update', (params) => {
+      .register('items.update', async (params) => {
+        const before = store.getItem(params.itemId);
         const item = store.updateItem(params);
         eventBus.publish({ type: 'item.updated', item }, { itemId: item.id });
-        return { item };
+        if (before && before.status !== 'done' && item.status === 'done') {
+          await controlPlane.closeItem({ itemId: item.id, status: 'done' });
+        }
+        return { item: store.getItem(item.id) ?? item };
       })
       .register('items.delete', (params) => ({
         deleted: store.deleteItem(params.itemId),
       }))
+      .register('items.close', (params) => controlPlane.closeItem(params))
 
       // Sessions & Workers
       .register('sessions.create', async (params) => ({
@@ -134,6 +139,7 @@ export class TinaDaemon {
       .register('sessions.list', (params) => ({
         sessions: store.listSessions(params),
       }))
+      .register('sessions.rollover', (params) => controlPlane.rolloverSession(params))
       .register('sessions.get', (params) => {
         const session = store.getSession(params.sessionId);
         if (!session) {
@@ -175,6 +181,19 @@ export class TinaDaemon {
       .register('workers.stop', (params) =>
         controlPlane.stopWorker(params.workerId, params.reason),
       )
+      .register('workers.complete', (params) => controlPlane.completeWorker(params))
+
+      // Git Worktrees
+      .register('worktrees.create', (params) => controlPlane.createWorktree(params))
+      .register('worktrees.list', async (params) => ({
+        worktrees: await controlPlane.listWorktrees(params),
+      }))
+      .register('worktrees.status', async (params) => ({
+        status: await controlPlane.getWorktreeStatus(params),
+      }))
+      .register('worktrees.cleanup', async (params) => ({
+        cleanup: await controlPlane.cleanupWorktree(params),
+      }))
 
       // Approvals (Needs you)
       .register('approvals.create', (params) => controlPlane.createApproval(params))

@@ -1,6 +1,10 @@
 import os from 'node:os';
 import path from 'node:path';
-import { resolveTinaDataDir } from '@tina/core';
+import {
+  DEFAULT_HOME_ROLLOVER_MAX_TOKENS,
+  DEFAULT_HOME_ROLLOVER_MAX_TURNS,
+  resolveTinaDataDir,
+} from '@tina/core';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -16,6 +20,8 @@ export interface DaemonConfig {
   transcriptsDir: string;
   memoryDir: string;
   worktreesDir: string;
+  homeRolloverMaxTurns: number;
+  homeRolloverMaxTokens: number;
   logLevel: LogLevel;
 }
 
@@ -46,6 +52,24 @@ export function loadDaemonConfig(
       ? rawLevel
       : 'info';
 
+  const parsedMaxTurns = Number.parseInt(
+    env['TINA_HOME_ROLLOVER_MAX_TURNS'] ?? String(DEFAULT_HOME_ROLLOVER_MAX_TURNS),
+    10,
+  );
+  const homeRolloverMaxTurns =
+    Number.isFinite(parsedMaxTurns) && parsedMaxTurns > 0
+      ? parsedMaxTurns
+      : DEFAULT_HOME_ROLLOVER_MAX_TURNS;
+
+  const parsedMaxTokens = Number.parseInt(
+    env['TINA_HOME_ROLLOVER_MAX_TOKENS'] ?? String(DEFAULT_HOME_ROLLOVER_MAX_TOKENS),
+    10,
+  );
+  const homeRolloverMaxTokens =
+    Number.isFinite(parsedMaxTokens) && parsedMaxTokens > 0
+      ? parsedMaxTokens
+      : DEFAULT_HOME_ROLLOVER_MAX_TOKENS;
+
   return {
     dataDir,
     socketPath: env['TINA_SOCKET_PATH'] || path.join(dataDir, 'run', 'daemon.sock'),
@@ -56,6 +80,8 @@ export function loadDaemonConfig(
     transcriptsDir: path.join(dataDir, 'transcripts'),
     memoryDir: path.join(dataDir, 'memory'),
     worktreesDir: path.join(dataDir, 'worktrees'),
+    homeRolloverMaxTurns,
+    homeRolloverMaxTokens,
     logLevel,
   };
 }

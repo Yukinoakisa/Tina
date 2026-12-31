@@ -1,4 +1,4 @@
-import type { PreviewTarget } from '@tina/core';
+import type { PreviewTarget, TurnDiffSummary } from '@tina/core';
 
 export interface MessagePreviewChip {
   id: string;
@@ -6,6 +6,11 @@ export interface MessagePreviewChip {
   subtitle?: string;
   target: PreviewTarget;
   inlinePatch?: string;
+  diffStats?: {
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+  };
 }
 
 const FILE_EXT_PATTERN =
@@ -21,6 +26,8 @@ export function extractPreviewChips(input: {
   sessionId: string;
   turnId?: string;
   worktreePath?: string | null;
+  commitSha?: string | null;
+  diffSummary?: TurnDiffSummary | null;
   attachments?: Array<{ path: string; mimeType?: string }>;
 }): MessagePreviewChip[] {
   const chips: MessagePreviewChip[] = [];
@@ -31,6 +38,39 @@ export function extractPreviewChips(input: {
     seen.add(key);
     chips.push(chip);
   };
+
+  // 0. Structured Git worktree/commit Diff summary automatically attached by the Daemon
+  if (input.diffSummary && input.diffSummary.filesChanged > 0) {
+    const summary = input.diffSummary;
+    const fileWord = summary.filesChanged === 1 ? 'file' : 'files';
+    const label = `${summary.filesChanged} ${fileWord} · +${summary.additions} -${summary.deletions}`;
+    const firstFile = summary.files[0]?.path;
+    const subtitle =
+      firstFile && summary.files.length > 1
+        ? `${firstFile} +${summary.files.length - 1}`
+        : firstFile ?? summary.branchName ?? 'Git diff';
+    const effectiveCommitSha = summary.commitSha ?? input.commitSha ?? undefined;
+
+    pushUnique(`diff-summary:${input.turnId ?? effectiveCommitSha ?? summary.worktreePath}`, {
+      id: `diff-summary-${input.turnId ?? effectiveCommitSha ?? 'worktree'}`,
+      label,
+      subtitle,
+      diffStats: {
+        filesChanged: summary.filesChanged,
+        additions: summary.additions,
+        deletions: summary.deletions,
+      },
+      target: {
+        kind: 'diff',
+        sessionId: input.sessionId,
+        scope: effectiveCommitSha ? 'commit' : 'worktree',
+        worktreePath: summary.worktreePath,
+        commitSha: effectiveCommitSha,
+        turnId: input.turnId,
+        title: label,
+      },
+    });
+  }
 
   // 1. Explicit fenced diff code block
   const diffBlockRegex = /```diff\s*\n([\s\S]*?)```/g;

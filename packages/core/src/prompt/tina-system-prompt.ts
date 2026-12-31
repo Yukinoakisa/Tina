@@ -6,6 +6,7 @@ export interface TinaSystemPromptInput {
   project?: Pick<Project, 'name' | 'rootPath' | 'defaultBranch'> | null;
   item?: Pick<Item, 'id' | 'title' | 'status' | 'priority' | 'summary'> | null;
   memory?: MemoryInjectionBundle | null;
+  handoffSummary?: string | null;
   availableSpecialists?: Array<Pick<Bot, 'id' | 'slug' | 'name' | 'description'>>;
 }
 
@@ -94,6 +95,10 @@ export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string
 
   if (memoryBlocks.length > 0) {
     sections.push(`## Injected Memory\n${memoryBlocks.join('\n\n')}`);
+  }
+
+  if (input.handoffSummary?.trim()) {
+    sections.push(`## Session Rollover Handoff Context\n${input.handoffSummary.trim()}`);
   }
 
   return sections.join('\n\n');

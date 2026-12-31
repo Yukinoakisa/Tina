@@ -1,4 +1,11 @@
-import type { HarnessId, IsoTimestamp, ThinkingLevel } from '../domain/types.js';
+import type {
+  HarnessId,
+  IsoTimestamp,
+  MemoryInjectionSummary,
+  SessionRolloverReason,
+  ThinkingLevel,
+  TurnDiffSummary,
+} from '../domain/types.js';
 
 export interface TranscriptBaseEntry {
   id: string;
@@ -32,6 +39,8 @@ export interface TurnAssistantEntry extends TranscriptBaseEntry {
   thinkingLevel: ThinkingLevel;
   aborted?: boolean;
   commitSha?: string | null;
+  diffSummary?: TurnDiffSummary | null;
+  memoryInjected?: MemoryInjectionSummary | null;
 }
 
 export interface ToolCallEntry extends TranscriptBaseEntry {
@@ -101,6 +110,19 @@ export interface SystemNoteEntry extends TranscriptBaseEntry {
   message: string;
 }
 
+export interface RolloverContextEntry extends TranscriptBaseEntry {
+  type: 'rollover_context';
+  fromSessionId: string;
+  reason: SessionRolloverReason;
+  summary: string;
+  activeItems: Array<{
+    id: string;
+    title: string;
+    status: string;
+    priority: string;
+  }>;
+}
+
 export type TranscriptEntry =
   | SessionHeaderEntry
   | TurnUserEntry
@@ -112,7 +134,8 @@ export type TranscriptEntry =
   | RewindMarkerEntry
   | ForkMarkerEntry
   | ApprovalCardEntry
-  | SystemNoteEntry;
+  | SystemNoteEntry
+  | RolloverContextEntry;
 
 export interface RewindOperation {
   sessionId: string;
@@ -145,6 +168,9 @@ export interface TranscriptTurnSummary {
   modelId?: string;
   thinkingLevel?: ThinkingLevel;
   aborted?: boolean;
+  commitSha?: string | null;
+  diffSummary?: TurnDiffSummary | null;
+  memoryInjected?: MemoryInjectionSummary | null;
   sourceSessionId?: string | null;
   attachments?: Array<{ path: string; mimeType?: string }>;
   toolCalls?: TranscriptToolCallSummary[];
@@ -217,6 +243,11 @@ export function reconstructActiveTurns(
         modelId: entry.modelId,
         thinkingLevel: entry.thinkingLevel,
         ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
+        ...(entry.commitSha !== undefined ? { commitSha: entry.commitSha } : {}),
+        ...(entry.diffSummary !== undefined ? { diffSummary: entry.diffSummary } : {}),
+        ...(entry.memoryInjected !== undefined
+          ? { memoryInjected: entry.memoryInjected }
+          : {}),
         ...(calls && calls.length > 0 ? { toolCalls: calls } : {}),
       });
     } else if (entry.type === 'rewind_marker') {

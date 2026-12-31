@@ -123,8 +123,14 @@ function DiffPreviewBody({ tab, theme }: { tab: PreviewTab; theme: ThemeMode }) 
               {diffData.branchName}
             </span>
           )}
+          {diffData?.commitSha && (
+            <span className="rounded-xs bg-[var(--bg-surface-soft)] px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
+              {diffData.commitSha.slice(0, 8)}
+            </span>
+          )}
           {diffData && (
-            <span className="tabular-nums font-mono text-[11.5px]">
+            <span className="tabular-nums font-mono text-[11.5px] text-ink-muted">
+              {diffData.filesChanged} {diffData.filesChanged === 1 ? 'file' : 'files'} ·{' '}
               <span className="text-[var(--diff-add-fg)]">+{diffData.totalAdditions}</span>{' '}
               <span className="text-[var(--diff-del-fg)]">-{diffData.totalDeletions}</span>
             </span>

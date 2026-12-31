@@ -23,6 +23,7 @@ import {
   type HarnessDescriptor,
   type HarnessId,
   type Item,
+  type ItemCloseResult,
   type ItemPriority,
   type ItemStatus,
   type MemoryLayer,
@@ -31,6 +32,7 @@ import {
   type PreviewTarget,
   type Project,
   type Session,
+  type SessionRolloverResult,
   type ThemeMode,
   type ThinkingLevel,
   type TranscriptTurnSummary,
@@ -165,6 +167,7 @@ export interface TinaStoreValue {
   }) => Promise<void>;
   sendItemMessage: (itemId: string, prompt: string) => Promise<void>;
   stopSession: (sessionId: string) => Promise<void>;
+  rolloverSession: (sessionId?: string) => Promise<SessionRolloverResult | null>;
   forkSession: (sessionId: string, fromTurnId: string) => Promise<Session>;
   rewindSession: (sessionId: string, toTurnId: string) => Promise<void>;
   switchSessionModel: (
@@ -208,6 +211,7 @@ export interface TinaStoreValue {
     priority?: ItemPriority;
   }) => Promise<Item>;
   updateItemStatus: (item: Item, status: ItemStatus) => Promise<Item>;
+  closeItem: (itemId: string) => Promise<ItemCloseResult | null>;
   resolveApproval: (params: {
     approvalId: string;
     selectedOptionId: string;
@@ -463,7 +467,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       let nextSessions = sessionsRes.sessions;
       // Ensure Tina always has a primary workspace chat session ready on first boot.
       const hasMainSession = nextSessions.some(
-        (s) => s.botId === TINA_SYSTEM_BOT_ID && s.kind !== 'item_primary',
+        (s) =>
+          s.botId === TINA_SYSTEM_BOT_ID &&
+          s.kind !== 'item_primary' &&
+          s.status !== 'archived',
       );
       if (!hasMainSession) {
         const availableHarness =
@@ -483,9 +490,17 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
       setSessions(nextSessions);
       setActiveSessionId((curr) => {
-        if (curr && nextSessions.some((s) => s.id === curr)) return curr;
+        if (curr && nextSessions.some((s) => s.id === curr && s.status !== 'archived')) {
+          return curr;
+        }
         const preferred =
-          nextSessions.find((s) => s.botId === TINA_SYSTEM_BOT_ID && s.kind !== 'item_primary') ??
+          nextSessions.find(
+            (s) =>
+              s.botId === TINA_SYSTEM_BOT_ID &&
+              s.kind !== 'item_primary' &&
+              s.status !== 'archived',
+          ) ??
+          nextSessions.find((s) => s.status !== 'archived') ??
           nextSessions[0];
         return preferred?.id ?? null;
       });
@@ -640,6 +655,45 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 ? prev
                 : [ev.childSession, ...prev],
             );
+            break;
+
+          case 'session.archived':
+            setSessions((prev) =>
+              prev.map((s) => (s.id === ev.session.id ? ev.session : s)),
+            );
+            break;
+
+          case 'session.rolled_over':
+            setSessions((prev) => {
+              const updated = prev.map((s) =>
+                s.id === ev.archivedSession.id ? ev.archivedSession : s,
+              );
+              return updated.some((s) => s.id === ev.newSession.id)
+                ? updated.map((s) => (s.id === ev.newSession.id ? ev.newSession : s))
+                : [ev.newSession, ...updated];
+            });
+            setActiveSessionId((curr) =>
+              curr === ev.archivedSession.id ? ev.newSession.id : curr,
+            );
+            setTurnsBySessionId((prev) => ({
+              ...prev,
+              [ev.newSession.id]: prev[ev.newSession.id] ?? [],
+            }));
+            notify(
+              ev.activeItemsIncluded > 0
+                ? `Rolled over to fresh Home session (${ev.activeItemsIncluded} active items carried)`
+                : 'Rolled over to fresh Home session',
+              'info',
+            );
+            break;
+
+          case 'memory.distilled':
+            if (ev.addedCount > 0) {
+              notify(
+                `Distilled ${ev.addedCount} memory ${ev.addedCount === 1 ? 'entry' : 'entries'}`,
+                'info',
+              );
+            }
             break;
 
           case 'item.created':
@@ -824,10 +878,25 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
       try {
         const res = await client.call('sessions.send', params);
-        setSessions((prev) =>
-          prev.map((s) => (s.id === res.session.id ? res.session : s)),
-        );
+        setSessions((prev) => {
+          let next = prev.map((s) => (s.id === res.session.id ? res.session : s));
+          if (res.rollover) {
+            const { archivedSession, newSession } = res.rollover;
+            next = next.map((s) => (s.id === archivedSession.id ? archivedSession : s));
+            if (!next.some((s) => s.id === newSession.id)) {
+              next = [newSession, ...next];
+            }
+          }
+          return next;
+        });
         await loadSessionHistory(params.sessionId);
+        if (res.rollover) {
+          setActiveSessionId(res.rollover.newSession.id);
+          setTurnsBySessionId((prev) => ({
+            ...prev,
+            [res.rollover!.newSession.id]: [],
+          }));
+        }
         if (res.syncedSessionId) {
           const allSessions = await client.call('sessions.list');
           setSessions(allSessions.sessions);
@@ -898,6 +967,41 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       notify('Generation stopped', 'info');
     },
     [client, loadSessionHistory, notify],
+  );
+
+  const rolloverSession = useCallback(
+    async (sessionId?: string): Promise<SessionRolloverResult | null> => {
+      try {
+        const res = await client.call('sessions.rollover', {
+          sessionId,
+          reason: 'manual',
+        });
+        setSessions((prev) => {
+          const updated = prev.map((s) =>
+            s.id === res.archivedSession.id ? res.archivedSession : s,
+          );
+          return updated.some((s) => s.id === res.newSession.id)
+            ? updated.map((s) => (s.id === res.newSession.id ? res.newSession : s))
+            : [res.newSession, ...updated];
+        });
+        setActiveSessionId(res.newSession.id);
+        setTurnsBySessionId((prev) => ({ ...prev, [res.newSession.id]: [] }));
+        notify(
+          res.activeItemsIncluded > 0
+            ? `Started fresh Home session with ${res.activeItemsIncluded} active items`
+            : 'Started fresh Home session',
+          'success',
+        );
+        return res;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to roll over session',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
   );
 
   const forkSession = useCallback(
@@ -1016,6 +1120,28 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       return res.item;
     },
     [client],
+  );
+
+  const closeItem = useCallback(
+    async (itemId: string): Promise<ItemCloseResult | null> => {
+      try {
+        const res = await client.call('items.close', { itemId });
+        setItems((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+        if (res.archivedSessions.length > 0) {
+          const archivedMap = new Map(res.archivedSessions.map((s) => [s.id, s]));
+          setSessions((prev) => prev.map((s) => archivedMap.get(s.id) ?? s));
+        }
+        notify(`Closed item: ${res.item.title}`, 'success');
+        return res;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to close item',
+          'error',
+        );
+        return null;
+      }
+    },
+    [client, notify],
   );
 
   const resolveApproval = useCallback(
@@ -1240,6 +1366,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     sendMessage,
     sendItemMessage,
     stopSession,
+    rolloverSession,
     forkSession,
     rewindSession,
     switchSessionModel,
@@ -1249,6 +1376,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     deleteBot,
     createItem,
     updateItemStatus,
+    closeItem,
     resolveApproval,
     scanHarnesses,
     readMemory,

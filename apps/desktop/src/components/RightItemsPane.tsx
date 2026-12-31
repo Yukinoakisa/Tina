@@ -223,6 +223,8 @@ export function RightItemsPane() {
               sessionId: activeItemSession?.id ?? selectedItem.id,
               turnId: turn.turnId,
               worktreePath: activeItemSession?.worktreePath,
+              commitSha: turn.commitSha,
+              diffSummary: turn.diffSummary,
             });
 
             return (
@@ -252,8 +254,11 @@ export function RightItemsPane() {
                       <button
                         key={chip.id}
                         type="button"
+                        data-testid={
+                          chip.diffStats ? `item-diff-summary-chip-${turn.turnId}` : undefined
+                        }
                         onClick={() => openPreview(chip.target, chip.inlinePatch)}
-                        className="inline-flex items-center gap-1 rounded-sm bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-[var(--shadow-card)] hover:text-ink"
+                        className="inline-flex items-center gap-1.5 rounded-sm bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-[var(--shadow-card)] hover:text-ink"
                       >
                         {chip.target.kind === 'diff' ? (
                           <GitCompareArrows size={12} strokeWidth={1.5} className="text-accent" />
@@ -262,7 +267,13 @@ export function RightItemsPane() {
                         ) : (
                           <Globe size={12} strokeWidth={1.5} />
                         )}
-                        <span className="max-w-[160px] truncate">{chip.label}</span>
+                        <span
+                          className={`max-w-[180px] truncate ${
+                            chip.diffStats ? 'font-mono tabular-nums text-ink' : ''
+                          }`}
+                        >
+                          {chip.label}
+                        </span>
                       </button>
                     ))}
                   </div>

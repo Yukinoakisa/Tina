@@ -1,7 +1,11 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   buildTinaSystemPrompt,
   DEFAULT_BOT_HOP_MAX_DEPTH,
   DEFAULT_BOT_HOP_TOKEN_BUDGET,
+  DEFAULT_HOME_ROLLOVER_MAX_TOKENS,
+  DEFAULT_HOME_ROLLOVER_MAX_TURNS,
   TINA_SYSTEM_BOT_ID,
   TinaError,
   type Approval,
@@ -16,12 +20,20 @@ import {
   type HarnessModelDescriptor,
   type HarnessRunHandle,
   type Item,
+  type ItemCloseResult,
   type ItemStatus,
+  type MemoryInjectionSummary,
   type Session,
   type SessionKind,
+  type SessionRolloverReason,
+  type SessionRolloverResult,
   type SessionTurnResult,
   type ThinkingLevel,
+  type TurnDiffSummary,
   type Worker,
+  type WorktreeCleanupResult,
+  type WorktreeInfo,
+  type WorktreeStatusSummary,
 } from '@tina/core';
 import {
   scanLocalHarnesses,
@@ -31,6 +43,9 @@ import { buildCrossEngineHandoffContext } from '../harness/handoff.js';
 import type { MemoryStore } from '../storage/memory-store.js';
 import { makeId, type TinaStore } from '../storage/sqlite-store.js';
 import type { TranscriptStore } from '../storage/transcript-store.js';
+import { sanitizeWorktreeSlug, type WorktreeManager } from '../worktree/manager.js';
+import { distillItemMemory } from './memory-distiller.js';
+import { getGitHeadSha, summarizeWorktreeDiff } from './preview.js';
 import type { DaemonEventBus } from './registry.js';
 
 interface ActiveRun {
@@ -46,9 +61,12 @@ export interface ControlPlaneDeps {
   store: TinaStore;
   transcripts: TranscriptStore;
   memory: MemoryStore;
+  worktrees: WorktreeManager;
   eventBus: DaemonEventBus;
   harnesses: Map<HarnessId, HarnessAdapter>;
   scanOptions?: HarnessScanOptions;
+  homeRolloverMaxTurns?: number;
+  homeRolloverMaxTokens?: number;
 }
 
 /**
@@ -80,16 +98,23 @@ export class ControlPlane {
     thinkingLevel?: ThinkingLevel;
     worktreePath?: string | null;
     branchName?: string | null;
+    repoPath?: string | null;
+    baseRef?: string | null;
+    createWorktree?: boolean;
+    worktreeSlug?: string;
   }): Promise<Session> {
     const bot = this.deps.store.getBot(input.botId);
     if (!bot) {
       throw new TinaError('NOT_FOUND', `Bot not found: ${input.botId}`);
     }
 
-    const session = this.deps.store.createSession({
+    const item = input.itemId ? this.deps.store.getItem(input.itemId) : null;
+    const resolvedProjectId = input.projectId ?? item?.projectId ?? null;
+
+    let session = this.deps.store.createSession({
       botId: bot.id,
       itemId: input.itemId ?? null,
-      projectId: input.projectId ?? null,
+      projectId: resolvedProjectId,
       kind: input.kind ?? (input.itemId ? 'item_primary' : 'bot_main'),
       title: input.title ?? `${bot.name} · New chat`,
       harnessId: input.harnessId ?? bot.defaultHarnessId ?? 'mock',
@@ -97,6 +122,8 @@ export class ControlPlane {
       thinkingLevel: input.thinkingLevel ?? bot.defaultThinkingLevel ?? 'medium',
       worktreePath: input.worktreePath ?? null,
       branchName: input.branchName ?? null,
+      repoPath: input.repoPath ?? null,
+      baseRef: input.baseRef ?? null,
     });
 
     await this.deps.transcripts.append(session.id, {
@@ -109,6 +136,20 @@ export class ControlPlane {
       parentSessionId: null,
       forkFromTurnId: null,
     });
+
+    if (input.createWorktree && !session.worktreePath) {
+      const createdWt = await this.createWorktree({
+        repoPath: input.repoPath ?? undefined,
+        projectId: resolvedProjectId ?? undefined,
+        itemId: session.itemId,
+        sessionId: session.id,
+        slug: input.worktreeSlug ?? item?.title ?? bot.slug,
+        baseRef: input.baseRef ?? undefined,
+      });
+      if (createdWt.session) {
+        session = createdWt.session;
+      }
+    }
 
     return session;
   }
@@ -135,6 +176,7 @@ export class ControlPlane {
     turn?: SessionTurnResult;
     syncedItemId?: string | null;
     syncedSessionId?: string | null;
+    rollover?: SessionRolloverResult | null;
   }> {
     let session = this.deps.store.getSession(input.sessionId);
     if (!session) {
@@ -164,7 +206,7 @@ export class ControlPlane {
     );
 
     if (input.execute === false) {
-      return { session, syncedItemId: resolvedLinkedItemId, syncedSessionId: null };
+      return { session, syncedItemId: resolvedLinkedItemId, syncedSessionId: null, rollover: null };
     }
 
     const turn = await this.executeTurn({
@@ -189,7 +231,14 @@ export class ControlPlane {
         assistantText: turn.text,
         reasoning: turn.reasoning ?? null,
         aborted: turn.aborted,
+        commitSha: turn.commitSha ?? null,
+        diffSummary: turn.diffSummary ?? null,
       });
+    }
+
+    let rollover: SessionRolloverResult | null = null;
+    if (!turn.aborted) {
+      rollover = await this.maybeAutoRolloverHomeSession(session.id);
     }
 
     const refreshed = this.deps.store.getSession(session.id) ?? session;
@@ -198,6 +247,7 @@ export class ControlPlane {
       turn,
       syncedItemId: syncedSessionId ? resolvedLinkedItemId : null,
       syncedSessionId,
+      rollover,
     };
   }
 
@@ -228,6 +278,8 @@ export class ControlPlane {
     assistantText: string;
     reasoning: string | null;
     aborted: boolean;
+    commitSha?: string | null;
+    diffSummary?: TurnDiffSummary | null;
   }): Promise<string> {
     const { session: targetSession, created } = this.deps.store.upsertPrimarySession(
       TINA_SYSTEM_BOT_ID,
@@ -278,6 +330,8 @@ export class ControlPlane {
       modelId: input.sourceSession.modelId ?? 'default',
       thinkingLevel: input.sourceSession.thinkingLevel,
       aborted: input.aborted,
+      ...(input.commitSha !== undefined ? { commitSha: input.commitSha } : {}),
+      ...(input.diffSummary !== undefined ? { diffSummary: input.diffSummary } : {}),
     });
 
     this.deps.store.updateSession({
@@ -313,6 +367,10 @@ export class ControlPlane {
     modelId?: string;
     thinkingLevel?: ThinkingLevel;
     cwd?: string;
+    createWorktree?: boolean;
+    worktreeSlug?: string;
+    baseRef?: string;
+    repoPath?: string;
   }): Promise<{
     session: Session;
     created: boolean;
@@ -363,6 +421,22 @@ export class ControlPlane {
       });
     }
 
+    if (input.createWorktree && !session.worktreePath) {
+      const bot = this.deps.store.getBot(session.botId);
+      const item = this.deps.store.getItem(input.itemId);
+      const wt = await this.createWorktree({
+        repoPath: input.repoPath,
+        projectId: input.projectId ?? session.projectId ?? item?.projectId ?? undefined,
+        itemId: input.itemId,
+        sessionId: session.id,
+        slug: input.worktreeSlug ?? bot?.slug ?? item?.title ?? 'work',
+        baseRef: input.baseRef,
+      });
+      if (wt.session) {
+        session = wt.session;
+      }
+    }
+
     if (!input.prompt || input.execute === false) {
       return { session, created };
     }
@@ -401,11 +475,14 @@ export class ControlPlane {
     }
 
     const bot = this.deps.store.getBot(session.botId);
-    const project = session.projectId
-      ? this.deps.store.getProject(session.projectId)
-      : null;
     const item = session.itemId ? this.deps.store.getItem(session.itemId) : null;
+    const resolvedProjectId = session.projectId ?? item?.projectId ?? null;
+    const project = resolvedProjectId
+      ? this.deps.store.getProject(resolvedProjectId)
+      : null;
     const cwd = input.cwd ?? session.worktreePath ?? project?.rootPath ?? process.cwd();
+    const diffTargetDir = session.worktreePath ?? input.cwd ?? project?.rootPath ?? null;
+    const headBefore = diffTargetDir ? await getGitHeadSha(diffTargetDir) : null;
     const modelId = session.modelId ?? bot?.defaultModelId ?? 'default';
 
     const turnId = makeId('turn');
@@ -428,11 +505,19 @@ export class ControlPlane {
       ...(project ? { projectId: project.id, projectRoot: project.rootPath } : {}),
     });
 
+    const memoryInjected: MemoryInjectionSummary = {
+      global: Boolean(memoryBundle.globalMemory),
+      botSoul: Boolean(memoryBundle.botSoul),
+      botMemory: Boolean(memoryBundle.botMemory),
+      project: Boolean(memoryBundle.projectContext),
+    };
+
     const systemPrompt = buildTinaSystemPrompt({
       bot: bot ?? undefined,
       project,
       item,
       memory: memoryBundle,
+      handoffSummary: session.handoffSummary ?? null,
       availableSpecialists:
         bot?.role === 'coordinator'
           ? this.deps.store.listBots().filter((b) => !b.isSystem)
@@ -451,6 +536,9 @@ export class ControlPlane {
       harnessId,
       modelId,
       worktreePath: session.worktreePath ?? cwd,
+      branchName: session.branchName ?? null,
+      repoPath: session.repoPath ?? project?.rootPath ?? null,
+      baseRef: session.baseRef ?? project?.defaultBranch ?? null,
       status: 'running',
     });
 
@@ -659,6 +747,9 @@ export class ControlPlane {
     const durationMs = Date.now() - startedAtMs;
     const currentWorker = this.deps.store.getWorker(worker.id);
 
+    let turnCommitSha: string | null = null;
+    let turnDiffSummary: TurnDiffSummary | null = null;
+
     if (aborted || controller.signal.aborted || currentWorker?.status === 'cancelled') {
       aborted = true;
       if (currentWorker?.status !== 'cancelled') {
@@ -688,6 +779,7 @@ export class ControlPlane {
         modelId,
         thinkingLevel: session.thinkingLevel,
         aborted: true,
+        memoryInjected,
       });
     } else if (errorMessage) {
       this.deps.store.updateWorker({
@@ -723,6 +815,24 @@ export class ControlPlane {
       );
       throw new TinaError('INTERNAL_ERROR', errorMessage);
     } else {
+      if (diffTargetDir) {
+        const headAfter = await getGitHeadSha(diffTargetDir);
+        const liveDiff = await summarizeWorktreeDiff({ worktreePath: diffTargetDir });
+        if (liveDiff) {
+          turnDiffSummary = liveDiff;
+          if (headAfter && headAfter !== headBefore) {
+            turnCommitSha = headAfter;
+            turnDiffSummary = { ...liveDiff, commitSha: headAfter };
+          }
+        } else if (headAfter && headAfter !== headBefore) {
+          turnCommitSha = headAfter;
+          turnDiffSummary = await summarizeWorktreeDiff({
+            worktreePath: diffTargetDir,
+            commitSha: headAfter,
+          });
+        }
+      }
+
       this.deps.store.updateWorker({
         workerId: worker.id,
         status: 'completed',
@@ -749,6 +859,9 @@ export class ControlPlane {
         modelId,
         thinkingLevel: session.thinkingLevel,
         aborted: false,
+        commitSha: turnCommitSha,
+        diffSummary: turnDiffSummary,
+        memoryInjected,
       });
 
       if (hasUsage) {
@@ -785,6 +898,9 @@ export class ControlPlane {
           turnId,
           inputTokens: hasUsage ? usageTotals.inputTokens : undefined,
           outputTokens: hasUsage ? usageTotals.outputTokens : undefined,
+          commitSha: turnCommitSha,
+          diffSummary: turnDiffSummary,
+          memoryInjected,
         },
         eventMeta,
       );
@@ -796,6 +912,9 @@ export class ControlPlane {
       text: fullText,
       reasoning: reasoning || null,
       aborted,
+      commitSha: turnCommitSha,
+      diffSummary: turnDiffSummary,
+      memoryInjected,
       ...(hasUsage
         ? {
             usage: {
@@ -1394,4 +1513,700 @@ export class ControlPlane {
       : harnesses;
     return filtered.flatMap((h) => h.models);
   }
+
+  // ---------------------------------------------------------------------------
+  // Git Worktree Lifecycle (Create, List, Status, Safe Cleanup)
+  // ---------------------------------------------------------------------------
+
+  async createWorktree(input: {
+    repoPath?: string;
+    projectId?: string;
+    itemId?: string | null;
+    sessionId?: string | null;
+    workerId?: string | null;
+    slug?: string;
+    baseRef?: string;
+  }): Promise<{
+    worktree: WorktreeInfo;
+    session: Session | null;
+    worker: Worker | null;
+  }> {
+    let session = input.sessionId ? this.deps.store.getSession(input.sessionId) : null;
+    if (input.sessionId && !session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
+    }
+
+    let worker = input.workerId ? this.deps.store.getWorker(input.workerId) : null;
+    if (input.workerId && !worker) {
+      throw new TinaError('NOT_FOUND', `Worker not found: ${input.workerId}`);
+    }
+
+    const resolvedItemId = input.itemId ?? session?.itemId ?? worker?.itemId ?? null;
+    const item = resolvedItemId ? this.deps.store.getItem(resolvedItemId) : null;
+    const resolvedProjectId =
+      input.projectId ?? session?.projectId ?? item?.projectId ?? null;
+    const project = resolvedProjectId
+      ? this.deps.store.getProject(resolvedProjectId)
+      : null;
+
+    const repoPath = input.repoPath ?? session?.repoPath ?? project?.rootPath;
+    if (!repoPath) {
+      throw new TinaError(
+        'VALIDATION_ERROR',
+        'repoPath or a linked projectId is required to create a Git worktree',
+      );
+    }
+
+    const bot = session
+      ? this.deps.store.getBot(session.botId)
+      : worker
+        ? this.deps.store.getBot(worker.botId)
+        : null;
+
+    const worktree = await this.deps.worktrees.createWorktree({
+      repoPath,
+      itemId: resolvedItemId,
+      sessionId: session?.id ?? null,
+      workerId: worker?.id ?? null,
+      slug: input.slug ?? item?.title ?? bot?.slug ?? 'work',
+      baseRef: input.baseRef ?? project?.defaultBranch,
+    });
+
+    if (session) {
+      session = this.deps.store.updateSession({
+        sessionId: session.id,
+        worktreePath: worktree.worktreePath,
+        branchName: worktree.branchName,
+        repoPath: worktree.repoPath,
+        baseRef: worktree.baseRef,
+      });
+    }
+
+    if (worker) {
+      worker = this.deps.store.updateWorker({
+        workerId: worker.id,
+        worktreePath: worktree.worktreePath,
+        branchName: worktree.branchName,
+        repoPath: worktree.repoPath,
+        baseRef: worktree.baseRef,
+      });
+    }
+
+    this.deps.eventBus.publish(
+      { type: 'worktree.created', worktree },
+      {
+        sessionId: session?.id,
+        itemId: resolvedItemId ?? undefined,
+        botId: session?.botId ?? worker?.botId,
+      },
+    );
+
+    return { worktree, session, worker };
+  }
+
+  async listWorktrees(filter?: {
+    repoPath?: string;
+    projectId?: string;
+    itemId?: string;
+    sessionId?: string;
+  }): Promise<WorktreeInfo[]> {
+    const project = filter?.projectId
+      ? this.deps.store.getProject(filter.projectId)
+      : null;
+    const filterRepoPath = filter?.repoPath
+      ? await fs.realpath(path.resolve(filter.repoPath)).catch(() => path.resolve(filter.repoPath!))
+      : project?.rootPath
+        ? await fs.realpath(path.resolve(project.rootPath)).catch(() => path.resolve(project.rootPath))
+        : null;
+
+    const sessions = this.deps.store.listSessions({
+      itemId: filter?.itemId,
+      includeArchived: true,
+    });
+    const workers = this.deps.store.listWorkers();
+    const latestWorkerBySession = new Map<string, Worker>();
+    for (const w of workers) {
+      if (!latestWorkerBySession.has(w.sessionId)) {
+        latestWorkerBySession.set(w.sessionId, w);
+      }
+    }
+
+    const byPath = new Map<string, WorktreeInfo>();
+
+    for (const s of sessions) {
+      if (filter?.sessionId && s.id !== filter.sessionId) continue;
+      if (!s.worktreePath) continue;
+
+      const resolvedWt = path.resolve(s.worktreePath);
+      const sRepo = s.repoPath
+        ? await fs.realpath(path.resolve(s.repoPath)).catch(() => path.resolve(s.repoPath!))
+        : null;
+      if (filterRepoPath && sRepo && sRepo !== filterRepoPath) continue;
+      if (filterRepoPath && !sRepo) continue;
+
+      const exists = await fs
+        .access(resolvedWt)
+        .then(() => true)
+        .catch(() => false);
+      const headSha = exists ? await getGitHeadSha(resolvedWt) : null;
+      const w = latestWorkerBySession.get(s.id);
+
+      byPath.set(resolvedWt, {
+        worktreePath: resolvedWt,
+        branchName: s.branchName ?? '',
+        repoPath: sRepo ?? s.repoPath ?? '',
+        baseRef: s.baseRef ?? 'main',
+        headSha,
+        itemId: s.itemId,
+        sessionId: s.id,
+        workerId: w?.id ?? null,
+        slug: sanitizeWorktreeSlug(path.basename(resolvedWt)),
+        exists,
+        createdAt: s.createdAt,
+      });
+    }
+
+    if (filterRepoPath && !filter?.itemId && !filter?.sessionId) {
+      const liveEntries = await this.deps.worktrees.listGitWorktrees(filterRepoPath);
+      for (const entry of liveEntries) {
+        const canonical = await fs
+          .realpath(entry.worktreePath)
+          .catch(() => path.resolve(entry.worktreePath));
+        if (canonical === filterRepoPath) continue;
+        if (byPath.has(canonical)) continue;
+        byPath.set(canonical, {
+          worktreePath: canonical,
+          branchName: entry.branchName ?? '',
+          repoPath: filterRepoPath,
+          baseRef: project?.defaultBranch ?? 'main',
+          headSha: entry.headSha,
+          itemId: null,
+          sessionId: null,
+          workerId: null,
+          slug: sanitizeWorktreeSlug(path.basename(canonical)),
+          exists: true,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    return Array.from(byPath.values());
+  }
+
+  async getWorktreeStatus(input: {
+    worktreePath?: string;
+    sessionId?: string;
+  }): Promise<WorktreeStatusSummary> {
+    const session = input.sessionId ? this.deps.store.getSession(input.sessionId) : null;
+    if (input.sessionId && !session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
+    }
+
+    const worktreePath = input.worktreePath ?? session?.worktreePath;
+    if (!worktreePath) {
+      throw new TinaError(
+        'VALIDATION_ERROR',
+        'worktreePath or a sessionId with a bound worktree is required',
+      );
+    }
+
+    return this.deps.worktrees.getWorktreeStatus({
+      worktreePath,
+      repoPath: session?.repoPath ?? null,
+      baseRef: session?.baseRef ?? null,
+    });
+  }
+
+  async cleanupWorktree(input: {
+    worktreePath?: string;
+    sessionId?: string;
+    deleteBranchIfMerged?: boolean;
+    forceDeleteBranch?: boolean;
+    forceRemoveDirty?: boolean;
+  }): Promise<WorktreeCleanupResult> {
+    const session = input.sessionId ? this.deps.store.getSession(input.sessionId) : null;
+    if (input.sessionId && !session) {
+      throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
+    }
+
+    const worktreePath = input.worktreePath ?? session?.worktreePath;
+    if (!worktreePath) {
+      throw new TinaError(
+        'VALIDATION_ERROR',
+        'worktreePath or a sessionId with a bound worktree is required',
+      );
+    }
+
+    const cleanup = await this.deps.worktrees.cleanupWorktree({
+      worktreePath,
+      repoPath: session?.repoPath ?? null,
+      branchName: session?.branchName ?? null,
+      baseRef: session?.baseRef ?? null,
+      deleteBranchIfMerged: input.deleteBranchIfMerged,
+      forceDeleteBranch: input.forceDeleteBranch,
+      forceRemoveDirty: input.forceRemoveDirty,
+    });
+
+    this.deps.eventBus.publish(
+      {
+        type: 'worktree.cleaned',
+        cleanup,
+        sessionId: session?.id ?? null,
+        itemId: session?.itemId ?? null,
+      },
+      {
+        sessionId: session?.id,
+        itemId: session?.itemId ?? undefined,
+        botId: session?.botId,
+      },
+    );
+
+    return cleanup;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Item Close Lifecycle (Archive Child Sessions + Safe Worktree Cleanup + Memory Distillation)
+  // ---------------------------------------------------------------------------
+
+  async closeItem(input: {
+    itemId: string;
+    expectedVersion?: number;
+    status?: 'done' | 'cancelled';
+    deleteBranchIfMerged?: boolean;
+    forceDeleteBranch?: boolean;
+    distillMemory?: boolean;
+  }): Promise<ItemCloseResult> {
+    const existing = this.deps.store.getItem(input.itemId);
+    if (!existing) {
+      throw new TinaError('NOT_FOUND', `Item not found: ${input.itemId}`);
+    }
+
+    const targetStatus = input.status ?? 'done';
+    const expectedVersion = input.expectedVersion ?? existing.version;
+    const updatedItem =
+      existing.status === targetStatus && input.expectedVersion === undefined
+        ? existing
+        : this.deps.store.updateItem({
+            itemId: existing.id,
+            expectedVersion,
+            status: targetStatus,
+          });
+
+    if (updatedItem.version !== existing.version) {
+      this.deps.eventBus.publish(
+        { type: 'item.updated', item: updatedItem },
+        { itemId: updatedItem.id },
+      );
+    }
+
+    const itemSessions = this.deps.store.listSessions({
+      itemId: updatedItem.id,
+      includeArchived: true,
+    });
+
+    const archivedSessions: Session[] = [];
+    const seenWorktrees = new Set<string>();
+    const worktreeCleanups: WorktreeCleanupResult[] = [];
+    const now = new Date().toISOString();
+
+    for (const sess of itemSessions) {
+      if (this.activeRuns.has(sess.id)) {
+        await this.stopSession(sess.id, `item_${targetStatus}`);
+      }
+
+      if (sess.status !== 'archived') {
+        const archived = this.deps.store.updateSession({
+          sessionId: sess.id,
+          status: 'archived',
+          archivedAt: now,
+          lastActivityAt: now,
+        });
+        await this.deps.transcripts.append(sess.id, {
+          id: makeId('evt'),
+          sessionId: sess.id,
+          timestamp: now,
+          type: 'system_note',
+          level: 'info',
+          message: `Session archived on Item ${updatedItem.id} closure (${targetStatus})`,
+        });
+        this.deps.eventBus.publish(
+          {
+            type: 'session.archived',
+            session: archived,
+            itemId: updatedItem.id,
+            reason: `item_${targetStatus}`,
+          },
+          { sessionId: archived.id, itemId: updatedItem.id, botId: archived.botId },
+        );
+        archivedSessions.push(archived);
+      }
+
+      if (
+        sess.worktreePath &&
+        this.deps.worktrees.isManagedWorktreePath(sess.worktreePath)
+      ) {
+        const normalizedWt = path.resolve(sess.worktreePath);
+        if (!seenWorktrees.has(normalizedWt)) {
+          seenWorktrees.add(normalizedWt);
+          const cleanup = await this.deps.worktrees.cleanupWorktree({
+            worktreePath: normalizedWt,
+            repoPath: sess.repoPath ?? null,
+            branchName: sess.branchName ?? null,
+            baseRef: sess.baseRef ?? null,
+            deleteBranchIfMerged: input.deleteBranchIfMerged,
+            forceDeleteBranch: input.forceDeleteBranch,
+          });
+          worktreeCleanups.push(cleanup);
+          this.deps.eventBus.publish(
+            {
+              type: 'worktree.cleaned',
+              cleanup,
+              sessionId: sess.id,
+              itemId: updatedItem.id,
+            },
+            { sessionId: sess.id, itemId: updatedItem.id, botId: sess.botId },
+          );
+        }
+      }
+    }
+
+    let distillation = {
+      itemId: updatedItem.id,
+      writes: [] as ItemCloseResult['distillation']['writes'],
+      addedCount: 0,
+      skippedDuplicateCount: 0,
+    };
+
+    if (input.distillMemory !== false) {
+      const project = updatedItem.projectId
+        ? this.deps.store.getProject(updatedItem.projectId)
+        : null;
+      const itemApprovals = this.deps.store.listApprovals({ itemId: updatedItem.id });
+      const sessionsWithTurns = await Promise.all(
+        itemSessions.map(async (session) => ({
+          session,
+          bot: this.deps.store.getBot(session.botId),
+          turns: await this.deps.transcripts.readActiveTurns(session.id),
+        })),
+      );
+
+      distillation = await distillItemMemory({
+        item: updatedItem,
+        project,
+        approvals: itemApprovals,
+        sessions: sessionsWithTurns,
+        memoryStore: this.deps.memory,
+      });
+
+      this.deps.eventBus.publish(
+        {
+          type: 'memory.distilled',
+          itemId: updatedItem.id,
+          writes: distillation.writes,
+          addedCount: distillation.addedCount,
+          skippedDuplicateCount: distillation.skippedDuplicateCount,
+        },
+        { itemId: updatedItem.id },
+      );
+    }
+
+    return {
+      item: updatedItem,
+      archivedSessions,
+      worktreeCleanups,
+      distillation,
+    };
+  }
+
+  async completeWorker(input: {
+    workerId: string;
+    exitCode?: number;
+    errorMessage?: string | null;
+    closeItem?: boolean;
+    cleanupWorktree?: boolean;
+    deleteBranchIfMerged?: boolean;
+    forceDeleteBranch?: boolean;
+  }): Promise<{
+    worker: Worker;
+    itemClose: ItemCloseResult | null;
+    worktreeCleanup: WorktreeCleanupResult | null;
+  }> {
+    const existing = this.deps.store.getWorker(input.workerId);
+    if (!existing) {
+      throw new TinaError('NOT_FOUND', `Worker not found: ${input.workerId}`);
+    }
+
+    const now = new Date().toISOString();
+    const exitCode = input.exitCode ?? 0;
+    const status = exitCode === 0 && !input.errorMessage ? 'completed' : 'failed';
+
+    const worker = this.deps.store.updateWorker({
+      workerId: existing.id,
+      status,
+      finishedAt: existing.finishedAt ?? now,
+      exitCode,
+      errorMessage: input.errorMessage ?? existing.errorMessage,
+    });
+
+    this.deps.eventBus.publish(
+      {
+        type: 'worker.status',
+        workerId: worker.id,
+        sessionId: worker.sessionId,
+        status: worker.status,
+        exitCode: worker.exitCode,
+        errorMessage: worker.errorMessage,
+      },
+      {
+        sessionId: worker.sessionId,
+        itemId: worker.itemId ?? undefined,
+        botId: worker.botId,
+      },
+    );
+
+    let itemClose: ItemCloseResult | null = null;
+    let worktreeCleanup: WorktreeCleanupResult | null = null;
+
+    if (input.closeItem && worker.itemId) {
+      itemClose = await this.closeItem({
+        itemId: worker.itemId,
+        deleteBranchIfMerged: input.deleteBranchIfMerged,
+        forceDeleteBranch: input.forceDeleteBranch,
+      });
+      worktreeCleanup = itemClose.worktreeCleanups[0] ?? null;
+    } else if (
+      input.cleanupWorktree &&
+      worker.worktreePath &&
+      this.deps.worktrees.isManagedWorktreePath(worker.worktreePath)
+    ) {
+      worktreeCleanup = await this.cleanupWorktree({
+        worktreePath: worker.worktreePath,
+        sessionId: worker.sessionId,
+        deleteBranchIfMerged: input.deleteBranchIfMerged,
+        forceDeleteBranch: input.forceDeleteBranch,
+      });
+    }
+
+    return { worker, itemClose, worktreeCleanup };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tina Home Session Auto-Rollover & Manual Rollover (`sessions.rollover`)
+  // ---------------------------------------------------------------------------
+
+  private async maybeAutoRolloverHomeSession(
+    sessionId: string,
+  ): Promise<SessionRolloverResult | null> {
+    const session = this.deps.store.getSession(sessionId);
+    if (
+      !session ||
+      session.botId !== TINA_SYSTEM_BOT_ID ||
+      session.kind !== 'bot_main' ||
+      session.status === 'archived'
+    ) {
+      return null;
+    }
+
+    const maxTurns =
+      this.deps.homeRolloverMaxTurns ?? DEFAULT_HOME_ROLLOVER_MAX_TURNS;
+    const maxTokens =
+      this.deps.homeRolloverMaxTokens ?? DEFAULT_HOME_ROLLOVER_MAX_TOKENS;
+
+    const activeTurns = await this.deps.transcripts.readActiveTurns(session.id);
+    const completedTurns = activeTurns.filter((t) => t.role === 'assistant').length;
+    if (completedTurns >= maxTurns) {
+      return this.rolloverSession({ sessionId: session.id, reason: 'max_turns' });
+    }
+
+    const usage = this.deps.store.getUsageSummary({ sessionId: session.id });
+    if (usage.totalTokens >= maxTokens) {
+      return this.rolloverSession({ sessionId: session.id, reason: 'max_tokens' });
+    }
+
+    return null;
+  }
+
+  async rolloverSession(input?: {
+    sessionId?: string;
+    reason?: SessionRolloverReason;
+    title?: string;
+  }): Promise<SessionRolloverResult> {
+    let target: Session | null = null;
+    if (input?.sessionId) {
+      target = this.deps.store.getSession(input.sessionId);
+      if (!target) {
+        throw new TinaError('NOT_FOUND', `Session not found: ${input.sessionId}`);
+      }
+    } else {
+      const homeSessions = this.deps.store.listSessions({
+        botId: TINA_SYSTEM_BOT_ID,
+        kind: 'bot_main',
+        includeArchived: false,
+      });
+      target = homeSessions[0] ?? null;
+      if (!target) {
+        throw new TinaError(
+          'NOT_FOUND',
+          'No active Tina Home session found to roll over',
+        );
+      }
+    }
+
+    if (target.status === 'archived') {
+      throw new TinaError(
+        'CONFLICT',
+        `Session ${target.id} is already archived`,
+      );
+    }
+
+    if (this.activeRuns.has(target.id)) {
+      await this.stopSession(target.id, 'session_rollover');
+    }
+
+    const reason: SessionRolloverReason = input?.reason ?? 'manual';
+
+    // Collect all active Items (`needs_you`, `in_progress`, `waiting`)
+    const allItems = this.deps.store.listItems();
+    const statusOrder: Record<string, number> = {
+      needs_you: 0,
+      in_progress: 1,
+      waiting: 2,
+    };
+    const activeItems = allItems
+      .filter(
+        (it) =>
+          it.status === 'needs_you' ||
+          it.status === 'in_progress' ||
+          it.status === 'waiting',
+      )
+      .sort((a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9));
+
+    const pendingApprovals = this.deps.store.listApprovals({ status: 'pending' });
+    const pendingByItem = new Map<string, number>();
+    for (const appr of pendingApprovals) {
+      pendingByItem.set(appr.itemId, (pendingByItem.get(appr.itemId) ?? 0) + 1);
+    }
+
+    const summaryLines: string[] = [
+      `Rolled over from session ${target.id} (reason: ${reason}).`,
+    ];
+    if (activeItems.length === 0) {
+      summaryLines.push('Active items: none. Ready for new tasks.');
+    } else {
+      summaryLines.push(`Active items (${activeItems.length}):`);
+      for (const item of activeItems) {
+        const pendingCount = pendingByItem.get(item.id) ?? 0;
+        const pendingTag =
+          pendingCount > 0
+            ? ` [${pendingCount} pending ${pendingCount === 1 ? 'approval' : 'approvals'}]`
+            : '';
+        const summaryPart = item.summary?.trim() ? ` — ${item.summary.trim()}` : '';
+        summaryLines.push(
+          `- [${item.status}] ${item.title} (${item.id})${summaryPart}${pendingTag}`,
+        );
+      }
+    }
+    const handoffSummary = summaryLines.join('\n');
+
+    const now = new Date().toISOString();
+    const nextTitle = input?.title ?? computeNextHomeTitle(target.title);
+
+    const newSession = this.deps.store.createSession({
+      botId: target.botId,
+      itemId: null,
+      projectId: target.projectId,
+      kind: target.kind,
+      title: nextTitle,
+      harnessId: target.harnessId,
+      modelId: target.modelId,
+      thinkingLevel: target.thinkingLevel,
+      worktreePath: target.worktreePath,
+      branchName: target.branchName,
+      repoPath: target.repoPath ?? null,
+      baseRef: target.baseRef ?? null,
+      parentSessionId: target.id,
+      handoffSummary,
+    });
+
+    // Archive old Home session cleanly (JSONL preserved on disk)
+    const archivedSession = this.deps.store.updateSession({
+      sessionId: target.id,
+      status: 'archived',
+      archivedAt: now,
+      lastActivityAt: now,
+    });
+    await this.deps.transcripts.append(archivedSession.id, {
+      id: makeId('evt'),
+      sessionId: archivedSession.id,
+      timestamp: now,
+      type: 'system_note',
+      level: 'info',
+      message: `Archived via rollover (${reason}) -> continued in ${newSession.id}`,
+    });
+
+    // Initialize clean new Home session JSONL with opening active-items handoff context
+    await this.deps.transcripts.append(newSession.id, {
+      id: makeId('evt'),
+      sessionId: newSession.id,
+      timestamp: now,
+      type: 'session_header',
+      botId: newSession.botId,
+      itemId: null,
+      parentSessionId: archivedSession.id,
+      forkFromTurnId: null,
+    });
+    await this.deps.transcripts.append(newSession.id, {
+      id: makeId('evt'),
+      sessionId: newSession.id,
+      timestamp: now,
+      type: 'rollover_context',
+      fromSessionId: archivedSession.id,
+      reason,
+      summary: handoffSummary,
+      activeItems: activeItems.map((it) => ({
+        id: it.id,
+        title: it.title,
+        status: it.status,
+        priority: it.priority,
+      })),
+    });
+
+    this.deps.eventBus.publish(
+      {
+        type: 'session.archived',
+        session: archivedSession,
+        itemId: null,
+        reason: `rollover_${reason}`,
+      },
+      { sessionId: archivedSession.id, botId: archivedSession.botId },
+    );
+
+    this.deps.eventBus.publish(
+      {
+        type: 'session.rolled_over',
+        archivedSession,
+        newSession,
+        reason,
+        activeItemsIncluded: activeItems.length,
+        handoffSummary,
+      },
+      { sessionId: newSession.id, botId: newSession.botId },
+    );
+
+    return {
+      archivedSession,
+      newSession,
+      reason,
+      activeItemsIncluded: activeItems.length,
+      handoffSummary,
+    };
+  }
+}
+
+function computeNextHomeTitle(previousTitle: string | null): string {
+  const base = (previousTitle ?? 'Tina · Main').trim();
+  const match = /^(.*?)(?:\s+#(\d+))?$/.exec(base);
+  const prefix = match?.[1]?.trim() || 'Tina · Main';
+  const currentNum = match?.[2] ? Number.parseInt(match[2], 10) : 1;
+  return `${prefix} #${currentNum + 1}`;
 }

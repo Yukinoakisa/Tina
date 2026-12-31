@@ -15,12 +15,13 @@ import {
   Paperclip,
   Plus,
   RotateCcw,
+  RotateCw,
   Search,
   Square,
   Wrench,
   X,
 } from 'lucide-react';
-import type { HarnessId, ThinkingLevel } from '@tina/core';
+import { TINA_SYSTEM_BOT_ID, type HarnessId, type ThinkingLevel } from '@tina/core';
 import { extractPreviewChips, type MessagePreviewChip } from '../lib/content-parser.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 import { MarkdownContent } from './MarkdownContent.js';
@@ -44,6 +45,7 @@ export function CenterChatPane() {
     harnesses,
     sendMessage,
     stopSession,
+    rolloverSession,
     forkSession,
     rewindSession,
     rememberRedline,
@@ -62,6 +64,23 @@ export function CenterChatPane() {
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [focusedComposer, setFocusedComposer] = useState(false);
+  const [rollingOver, setRollingOver] = useState(false);
+
+  const isTinaHomeSession =
+    activeSession !== null &&
+    activeSession.botId === TINA_SYSTEM_BOT_ID &&
+    activeSession.kind === 'bot_main' &&
+    activeSession.status !== 'archived';
+
+  const handleRollover = async () => {
+    if (!activeSession || isStreaming || rollingOver) return;
+    setRollingOver(true);
+    try {
+      await rolloverSession(activeSession.id);
+    } finally {
+      setRollingOver(false);
+    }
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -218,6 +237,26 @@ export function CenterChatPane() {
             {activeSession?.title ?? 'Workspace'}
           </h1>
         </div>
+
+        {isTinaHomeSession && (
+          <div className="tina-no-drag flex shrink-0 items-center">
+            <button
+              type="button"
+              onClick={() => void handleRollover()}
+              disabled={isStreaming || rollingOver}
+              aria-label="Rollover session"
+              title="Archive current Home session and start fresh with active Items context"
+              className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink disabled:opacity-40 transition-colors"
+            >
+              <RotateCw
+                size={13}
+                strokeWidth={1.5}
+                className={rollingOver ? 'animate-spin' : ''}
+              />
+              <span>Rollover</span>
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Pure Conversation Stream (max 720px centered) */}
@@ -226,6 +265,15 @@ export function CenterChatPane() {
         className="flex-1 overflow-y-auto px-6 py-4 select-text"
       >
         <div className="mx-auto flex max-w-[var(--chat-max-w)] flex-col gap-5 pb-4">
+          {activeSession?.handoffSummary && (
+            <div
+              data-testid="rollover-handoff-banner"
+              className="rounded-md bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary whitespace-pre-wrap"
+            >
+              {activeSession.handoffSummary}
+            </div>
+          )}
+
           {turns.length === 0 && !streaming && (
             <div className="py-16 text-center space-y-2">
               <p className="text-[15px] font-medium text-ink">
@@ -245,6 +293,8 @@ export function CenterChatPane() {
                   sessionId: activeSession.id,
                   turnId: turn.turnId,
                   worktreePath: activeSession.worktreePath,
+                  commitSha: turn.commitSha,
+                  diffSummary: turn.diffSummary,
                   attachments: turn.attachments,
                 })
               : [];
@@ -411,15 +461,20 @@ export function CenterChatPane() {
                       <button
                         key={chip.id}
                         type="button"
+                        data-testid={chip.diffStats ? `diff-summary-chip-${turn.turnId}` : undefined}
                         onClick={() => openPreview(chip.target, chip.inlinePatch)}
                         className="inline-flex items-center gap-2 rounded-md bg-surface px-3 py-1.5 text-left text-[12.5px] text-ink shadow-[var(--shadow-card)] hover:bg-[var(--bg-elevated)] transition-colors"
                       >
                         {renderPreviewChipIcon(chip)}
-                        <span className="max-w-[220px] truncate font-medium">
+                        <span
+                          className={`max-w-[220px] truncate font-medium ${
+                            chip.diffStats ? 'font-mono text-[12px] tabular-nums' : ''
+                          }`}
+                        >
                           {chip.label}
                         </span>
                         {chip.subtitle && (
-                          <span className="text-[11px] text-ink-muted">
+                          <span className="max-w-[180px] truncate text-[11px] text-ink-muted">
                             {chip.subtitle}
                           </span>
                         )}

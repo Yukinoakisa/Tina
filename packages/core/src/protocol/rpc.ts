@@ -12,14 +12,22 @@ import type {
   FilterRuleAction,
   HarnessId,
   Item,
+  ItemCloseResult,
   ItemPriority,
   ItemStatus,
+  MemoryInjectionSummary,
   Project,
   Session,
   SessionKind,
+  SessionRolloverReason,
+  SessionRolloverResult,
   ThinkingLevel,
+  TurnDiffSummary,
   UsageLedgerEntry,
   Worker,
+  WorktreeCleanupResult,
+  WorktreeInfo,
+  WorktreeStatusSummary,
 } from '../domain/types.js';
 import type {
   CrossEngineHandoffContext,
@@ -104,6 +112,9 @@ export interface SessionTurnResult {
   text: string;
   reasoning?: string | null;
   aborted: boolean;
+  commitSha?: string | null;
+  diffSummary?: TurnDiffSummary | null;
+  memoryInjected?: MemoryInjectionSummary;
   usage?: {
     inputTokens: number;
     outputTokens: number;
@@ -134,6 +145,11 @@ export interface PreviewDiffResult {
   worktreePath: string;
   branchName: string | null;
   isGitRepo: boolean;
+  mode?: 'worktree' | 'commit';
+  commitSha?: string | null;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
   totalAdditions: number;
   totalDeletions: number;
   files: PreviewDiffFileEntry[];
@@ -283,6 +299,17 @@ export interface RpcMethodMap {
     params: { itemId: string };
     result: { deleted: boolean };
   };
+  'items.close': {
+    params: {
+      itemId: string;
+      expectedVersion?: number;
+      status?: 'done' | 'cancelled';
+      deleteBranchIfMerged?: boolean;
+      forceDeleteBranch?: boolean;
+      distillMemory?: boolean;
+    };
+    result: ItemCloseResult;
+  };
 
   // Sessions & Workers
   'sessions.create': {
@@ -297,6 +324,10 @@ export interface RpcMethodMap {
       thinkingLevel?: ThinkingLevel;
       worktreePath?: string | null;
       branchName?: string | null;
+      repoPath?: string | null;
+      baseRef?: string | null;
+      createWorktree?: boolean;
+      worktreeSlug?: string;
     };
     result: { session: Session };
   };
@@ -332,6 +363,7 @@ export interface RpcMethodMap {
       turn?: SessionTurnResult;
       syncedItemId?: string | null;
       syncedSessionId?: string | null;
+      rollover?: SessionRolloverResult | null;
     };
   };
   'sessions.dispatch': {
@@ -345,6 +377,10 @@ export interface RpcMethodMap {
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       cwd?: string;
+      createWorktree?: boolean;
+      worktreeSlug?: string;
+      baseRef?: string;
+      repoPath?: string;
     };
     result: {
       session: Session;
@@ -353,8 +389,18 @@ export interface RpcMethodMap {
     };
   };
   'sessions.list': {
-    params: { botId?: string; itemId?: string } | undefined;
+    params: { botId?: string; itemId?: string; includeArchived?: boolean; kind?: SessionKind } | undefined;
     result: { sessions: Session[] };
+  };
+  'sessions.rollover': {
+    params:
+      | {
+          sessionId?: string;
+          reason?: SessionRolloverReason;
+          title?: string;
+        }
+      | undefined;
+    result: SessionRolloverResult;
   };
   'sessions.get': {
     params: { sessionId: string };
@@ -411,6 +457,68 @@ export interface RpcMethodMap {
   'workers.stop': {
     params: { workerId: string; reason?: string };
     result: { stopped: boolean; worker: Worker | null };
+  };
+  'workers.complete': {
+    params: {
+      workerId: string;
+      exitCode?: number;
+      errorMessage?: string | null;
+      closeItem?: boolean;
+      cleanupWorktree?: boolean;
+      deleteBranchIfMerged?: boolean;
+      forceDeleteBranch?: boolean;
+    };
+    result: {
+      worker: Worker;
+      itemClose?: ItemCloseResult | null;
+      worktreeCleanup?: WorktreeCleanupResult | null;
+    };
+  };
+
+  // Git Worktrees
+  'worktrees.create': {
+    params: {
+      repoPath?: string;
+      projectId?: string;
+      itemId?: string | null;
+      sessionId?: string | null;
+      workerId?: string | null;
+      slug?: string;
+      baseRef?: string;
+    };
+    result: {
+      worktree: WorktreeInfo;
+      session?: Session | null;
+      worker?: Worker | null;
+    };
+  };
+  'worktrees.list': {
+    params:
+      | {
+          repoPath?: string;
+          projectId?: string;
+          itemId?: string;
+          sessionId?: string;
+        }
+      | undefined;
+    result: { worktrees: WorktreeInfo[] };
+  };
+  'worktrees.status': {
+    params: {
+      worktreePath?: string;
+      sessionId?: string;
+    };
+    result: { status: WorktreeStatusSummary };
+  };
+  'worktrees.cleanup': {
+    params: {
+      worktreePath?: string;
+      sessionId?: string;
+      deleteBranchIfMerged?: boolean;
+      forceDeleteBranch?: boolean;
+      forceRemoveDirty?: boolean;
+    };
+    result: { cleanup: WorktreeCleanupResult };
   };
 
   // Approvals (Needs you)

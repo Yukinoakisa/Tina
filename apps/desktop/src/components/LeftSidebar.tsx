@@ -42,11 +42,14 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
     });
   }, [bots]);
 
-  // Show Bot-level & forked sessions in the left sidebar; keep Item threads dedicated to the right pane.
+  // Show active Bot-level & forked sessions in the left sidebar; keep Item threads dedicated to the right pane.
   const sidebarSessionsByBot = useMemo(() => {
     const map = new Map<string, typeof sessions>();
     for (const s of sessions) {
       if (s.kind === 'item_primary' && s.botId === TINA_SYSTEM_BOT_ID) {
+        continue;
+      }
+      if (s.status === 'archived' && s.id !== activeSessionId) {
         continue;
       }
       const list = map.get(s.botId) ?? [];
@@ -54,7 +57,7 @@ export function LeftSidebar({ onOpenBotEditor }: LeftSidebarProps) {
       map.set(s.botId, list);
     }
     return map;
-  }, [sessions]);
+  }, [sessions, activeSessionId]);
 
   const needsYouItemIds = useMemo(
     () => new Set(items.filter((i) => i.status === 'needs_you').map((i) => i.id)),

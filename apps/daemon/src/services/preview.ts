@@ -7,6 +7,7 @@ import {
   type PreviewDiffFileEntry,
   type PreviewDiffResult,
   type PreviewFileResult,
+  type TurnDiffSummary,
 } from '@tina/core';
 
 const execFileAsync = promisify(execFile);
@@ -137,8 +138,54 @@ export async function readPreviewFile(input: {
   };
 }
 
+const MAX_UNTRACKED_DIFF_BYTES = 512 * 1024;
+
+/**
+ * Returns the current HEAD commit SHA of a Git worktree, or null if unborn/non-git.
+ */
+export async function getGitHeadSha(worktreePath: string): Promise<string | null> {
+  const out = await runGitSafe(['rev-parse', '--verify', 'HEAD'], path.resolve(worktreePath));
+  return out?.trim() || null;
+}
+
+/**
+ * Produces a compact structured diff summary suitable for attaching to an assistant turn.
+ * Returns null when the directory is not a Git repository or has zero changed files.
+ */
+export async function summarizeWorktreeDiff(input: {
+  worktreePath: string;
+  commitSha?: string;
+}): Promise<TurnDiffSummary | null> {
+  const diff = await readPreviewDiff({
+    worktreePath: input.worktreePath,
+    commitSha: input.commitSha,
+  });
+  if (!diff.isGitRepo || diff.filesChanged === 0) {
+    return null;
+  }
+
+  return {
+    worktreePath: diff.worktreePath,
+    branchName: diff.branchName,
+    commitSha: diff.commitSha ?? null,
+    filesChanged: diff.filesChanged,
+    additions: diff.additions,
+    deletions: diff.deletions,
+    files: diff.files.map((f) => ({
+      path: f.path,
+      status: f.status,
+      additions: f.additions,
+      deletions: f.deletions,
+    })),
+  };
+}
+
 /**
  * Safe read-only Git diff reader for a worktree or specific commit.
+ * - In live worktree mode: combines tracked `git diff HEAD` (staged + unstaged)
+ *   with untracked new files synthesized into standard unified diff format so
+ *   `@pierre/diffs` renders both modified and newly created files.
+ * - In commit mode: reads exact single-commit patch via `git show --format= --patch <sha>`.
  * Gracefully degrades to an empty result when pointed at a non-Git directory.
  */
 export async function readPreviewDiff(input: {
@@ -157,6 +204,11 @@ export async function readPreviewDiff(input: {
       worktreePath: cwd,
       branchName: null,
       isGitRepo: false,
+      mode: input.commitSha ? 'commit' : 'worktree',
+      commitSha: input.commitSha ?? null,
+      filesChanged: 0,
+      additions: 0,
+      deletions: 0,
       totalAdditions: 0,
       totalDeletions: 0,
       files: [],
@@ -164,25 +216,64 @@ export async function readPreviewDiff(input: {
     };
   }
 
-  const branchName = await runGitSafe(['rev-parse', '--abbrev-ref', 'HEAD'], cwd);
+  const repoTop = (await runGitSafe(['rev-parse', '--show-toplevel'], cwd))?.trim() || cwd;
+  const branchName = await runGitSafe(['rev-parse', '--abbrev-ref', 'HEAD'], repoTop);
   const fileArgs = input.filePath ? ['--', input.filePath] : [];
 
   let unifiedDiff = '';
+  let mode: 'worktree' | 'commit' = 'worktree';
+  let resolvedCommitSha: string | null = null;
+
   if (input.commitSha) {
     if (!/^[a-fA-F0-9]{4,40}$/.test(input.commitSha)) {
       throw new TinaError('VALIDATION_ERROR', `Invalid commit SHA: ${input.commitSha}`);
     }
+    mode = 'commit';
+    resolvedCommitSha = input.commitSha;
     unifiedDiff =
       (await runGitSafe(
         ['show', '--format=', '--patch', input.commitSha, ...fileArgs],
-        cwd,
+        repoTop,
       )) ?? '';
   } else {
-    // Compare working tree against HEAD (includes both staged and unstaged tracked edits).
-    unifiedDiff =
-      (await runGitSafe(['diff', 'HEAD', ...fileArgs], cwd)) ??
-      (await runGitSafe(['diff', ...fileArgs], cwd)) ??
-      '';
+    // 1. Tracked changes (working tree + index vs HEAD, or cached + unstaged on unborn branch).
+    const hasHead = (await runGitSafe(['rev-parse', '--verify', 'HEAD'], repoTop)) !== null;
+    const trackedDiff = hasHead
+      ? (await runGitSafe(['diff', 'HEAD', ...fileArgs], repoTop)) ?? ''
+      : [
+          (await runGitSafe(['diff', '--cached', ...fileArgs], repoTop)) ?? '',
+          (await runGitSafe(['diff', ...fileArgs], repoTop)) ?? '',
+        ]
+          .filter((s) => s.trim().length > 0)
+          .join('\n');
+
+    // 2. Untracked new files synthesized as standard unified diff chunks.
+    const untrackedRaw =
+      (await runGitSafe(
+        ['ls-files', '--others', '--exclude-standard', '-z', ...fileArgs],
+        repoTop,
+      )) ?? '';
+    const untrackedRelPaths = untrackedRaw
+      .split('\0')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+
+    const untrackedDiffChunks: string[] = [];
+    for (const relPath of untrackedRelPaths) {
+      const synthesized = await synthesizeUntrackedFileDiff(repoTop, relPath);
+      if (synthesized) {
+        untrackedDiffChunks.push(synthesized);
+      }
+    }
+
+    const parts: string[] = [];
+    if (trackedDiff.trim().length > 0) {
+      parts.push(trackedDiff.trimEnd());
+    }
+    for (const chunk of untrackedDiffChunks) {
+      parts.push(chunk.trimEnd());
+    }
+    unifiedDiff = parts.length > 0 ? `${parts.join('\n')}\n` : '';
   }
 
   const files = splitUnifiedDiffByFile(unifiedDiff);
@@ -193,11 +284,80 @@ export async function readPreviewDiff(input: {
     worktreePath: cwd,
     branchName: branchName?.trim() || null,
     isGitRepo: true,
+    mode,
+    commitSha: resolvedCommitSha,
+    filesChanged: files.length,
+    additions: totalAdditions,
+    deletions: totalDeletions,
     totalAdditions,
     totalDeletions,
     files,
     unifiedDiff,
   };
+}
+
+async function synthesizeUntrackedFileDiff(
+  repoRoot: string,
+  relPath: string,
+): Promise<string | null> {
+  const normalizedRel = relPath.replace(/\\/g, '/');
+  const fullPath = path.join(repoRoot, relPath);
+
+  let stat;
+  try {
+    stat = await fs.stat(fullPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
+  const ext = path.extname(fullPath).toLowerCase();
+  const extInfo = EXT_INFO[ext];
+
+  if (stat.size > MAX_UNTRACKED_DIFF_BYTES || extInfo?.isBinary === true) {
+    return [
+      `diff --git a/${normalizedRel} b/${normalizedRel}`,
+      'new file mode 100644',
+      `Binary files /dev/null and b/${normalizedRel} differ`,
+    ].join('\n');
+  }
+
+  const buffer = await fs.readFile(fullPath);
+  if (buffer.includes(0)) {
+    return [
+      `diff --git a/${normalizedRel} b/${normalizedRel}`,
+      'new file mode 100644',
+      `Binary files /dev/null and b/${normalizedRel} differ`,
+    ].join('\n');
+  }
+
+  if (buffer.length === 0) {
+    return [
+      `diff --git a/${normalizedRel} b/${normalizedRel}`,
+      'new file mode 100644',
+      'index 0000000..e69de29',
+    ].join('\n');
+  }
+
+  const text = buffer.toString('utf8');
+  const endsWithNewline = text.endsWith('\n');
+  const lines = endsWithNewline ? text.slice(0, -1).split('\n') : text.split('\n');
+  const lineCount = lines.length;
+  const hunkRange = lineCount === 1 ? '+1' : `+1,${lineCount}`;
+
+  const out = [
+    `diff --git a/${normalizedRel} b/${normalizedRel}`,
+    'new file mode 100644',
+    'index 0000000..0000000',
+    '--- /dev/null',
+    `+++ b/${normalizedRel}`,
+    `@@ -0,0 ${hunkRange} @@`,
+    ...lines.map((line) => `+${line}`),
+  ];
+  if (!endsWithNewline) {
+    out.push('\\ No newline at end of file');
+  }
+  return out.join('\n');
 }
 
 export function splitUnifiedDiffByFile(unifiedDiff: string): PreviewDiffFileEntry[] {

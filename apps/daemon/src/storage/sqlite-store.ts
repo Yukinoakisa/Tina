@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { and, asc, desc, eq, gte, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, isNotNull, ne, sql } from 'drizzle-orm';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import {
   approvals,
@@ -96,9 +96,37 @@ export class TinaStore {
     for (const ddl of SQLITE_DDL_STATEMENTS) {
       this.sqlite.exec(ddl);
     }
+    this.ensureSchemaMigrations();
 
     this.db = drizzle(this.sqlite, { schema });
     this.seedSystemCoordinatorBot();
+  }
+
+  private ensureSchemaMigrations(): void {
+    const ensureColumns = (table: string, columns: Array<{ name: string; def: string }>) => {
+      const existing = new Set(
+        (this.sqlite.pragma(`table_info(${table})`) as Array<{ name: string }>).map(
+          (col) => col.name,
+        ),
+      );
+      for (const col of columns) {
+        if (!existing.has(col.name)) {
+          this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.def};`);
+        }
+      }
+    };
+
+    ensureColumns('sessions', [
+      { name: 'repo_path', def: 'TEXT' },
+      { name: 'base_ref', def: 'TEXT' },
+      { name: 'handoff_summary', def: 'TEXT' },
+      { name: 'archived_at', def: 'TEXT' },
+    ]);
+    ensureColumns('workers', [
+      { name: 'branch_name', def: 'TEXT' },
+      { name: 'repo_path', def: 'TEXT' },
+      { name: 'base_ref', def: 'TEXT' },
+    ]);
   }
 
   close(): void {
@@ -526,6 +554,8 @@ export class TinaStore {
       thinkingLevel?: ThinkingLevel;
       worktreePath?: string | null;
       branchName?: string | null;
+      repoPath?: string | null;
+      baseRef?: string | null;
     },
   ): { session: Session; created: boolean } {
     const bot = this.getBot(botId);
@@ -551,14 +581,18 @@ export class TinaStore {
         thinkingLevel: options?.thinkingLevel ?? bot.defaultThinkingLevel ?? 'medium',
         worktreePath: options?.worktreePath ?? null,
         branchName: options?.branchName ?? null,
+        repoPath: options?.repoPath ?? null,
+        baseRef: options?.baseRef ?? null,
         jsonlPath,
         parentSessionId: null,
         forkFromTurnId: null,
         externalSessionId: null,
+        handoffSummary: null,
         status: 'idle',
         createdAt: now,
         updatedAt: now,
         lastActivityAt: now,
+        archivedAt: null,
       })
       .onConflictDoNothing()
       .run();
@@ -601,9 +635,12 @@ export class TinaStore {
     thinkingLevel?: ThinkingLevel;
     worktreePath?: string | null;
     branchName?: string | null;
+    repoPath?: string | null;
+    baseRef?: string | null;
     parentSessionId?: string | null;
     forkFromTurnId?: string | null;
     externalSessionId?: string | null;
+    handoffSummary?: string | null;
   }): Session {
     const id = input.id ?? makeId('sess');
     const now = new Date().toISOString();
@@ -623,14 +660,18 @@ export class TinaStore {
         thinkingLevel: input.thinkingLevel ?? 'medium',
         worktreePath: input.worktreePath ?? null,
         branchName: input.branchName ?? null,
+        repoPath: input.repoPath ?? null,
+        baseRef: input.baseRef ?? null,
         jsonlPath,
         parentSessionId: input.parentSessionId ?? null,
         forkFromTurnId: input.forkFromTurnId ?? null,
         externalSessionId: input.externalSessionId ?? null,
+        handoffSummary: input.handoffSummary ?? null,
         status: 'idle',
         createdAt: now,
         updatedAt: now,
         lastActivityAt: now,
+        archivedAt: null,
       })
       .run();
 
@@ -648,10 +689,19 @@ export class TinaStore {
     return row ? mapSession(row) : null;
   }
 
-  listSessions(filter?: { botId?: string; itemId?: string }): Session[] {
+  listSessions(filter?: {
+    botId?: string;
+    itemId?: string;
+    includeArchived?: boolean;
+    kind?: SessionKind;
+  }): Session[] {
     const conditions = [];
     if (filter?.botId) conditions.push(eq(sessions.botId, filter.botId));
     if (filter?.itemId) conditions.push(eq(sessions.itemId, filter.itemId));
+    if (filter?.kind) conditions.push(eq(sessions.kind, filter.kind));
+    if (filter?.includeArchived === false) {
+      conditions.push(ne(sessions.status, 'archived'));
+    }
 
     const query =
       conditions.length > 0
@@ -673,9 +723,13 @@ export class TinaStore {
     thinkingLevel?: ThinkingLevel;
     worktreePath?: string | null;
     branchName?: string | null;
+    repoPath?: string | null;
+    baseRef?: string | null;
     externalSessionId?: string | null;
+    handoffSummary?: string | null;
     status?: SessionStatus;
     lastActivityAt?: string | null;
+    archivedAt?: string | null;
   }): Session {
     const existing = this.getSession(input.sessionId);
     if (!existing) {
@@ -683,6 +737,14 @@ export class TinaStore {
     }
 
     const now = new Date().toISOString();
+    const nextStatus = input.status ?? existing.status;
+    const nextArchivedAt =
+      input.archivedAt !== undefined
+        ? input.archivedAt
+        : nextStatus === 'archived'
+          ? existing.archivedAt ?? now
+          : existing.archivedAt ?? null;
+
     this.db
       .update(sessions)
       .set({
@@ -697,15 +759,22 @@ export class TinaStore {
             : input.worktreePath,
         branchName:
           input.branchName === undefined ? existing.branchName : input.branchName,
+        repoPath: input.repoPath === undefined ? existing.repoPath ?? null : input.repoPath,
+        baseRef: input.baseRef === undefined ? existing.baseRef ?? null : input.baseRef,
         externalSessionId:
           input.externalSessionId === undefined
             ? existing.externalSessionId
             : input.externalSessionId,
-        status: input.status ?? existing.status,
+        handoffSummary:
+          input.handoffSummary === undefined
+            ? existing.handoffSummary ?? null
+            : input.handoffSummary,
+        status: nextStatus,
         lastActivityAt:
           input.lastActivityAt === undefined
             ? existing.lastActivityAt
             : input.lastActivityAt,
+        archivedAt: nextArchivedAt,
         updatedAt: now,
       })
       .where(eq(sessions.id, input.sessionId))
@@ -734,6 +803,9 @@ export class TinaStore {
     modelId?: string | null;
     pid?: number | null;
     worktreePath?: string | null;
+    branchName?: string | null;
+    repoPath?: string | null;
+    baseRef?: string | null;
     status?: WorkerStatus;
   }): Worker {
     const id = input.id ?? makeId('wrk');
@@ -750,6 +822,9 @@ export class TinaStore {
         modelId: input.modelId ?? null,
         pid: input.pid ?? null,
         worktreePath: input.worktreePath ?? null,
+        branchName: input.branchName ?? null,
+        repoPath: input.repoPath ?? null,
+        baseRef: input.baseRef ?? null,
         status: input.status ?? 'running',
         startedAt: now,
         finishedAt: null,
@@ -789,6 +864,10 @@ export class TinaStore {
   updateWorker(input: {
     workerId: string;
     pid?: number | null;
+    worktreePath?: string | null;
+    branchName?: string | null;
+    repoPath?: string | null;
+    baseRef?: string | null;
     status?: WorkerStatus;
     finishedAt?: string | null;
     durationMs?: number | null;
@@ -813,6 +892,12 @@ export class TinaStore {
       .update(workers)
       .set({
         pid: input.pid === undefined ? existing.pid : input.pid,
+        worktreePath:
+          input.worktreePath === undefined ? existing.worktreePath : input.worktreePath,
+        branchName:
+          input.branchName === undefined ? existing.branchName ?? null : input.branchName,
+        repoPath: input.repoPath === undefined ? existing.repoPath ?? null : input.repoPath,
+        baseRef: input.baseRef === undefined ? existing.baseRef ?? null : input.baseRef,
         status: input.status ?? existing.status,
         finishedAt,
         durationMs: computedDuration,
@@ -1587,14 +1672,18 @@ function mapSession(row: SessionRow): Session {
     thinkingLevel: row.thinkingLevel as ThinkingLevel,
     worktreePath: row.worktreePath,
     branchName: row.branchName,
+    repoPath: row.repoPath,
+    baseRef: row.baseRef,
     jsonlPath: row.jsonlPath,
     parentSessionId: row.parentSessionId,
     forkFromTurnId: row.forkFromTurnId,
     externalSessionId: row.externalSessionId,
+    handoffSummary: row.handoffSummary,
     status: row.status as SessionStatus,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     lastActivityAt: row.lastActivityAt,
+    archivedAt: row.archivedAt,
   };
 }
 
@@ -1608,6 +1697,9 @@ function mapWorker(row: WorkerRow): Worker {
     modelId: row.modelId,
     pid: row.pid,
     worktreePath: row.worktreePath,
+    branchName: row.branchName,
+    repoPath: row.repoPath,
+    baseRef: row.baseRef,
     status: row.status as WorkerStatus,
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,

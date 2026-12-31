@@ -198,6 +198,18 @@ function createMockDaemonClient() {
         harnessId: 'mock',
         modelId: 'mock-pro',
         thinkingLevel: 'medium',
+        diffSummary: {
+          worktreePath: '/workspace/tina',
+          branchName: 'tina/item_wal-wal-policy',
+          commitSha: null,
+          filesChanged: 2,
+          additions: 61,
+          deletions: 11,
+          files: [
+            { path: 'src/app.ts', status: 'modified', additions: 40, deletions: 11 },
+            { path: 'src/wal.ts', status: 'added', additions: 21, deletions: 0 },
+          ],
+        },
         timestamp: now,
       },
     ],
@@ -206,6 +218,18 @@ function createMockDaemonClient() {
         turnId: 'item_turn_1',
         role: 'assistant',
         content: 'WAL snapshots are ready. Please pick a retention window below.',
+        diffSummary: {
+          worktreePath: '/workspace/tina',
+          branchName: 'tina/item_wal-wal-policy',
+          commitSha: null,
+          filesChanged: 2,
+          additions: 61,
+          deletions: 11,
+          files: [
+            { path: 'src/app.ts', status: 'modified', additions: 40, deletions: 11 },
+            { path: 'src/wal.ts', status: 'added', additions: 21, deletions: 0 },
+          ],
+        },
         timestamp: now,
       },
     ],
@@ -398,8 +422,13 @@ function createMockDaemonClient() {
         case 'preview.readDiff':
           return {
             worktreePath: '/workspace/tina',
-            branchName: 'main',
+            branchName: 'tina/item_wal-wal-policy',
             isGitRepo: true,
+            mode: 'worktree',
+            commitSha: null,
+            filesChanged: 2,
+            additions: 2,
+            deletions: 1,
             totalAdditions: 2,
             totalDeletions: 1,
             files: [
@@ -411,10 +440,53 @@ function createMockDaemonClient() {
                 patch:
                   'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n-export const v = 1;\n+export const v = 2;\n+export const ready = true;\n',
               },
+              {
+                path: 'src/wal.ts',
+                status: 'added',
+                additions: 1,
+                deletions: 0,
+                patch:
+                  'diff --git a/src/wal.ts b/src/wal.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/wal.ts\n@@ -0,0 +1 @@\n+export const wal = true;\n',
+              },
             ],
             unifiedDiff:
               'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n-export const v = 1;\n+export const v = 2;\n+export const ready = true;\n',
           } as RpcMethodMap[M]['result'];
+        case 'sessions.rollover': {
+          const p = (params ?? {}) as { sessionId?: string; reason?: 'manual' | 'max_turns' | 'max_tokens' };
+          const oldSess =
+            sessions.find((s) => s.id === (p.sessionId ?? 'sess_main')) ?? sessions[0]!;
+          oldSess.status = 'archived';
+          oldSess.archivedAt = now;
+          const handoffSummary =
+            'Rolled over from session sess_main (reason: manual).\nActive items (2):\n- [needs_you] SQLite WAL retention policy (item_wal)\n- [in_progress] Verify Daemon SSE reconnect (item_rpc)';
+          const newSess: Session = {
+            ...oldSess,
+            id: `sess_main_rollover_${sessions.length + 1}`,
+            title: 'Tina · Main #2',
+            parentSessionId: oldSess.id,
+            handoffSummary,
+            status: 'idle',
+            archivedAt: null,
+          };
+          sessions.unshift(newSess);
+          turnsBySession[newSess.id] = [];
+          emit({
+            type: 'session.rolled_over',
+            archivedSession: { ...oldSess },
+            newSession: { ...newSess },
+            reason: p.reason ?? 'manual',
+            activeItemsIncluded: 2,
+            handoffSummary,
+          });
+          return {
+            archivedSession: { ...oldSess },
+            newSession: { ...newSess },
+            reason: p.reason ?? 'manual',
+            activeItemsIncluded: 2,
+            handoffSummary,
+          } as RpcMethodMap[M]['result'];
+        }
         case 'preview.readFile': {
           const p = params as { path: string };
           return {
@@ -626,5 +698,65 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
     });
+  });
+
+  it('renders structured Diff summary chips in both center chat and right Item thread and opens the live diff preview on click', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    // 1. Center chat pane structured Diff summary chip (`2 files · +61 -11`)
+    const center = await screen.findByTestId('center-chat-pane');
+    const centerDiffChip = await within(center).findByTestId('diff-summary-chip-turn_1');
+    expect(centerDiffChip).toHaveTextContent('2 files · +61 -11');
+
+    await user.click(centerDiffChip);
+    const preview = await screen.findByTestId('preview-split-pane');
+    await waitFor(() => {
+      expect(within(preview).getByText('tina/item_wal-wal-policy')).toBeInTheDocument();
+      expect(within(preview).getByText('+2')).toBeInTheDocument();
+      expect(within(preview).getByText('-1')).toBeInTheDocument();
+      expect(calls.some((c) => c.method === 'preview.readDiff')).toBe(true);
+    });
+
+    // Close preview then test clicking Diff summary chip inside Right Item thread
+    await user.click(within(preview).getByRole('button', { name: 'Close preview' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('preview-split-pane')).not.toBeInTheDocument();
+    });
+
+    const right = screen.getByTestId('right-items-pane');
+    await user.click(within(right).getByText('SQLite WAL retention policy'));
+    const itemDiffChip = await within(right).findByTestId(
+      'item-diff-summary-chip-item_turn_1',
+    );
+    expect(itemDiffChip).toHaveTextContent('2 files · +61 -11');
+
+    await user.click(itemDiffChip);
+    const reopenedPreview = await screen.findByTestId('preview-split-pane');
+    await waitFor(() => {
+      expect(within(reopenedPreview).getByText('+2')).toBeInTheDocument();
+    });
+  });
+
+  it('triggers manual Home rollover from the minimal header button and switches seamlessly to the fresh Home session with active Items handoff', async () => {
+    const user = userEvent.setup();
+    const { client, calls } = createMockDaemonClient();
+    render(<App client={client} />);
+
+    const center = await screen.findByTestId('center-chat-pane');
+    await within(center).findByText('Tina · Main');
+
+    const rolloverBtn = within(center).getByRole('button', { name: 'Rollover session' });
+    await user.click(rolloverBtn);
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'sessions.rollover')).toBe(true);
+      expect(within(center).getByText('Tina · Main #2')).toBeInTheDocument();
+    });
+
+    const handoffBanner = await within(center).findByTestId('rollover-handoff-banner');
+    expect(handoffBanner).toHaveTextContent('SQLite WAL retention policy');
+    expect(handoffBanner).toHaveTextContent('Verify Daemon SSE reconnect');
   });
 });

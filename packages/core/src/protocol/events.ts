@@ -5,9 +5,15 @@ import type {
   HarnessId,
   Item,
   IsoTimestamp,
+  MemoryDistillationWrite,
+  MemoryInjectionSummary,
   Session,
+  SessionRolloverReason,
   ThinkingLevel,
+  TurnDiffSummary,
   WorkerStatus,
+  WorktreeCleanupResult,
+  WorktreeInfo,
 } from '../domain/types.js';
 
 export type DaemonEvent =
@@ -49,6 +55,9 @@ export type DaemonEvent =
       turnId: string;
       inputTokens?: number;
       outputTokens?: number;
+      commitSha?: string | null;
+      diffSummary?: TurnDiffSummary | null;
+      memoryInjected?: MemoryInjectionSummary | null;
     }
   | {
       type: 'session.aborted';
@@ -81,6 +90,37 @@ export type DaemonEvent =
       parentSessionId: string;
       childSession: Session;
       fromTurnId: string;
+    }
+  | {
+      type: 'session.archived';
+      session: Session;
+      itemId?: string | null;
+      reason: string;
+    }
+  | {
+      type: 'session.rolled_over';
+      archivedSession: Session;
+      newSession: Session;
+      reason: SessionRolloverReason;
+      activeItemsIncluded: number;
+      handoffSummary: string;
+    }
+  | {
+      type: 'memory.distilled';
+      itemId: string;
+      writes: MemoryDistillationWrite[];
+      addedCount: number;
+      skippedDuplicateCount: number;
+    }
+  | {
+      type: 'worktree.created';
+      worktree: WorktreeInfo;
+    }
+  | {
+      type: 'worktree.cleaned';
+      cleanup: WorktreeCleanupResult;
+      sessionId?: string | null;
+      itemId?: string | null;
     }
   | {
       type: 'item.created';

@@ -23,6 +23,8 @@ export const TINA_SYSTEM_BOT_SLUG = 'tina';
 export const DEFAULT_BOT_HOP_MAX_DEPTH = 6;
 export const DEFAULT_BOT_HOP_TOKEN_BUDGET = 120_000;
 export const DEFAULT_CHANNEL_DEBOUNCE_MS = 5_000;
+export const DEFAULT_HOME_ROLLOVER_MAX_TURNS = 40;
+export const DEFAULT_HOME_ROLLOVER_MAX_TOKENS = 80_000;
 
 export type TinaErrorCode =
   | 'CONFLICT'
@@ -128,14 +130,18 @@ export interface Session {
   thinkingLevel: ThinkingLevel;
   worktreePath: string | null;
   branchName: string | null;
+  repoPath?: string | null;
+  baseRef?: string | null;
   jsonlPath: string;
   parentSessionId: string | null;
   forkFromTurnId: string | null;
   externalSessionId: string | null;
+  handoffSummary?: string | null;
   status: SessionStatus;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
   lastActivityAt: IsoTimestamp | null;
+  archivedAt?: IsoTimestamp | null;
 }
 
 export type WorkerStatus =
@@ -154,6 +160,9 @@ export interface Worker {
   modelId: string | null;
   pid: number | null;
   worktreePath: string | null;
+  branchName?: string | null;
+  repoPath?: string | null;
+  baseRef?: string | null;
   status: WorkerStatus;
   startedAt: IsoTimestamp;
   finishedAt: IsoTimestamp | null;
@@ -333,3 +342,101 @@ export type PreviewTarget =
   | DiffPreviewTarget
   | FilePreviewTarget
   | UrlPreviewTarget;
+
+export interface WorktreeInfo {
+  worktreePath: string;
+  branchName: string;
+  repoPath: string;
+  baseRef: string;
+  headSha: string | null;
+  itemId: string | null;
+  sessionId: string | null;
+  workerId: string | null;
+  slug: string;
+  exists: boolean;
+  createdAt: IsoTimestamp;
+}
+
+export interface WorktreeStatusSummary {
+  worktreePath: string;
+  repoPath: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  headSha: string | null;
+  exists: boolean;
+  isClean: boolean;
+  isBranchMerged: boolean;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+}
+
+export interface WorktreeCleanupResult {
+  worktreePath: string;
+  branchName: string | null;
+  removedWorktree: boolean;
+  pruned: boolean;
+  branchMerged: boolean;
+  branchDeleted: boolean;
+  branchPreservedReason: string | null;
+}
+
+export interface TurnDiffFileSummary {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number;
+  deletions: number;
+}
+
+export interface TurnDiffSummary {
+  worktreePath: string;
+  branchName: string | null;
+  commitSha?: string | null;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  files: TurnDiffFileSummary[];
+}
+
+export interface MemoryInjectionSummary {
+  global: boolean;
+  botSoul: boolean;
+  botMemory: boolean;
+  project: boolean;
+}
+
+export interface MemoryDistillationWrite {
+  layer: 'bot_memory' | 'project';
+  targetPath: string;
+  botSlug?: string;
+  projectId?: string;
+  entry: string;
+  added: boolean;
+}
+
+export interface MemoryDistillationResult {
+  itemId: string;
+  writes: MemoryDistillationWrite[];
+  addedCount: number;
+  skippedDuplicateCount: number;
+}
+
+export type SessionRolloverReason = 'manual' | 'max_turns' | 'max_tokens';
+
+export interface SessionRolloverResult {
+  archivedSession: Session;
+  newSession: Session;
+  reason: SessionRolloverReason;
+  activeItemsIncluded: number;
+  handoffSummary: string;
+}
+
+export interface ItemCloseResult {
+  item: Item;
+  archivedSessions: Session[];
+  worktreeCleanups: WorktreeCleanupResult[];
+  distillation: MemoryDistillationResult;
+}
