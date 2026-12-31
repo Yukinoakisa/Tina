@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-electron/
+out/
+build/
+release/
+*.tsbuildinfo
+
+# Local runtime state & databases
+.tina/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sock
+
+# Logs & coverage
+logs/
+*.log
+coverage/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

@@ -1,0 +1,26 @@
+{
+  "name": "tina-ade",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tina ADE — Bot-first, item-isolated Agentic Development Environment",
+  "type": "module",
+  "packageManager": "pnpm@11.18.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "dev:daemon": "pnpm --filter @tina/daemon dev",
+    "dev:desktop": "pnpm --filter @tina/desktop dev",
+    "clean": "pnpm -r clean"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

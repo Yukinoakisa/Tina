@@ -1,0 +1,308 @@
+/**
+ * Shared domain types for Tina ADE.
+ *
+ * Tina follows a "Bot-first + Item-isolated session" paradigm:
+ * - The control plane itself hosts the coordinator Bot (Tina).
+ * - Specialist Bots are orchestrated by Tina and may invoke each other
+ *   through item-scoped, circuit-broken hops.
+ * - Each (bot_id, item_id) pair deterministically maps to a single primary
+ *   session, with optional forks for exploration.
+ */
+
+export type IsoTimestamp = string;
+
+export type ThemeMode = 'light' | 'dark';
+export type AccentPalette = 'slate' | 'terracotta';
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+
+export type HarnessId = 'agy' | 'dsh' | 'claude' | 'codex' | (string & {});
+
+export const DEFAULT_BOT_HOP_MAX_DEPTH = 4;
+export const DEFAULT_BOT_HOP_TOKEN_BUDGET = 120_000;
+export const DEFAULT_CHANNEL_DEBOUNCE_MS = 5_000;
+
+export interface Project {
+  id: string;
+  name: string;
+  rootPath: string;
+  defaultBranch: string;
+  gitRemote: string | null;
+  contextPath: string;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+export type ItemStatus =
+  | 'needs_you'
+  | 'in_progress'
+  | 'waiting'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export type ItemPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+export interface Item {
+  id: string;
+  projectId: string | null;
+  title: string;
+  summary: string | null;
+  status: ItemStatus;
+  priority: ItemPriority;
+  ownerBotId: string;
+  assigneeBotId: string | null;
+  parentItemId: string | null;
+  sourceChannel: string | null;
+  sourceRef: string | null;
+  /** Monotonic optimistic lock version incremented on every write. */
+  version: number;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  completedAt: IsoTimestamp | null;
+}
+
+export type BotRole = 'coordinator' | 'specialist' | 'triage';
+export type BotRuntimeStatus = 'idle' | 'running' | 'paused' | 'error';
+
+export interface Bot {
+  id: string;
+  slug: string;
+  name: string;
+  role: BotRole;
+  description: string | null;
+  avatar: string | null;
+  defaultHarnessId: HarnessId | null;
+  defaultModelId: string | null;
+  defaultThinkingLevel: ThinkingLevel;
+  soulPath: string;
+  memoryPath: string;
+  maxHops: number;
+  tokenBudget: number;
+  isSystem: boolean;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+export type SessionKind = 'bot_main' | 'item_primary' | 'item_fork' | 'direct';
+export type SessionStatus =
+  | 'idle'
+  | 'streaming'
+  | 'waiting_approval'
+  | 'aborted'
+  | 'archived';
+
+export interface Session {
+  id: string;
+  botId: string;
+  itemId: string | null;
+  projectId: string | null;
+  kind: SessionKind;
+  title: string | null;
+  harnessId: HarnessId | null;
+  modelId: string | null;
+  thinkingLevel: ThinkingLevel;
+  worktreePath: string | null;
+  branchName: string | null;
+  jsonlPath: string;
+  parentSessionId: string | null;
+  forkFromTurnId: string | null;
+  externalSessionId: string | null;
+  status: SessionStatus;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  lastActivityAt: IsoTimestamp | null;
+}
+
+export type WorkerStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface Worker {
+  id: string;
+  sessionId: string;
+  botId: string;
+  itemId: string | null;
+  harnessId: HarnessId;
+  modelId: string | null;
+  pid: number | null;
+  worktreePath: string | null;
+  status: WorkerStatus;
+  startedAt: IsoTimestamp;
+  finishedAt: IsoTimestamp | null;
+  exitCode: number | null;
+  errorMessage: string | null;
+}
+
+export type BotHopStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'tripped'
+  | 'failed'
+  | 'cancelled';
+
+export interface BotHop {
+  id: string;
+  /** Mandatory item_id guarantees every cross-bot hop is traceable and bounded. */
+  itemId: string;
+  fromBotId: string;
+  toBotId: string;
+  fromSessionId: string;
+  toSessionId: string | null;
+  hopDepth: number;
+  cumulativeTokens: number;
+  reason: string;
+  status: BotHopStatus;
+  approvalId: string | null;
+  createdAt: IsoTimestamp;
+  resolvedAt: IsoTimestamp | null;
+}
+
+export type ApprovalKind =
+  | 'decision'
+  | 'circuit_breaker'
+  | 'external_action'
+  | 'conflict';
+
+export type ApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'cancelled';
+
+export interface ApprovalOption {
+  id: string;
+  label: string;
+  description?: string;
+  style?: 'primary' | 'secondary' | 'danger';
+}
+
+export interface Approval {
+  id: string;
+  /** Approvals (Needs you cards) are strictly scoped to an Item. */
+  itemId: string;
+  sessionId: string | null;
+  botId: string;
+  kind: ApprovalKind;
+  title: string;
+  prompt: string;
+  options: ApprovalOption[];
+  selectedOptionId: string | null;
+  userNote: string | null;
+  status: ApprovalStatus;
+  metadata: Record<string, unknown> | null;
+  createdAt: IsoTimestamp;
+  resolvedAt: IsoTimestamp | null;
+}
+
+/** UI-facing alias for an Item-scoped Approval decision card. */
+export type NeedsYouCard = Approval;
+
+export type ChannelType = 'feishu_ws' | 'webhook' | 'local_cli';
+export type ChannelStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export interface Channel {
+  id: string;
+  name: string;
+  type: ChannelType;
+  enabled: boolean;
+  configJson: string;
+  debounceMs: number;
+  status: ChannelStatus;
+  lastError: string | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+export type FilterRuleAction = 'allow' | 'drop' | 'route_bot' | 'create_item';
+
+export interface FilterRule {
+  id: string;
+  channelId: string;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  matchPattern: string | null;
+  senderAllowlistJson: string | null;
+  chatAllowlistJson: string | null;
+  action: FilterRuleAction;
+  targetBotId: string | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+export type CronRunStatus = 'idle' | 'running' | 'succeeded' | 'failed';
+
+export interface CronJob {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scheduleExpr: string;
+  timezone: string;
+  botId: string;
+  projectId: string | null;
+  promptTemplate: string;
+  lastRunAt: IsoTimestamp | null;
+  nextRunAt: IsoTimestamp | null;
+  lastStatus: CronRunStatus;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+export interface UsageLedgerEntry {
+  id: string;
+  sessionId: string;
+  workerId: string | null;
+  botId: string;
+  itemId: string | null;
+  harnessId: HarnessId;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  estimatedCostUsd: number;
+  durationMs: number;
+  createdAt: IsoTimestamp;
+}
+
+export interface DiffPreviewTarget {
+  kind: 'diff';
+  sessionId: string;
+  scope: 'worktree' | 'turn' | 'commit';
+  worktreePath?: string;
+  turnId?: string;
+  commitSha?: string;
+  filePath?: string;
+  title?: string;
+}
+
+export interface FilePreviewTarget {
+  kind: 'file';
+  path: string;
+  sessionId?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  mimeType?: string;
+  title?: string;
+}
+
+export interface UrlPreviewTarget {
+  kind: 'url';
+  url: string;
+  sessionId?: string;
+  title?: string;
+}
+
+/**
+ * Discriminated union for the on-demand Preview Split Pane.
+ * Hidden by default; slides out next to the active conversation on click.
+ */
+export type PreviewTarget =
+  | DiffPreviewTarget
+  | FilePreviewTarget
+  | UrlPreviewTarget;
