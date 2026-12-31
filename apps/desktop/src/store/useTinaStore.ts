@@ -55,16 +55,36 @@ const ACCENT_STORAGE_KEY = 'tina.accent';
 export interface StreamingToolCall {
   toolCallId: string;
   toolName: string;
+  status: 'running' | 'completed' | 'error';
+  inputSummary?: string;
+  rawInput?: unknown;
   ok?: boolean;
   outputSummary?: string;
+  rawOutput?: unknown;
+  durationMs?: number;
+  startedAt: number;
 }
+
+export type StreamingPhase = 'starting' | 'thinking' | 'tool' | 'responding';
 
 export interface StreamingBuffer {
   turnId: string;
+  startedAt: number;
+  phase: StreamingPhase;
+  activeToolName?: string;
   text: string;
   reasoning: string;
+  reasoningStartedAt?: number;
+  reasoningEndedAt?: number;
+  thinkingTokens?: number;
   toolCalls: StreamingToolCall[];
   active: boolean;
+}
+
+export interface PendingItemOptimisticTurn {
+  prompt: string;
+  startedAt: number;
+  timestamp: string;
 }
 
 export interface PreviewTab {
@@ -141,6 +161,8 @@ export interface TinaStoreValue {
   // Transcripts & Streaming
   turnsBySessionId: Record<string, TranscriptTurnSummary[]>;
   streamingBySessionId: Record<string, StreamingBuffer>;
+  pendingItemByItemId: Record<string, PendingItemOptimisticTurn>;
+  liveSessionIdByItemId: Record<string, string>;
   itemErrorsByItemId: Record<string, string>;
   loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
 
@@ -474,6 +496,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   const [streamingBySessionId, setStreamingBySessionId] = useState<
     Record<string, StreamingBuffer>
   >({});
+  const [pendingItemByItemId, setPendingItemByItemId] = useState<
+    Record<string, PendingItemOptimisticTurn>
+  >({});
+  const [liveSessionIdByItemId, setLiveSessionIdByItemId] = useState<Record<string, string>>({});
   const [itemErrorsByItemId, setItemErrorsByItemId] = useState<Record<string, string>>({});
 
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
@@ -483,6 +509,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const streamingBySessionIdRef = useRef<Record<string, StreamingBuffer>>(streamingBySessionId);
+  streamingBySessionIdRef.current = streamingBySessionId;
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -527,10 +555,32 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       try {
         const res = await client.call('sessions.history', { sessionId });
         const turns = res.activeTurns ?? [];
-        setTurnsBySessionId((prev) => ({
-          ...prev,
-          [sessionId]: turns,
-        }));
+        setTurnsBySessionId((prev) => {
+          const existing = prev[sessionId] ?? [];
+          const isActivelyStreaming = Boolean(streamingBySessionIdRef.current[sessionId]?.active);
+          if (isActivelyStreaming) {
+            const optimisticPending = existing.filter(
+              (t) => t.role === 'user' && t.turnId.startsWith('pending_'),
+            );
+            const missingOptimistic = optimisticPending.filter(
+              (opt) =>
+                !turns.some(
+                  (persisted) =>
+                    persisted.role === 'user' && persisted.content === opt.content,
+                ),
+            );
+            if (missingOptimistic.length > 0) {
+              return {
+                ...prev,
+                [sessionId]: [...turns, ...missingOptimistic],
+              };
+            }
+          }
+          return {
+            ...prev,
+            [sessionId]: turns,
+          };
+        });
         return turns;
       } catch {
         // Session may have just been created or deleted.
@@ -702,18 +752,47 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     const unsubscribe = client.subscribeEvents(
       (envelope: DaemonEventEnvelope) => {
         const ev = envelope.event;
+        if (
+          envelope.itemId &&
+          'sessionId' in ev &&
+          typeof ev.sessionId === 'string' &&
+          (ev.type === 'session.delta' ||
+            ev.type === 'session.reasoning' ||
+            ev.type === 'session.tool_call' ||
+            ev.type === 'session.tool_result' ||
+            ev.type === 'worker.status')
+        ) {
+          const itemKey = envelope.itemId;
+          const sid = ev.sessionId;
+          setLiveSessionIdByItemId((prev) =>
+            prev[itemKey] === sid ? prev : { ...prev, [itemKey]: sid },
+          );
+        }
         switch (ev.type) {
           case 'session.delta':
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
-              const sameTurn = curr?.turnId === ev.turnId;
+              const isContinuation =
+                curr &&
+                (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
+              const nowMs = Date.now();
               return {
                 ...prev,
                 [ev.sessionId]: {
                   turnId: ev.turnId,
-                  text: (sameTurn ? curr.text : '') + ev.text,
-                  reasoning: sameTurn ? curr.reasoning : '',
-                  toolCalls: sameTurn ? curr.toolCalls : [],
+                  startedAt: isContinuation ? curr.startedAt : nowMs,
+                  phase: 'responding',
+                  text: (isContinuation ? curr.text : '') + ev.text,
+                  reasoning: isContinuation ? curr.reasoning : '',
+                  reasoningStartedAt: isContinuation ? curr.reasoningStartedAt : undefined,
+                  reasoningEndedAt:
+                    isContinuation && curr.reasoningStartedAt && !curr.reasoningEndedAt
+                      ? nowMs
+                      : isContinuation
+                        ? curr.reasoningEndedAt
+                        : undefined,
+                  thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
+                  toolCalls: isContinuation ? curr.toolCalls : [],
                   active: true,
                 },
               };
@@ -723,14 +802,26 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           case 'session.reasoning':
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
-              const sameTurn = curr?.turnId === ev.turnId;
+              const isContinuation =
+                curr &&
+                (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
+              const nowMs = Date.now();
               return {
                 ...prev,
                 [ev.sessionId]: {
                   turnId: ev.turnId,
-                  text: sameTurn ? curr.text : '',
-                  reasoning: (sameTurn ? curr.reasoning : '') + ev.text,
-                  toolCalls: sameTurn ? curr.toolCalls : [],
+                  startedAt: isContinuation ? curr.startedAt : nowMs,
+                  phase: 'thinking',
+                  activeToolName: isContinuation ? curr.activeToolName : undefined,
+                  text: isContinuation ? curr.text : '',
+                  reasoning: (isContinuation ? curr.reasoning : '') + ev.text,
+                  reasoningStartedAt:
+                    isContinuation && curr.reasoningStartedAt
+                      ? curr.reasoningStartedAt
+                      : nowMs,
+                  reasoningEndedAt: undefined,
+                  thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
+                  toolCalls: isContinuation ? curr.toolCalls : [],
                   active: true,
                 },
               };
@@ -739,23 +830,49 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
           case 'session.tool_call':
             setStreamingBySessionId((prev) => {
-              const curr = prev[ev.sessionId] ?? {
-                turnId: ev.turnId,
-                text: '',
-                reasoning: '',
-                toolCalls: [],
-                active: true,
+              const curr = prev[ev.sessionId];
+              const isContinuation =
+                curr &&
+                (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
+              const nowMs = Date.now();
+              const prevTools = isContinuation ? curr.toolCalls : [];
+              const inputSummary = ev.inputSummary ?? ev.argsSummary;
+              const existingIdx = prevTools.findIndex(
+                (tc) => tc.toolCallId === ev.toolCallId,
+              );
+              const nextTool: StreamingToolCall = {
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                status: 'running',
+                ...(inputSummary !== undefined ? { inputSummary } : {}),
+                ...(ev.rawInput !== undefined ? { rawInput: ev.rawInput } : {}),
+                startedAt:
+                  existingIdx >= 0 ? prevTools[existingIdx]!.startedAt : nowMs,
               };
+              const nextTools =
+                existingIdx >= 0
+                  ? prevTools.map((tc, i) => (i === existingIdx ? { ...tc, ...nextTool } : tc))
+                  : [...prevTools, nextTool];
+
               return {
                 ...prev,
                 [ev.sessionId]: {
-                  ...curr,
                   turnId: ev.turnId,
+                  startedAt: isContinuation ? curr.startedAt : nowMs,
+                  phase: 'tool',
+                  activeToolName: ev.toolName,
+                  text: isContinuation ? curr.text : '',
+                  reasoning: isContinuation ? curr.reasoning : '',
+                  reasoningStartedAt: isContinuation ? curr.reasoningStartedAt : undefined,
+                  reasoningEndedAt:
+                    isContinuation && curr.reasoningStartedAt && !curr.reasoningEndedAt
+                      ? nowMs
+                      : isContinuation
+                        ? curr.reasoningEndedAt
+                        : undefined,
+                  thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
+                  toolCalls: nextTools,
                   active: true,
-                  toolCalls: [
-                    ...curr.toolCalls,
-                    { toolCallId: ev.toolCallId, toolName: ev.toolName },
-                  ],
                 },
               };
             });
@@ -764,28 +881,78 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           case 'session.tool_result':
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
-              if (!curr) return prev;
+              const isContinuation =
+                curr &&
+                (curr.turnId === ev.turnId || curr.turnId.startsWith('pending_'));
+              const nowMs = Date.now();
+              const prevTools = isContinuation ? curr.toolCalls : [];
+              const hasMatch = prevTools.some((tc) => tc.toolCallId === ev.toolCallId);
+              const nextTools: StreamingToolCall[] = hasMatch
+                ? prevTools.map((tc) =>
+                    tc.toolCallId === ev.toolCallId
+                      ? {
+                          ...tc,
+                          toolName: ev.toolName || tc.toolName,
+                          status: ev.ok ? 'completed' : 'error',
+                          ok: ev.ok,
+                          ...(ev.outputSummary !== undefined
+                            ? { outputSummary: ev.outputSummary }
+                            : {}),
+                          ...(ev.rawOutput !== undefined
+                            ? { rawOutput: ev.rawOutput }
+                            : {}),
+                          durationMs:
+                            ev.durationMs ?? Math.max(0, nowMs - tc.startedAt),
+                        }
+                      : tc,
+                  )
+                : [
+                    ...prevTools,
+                    {
+                      toolCallId: ev.toolCallId,
+                      toolName: ev.toolName ?? 'tool',
+                      status: ev.ok ? 'completed' : 'error',
+                      ok: ev.ok,
+                      ...(ev.outputSummary !== undefined
+                        ? { outputSummary: ev.outputSummary }
+                        : {}),
+                      ...(ev.rawOutput !== undefined
+                        ? { rawOutput: ev.rawOutput }
+                        : {}),
+                      durationMs: ev.durationMs ?? 0,
+                      startedAt: nowMs,
+                    },
+                  ];
+
+              const stillRunning = nextTools.find((tc) => tc.status === 'running');
+              const nextPhase: StreamingPhase = stillRunning
+                ? 'tool'
+                : isContinuation && curr.text
+                  ? 'responding'
+                  : 'thinking';
+
               return {
                 ...prev,
                 [ev.sessionId]: {
-                  ...curr,
-                  toolCalls: curr.toolCalls.map((tc) =>
-                    tc.toolCallId === ev.toolCallId
-                      ? { ...tc, ok: ev.ok, outputSummary: ev.outputSummary }
-                      : tc,
-                  ),
+                  turnId: ev.turnId,
+                  startedAt: isContinuation ? curr.startedAt : nowMs,
+                  phase: nextPhase,
+                  activeToolName: stillRunning?.toolName,
+                  text: isContinuation ? curr.text : '',
+                  reasoning: isContinuation ? curr.reasoning : '',
+                  reasoningStartedAt: isContinuation ? curr.reasoningStartedAt : undefined,
+                  reasoningEndedAt: isContinuation ? curr.reasoningEndedAt : undefined,
+                  thinkingTokens: isContinuation ? curr.thinkingTokens : undefined,
+                  toolCalls: nextTools,
+                  active: true,
                 },
               };
             });
             break;
 
           case 'session.turn_completed':
-          case 'session.aborted':
-            setStreamingBySessionId((prev) => {
-              const copy = { ...prev };
-              delete copy[ev.sessionId];
-              return copy;
-            });
+          case 'session.aborted': {
+            const completedTurnId = ev.turnId;
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === ev.sessionId
@@ -793,9 +960,25 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                   : s,
               ),
             );
-            void loadSessionHistory(ev.sessionId);
+            void loadSessionHistory(ev.sessionId).finally(() => {
+              setStreamingBySessionId((prev) => {
+                const curr = prev[ev.sessionId];
+                if (!curr) return prev;
+                if (
+                  completedTurnId &&
+                  curr.turnId !== completedTurnId &&
+                  !curr.turnId.startsWith('pending_')
+                ) {
+                  return prev;
+                }
+                const copy = { ...prev };
+                delete copy[ev.sessionId];
+                return copy;
+              });
+            });
             void refreshUsageAndAutomation();
             break;
+          }
 
           case 'session.error': {
             const errorTurn: TranscriptTurnSummary = {
@@ -940,16 +1123,28 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             break;
 
           case 'worker.status':
-            if (
-              ev.status === 'failed' ||
-              ev.status === 'completed' ||
-              ev.status === 'cancelled'
-            ) {
+            if (ev.status === 'failed' || ev.status === 'cancelled') {
               setStreamingBySessionId((prev) => {
                 if (!prev[ev.sessionId]) return prev;
                 const copy = { ...prev };
                 delete copy[ev.sessionId];
                 return copy;
+              });
+            } else if (ev.status === 'running') {
+              setStreamingBySessionId((prev) => {
+                if (prev[ev.sessionId]?.active) return prev;
+                return {
+                  ...prev,
+                  [ev.sessionId]: {
+                    turnId: `pending_worker_${ev.workerId}`,
+                    startedAt: Date.now(),
+                    phase: 'starting',
+                    text: '',
+                    reasoning: '',
+                    toolCalls: [],
+                    active: true,
+                  },
+                };
               });
             }
             setSessions((prev) =>
@@ -1175,7 +1370,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
     }) => {
-      const optimisticId = `pending_${Date.now()}`;
+      const nowMs = Date.now();
+      const optimisticId = `pending_${nowMs}`;
       setTurnsBySessionId((prev) => ({
         ...prev,
         [params.sessionId]: [
@@ -1184,10 +1380,22 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             turnId: optimisticId,
             role: 'user',
             content: params.prompt,
-            timestamp: new Date().toISOString(),
+            timestamp: new Date(nowMs).toISOString(),
             attachments: params.attachments,
           },
         ],
+      }));
+      setStreamingBySessionId((prev) => ({
+        ...prev,
+        [params.sessionId]: {
+          turnId: optimisticId,
+          startedAt: nowMs,
+          phase: 'starting',
+          text: '',
+          reasoning: '',
+          toolCalls: [],
+          active: true,
+        },
       }));
       setSessions((prev) =>
         prev.map((s) => (s.id === params.sessionId ? { ...s, status: 'streaming' } : s)),
@@ -1205,6 +1413,22 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
             }
           }
           return next;
+        });
+        // Clear streaming flag before loading final persisted history so optimistic user turn deduplicates cleanly
+        setStreamingBySessionId((prev) => {
+          const curr = prev[params.sessionId];
+          if (!curr) return prev;
+          if (
+            res.turn?.turnId &&
+            curr.turnId !== res.turn.turnId &&
+            curr.turnId !== optimisticId &&
+            !curr.turnId.startsWith('pending_')
+          ) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[params.sessionId];
+          return copy;
         });
         await loadSessionHistory(params.sessionId);
         if (res.rollover) {
@@ -1285,8 +1509,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         return copy;
       });
 
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       if (existing) {
-        const optimisticId = `pending_item_${Date.now()}`;
+        const optimisticId = `pending_item_${nowMs}`;
         setTurnsBySessionId((prev) => ({
           ...prev,
           [existing.id]: [
@@ -1295,13 +1521,30 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
               turnId: optimisticId,
               role: 'user',
               content: prompt,
-              timestamp: new Date().toISOString(),
+              timestamp: nowIso,
             },
           ],
+        }));
+        setStreamingBySessionId((prev) => ({
+          ...prev,
+          [existing.id]: {
+            turnId: optimisticId,
+            startedAt: nowMs,
+            phase: 'starting',
+            text: '',
+            reasoning: '',
+            toolCalls: [],
+            active: true,
+          },
         }));
         setSessions((prev) =>
           prev.map((s) => (s.id === existing.id ? { ...s, status: 'streaming' } : s)),
         );
+      } else {
+        setPendingItemByItemId((prev) => ({
+          ...prev,
+          [itemId]: { prompt, startedAt: nowMs, timestamp: nowIso },
+        }));
       }
 
       try {
@@ -1312,14 +1555,32 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           harnessId: resolved.harnessId,
           modelId: resolved.modelId,
         });
+        setPendingItemByItemId((prev) => {
+          if (!prev[itemId]) return prev;
+          const copy = { ...prev };
+          delete copy[itemId];
+          return copy;
+        });
         setSessions((prev) => {
           const exists = prev.some((s) => s.id === res.session.id);
           return exists
             ? prev.map((s) => (s.id === res.session.id ? res.session : s))
             : [res.session, ...prev];
         });
+        setStreamingBySessionId((prev) => {
+          if (!prev[res.session.id]) return prev;
+          const copy = { ...prev };
+          delete copy[res.session.id];
+          return copy;
+        });
         await loadSessionHistory(res.session.id);
       } catch (err) {
+        setPendingItemByItemId((prev) => {
+          if (!prev[itemId]) return prev;
+          const copy = { ...prev };
+          delete copy[itemId];
+          return copy;
+        });
         const errorMsg =
           err instanceof Error ? err.message : 'Failed to send Item message';
         let targetSessionId = existing?.id ?? null;
@@ -1906,6 +2167,8 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     setCommandPaletteOpen,
     turnsBySessionId,
     streamingBySessionId,
+    pendingItemByItemId,
+    liveSessionIdByItemId,
     itemErrorsByItemId,
     loadSessionHistory,
     previewTabs,

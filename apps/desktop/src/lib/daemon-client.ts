@@ -97,11 +97,17 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
     this._wsUrl = this.explicitWsUrl ?? toWsUrl(this._httpUrl);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.webSocketCtor =
-      options.webSocketCtor ??
-      (typeof WebSocket !== 'undefined' ? WebSocket : undefined);
+      'webSocketCtor' in options
+        ? options.webSocketCtor
+        : typeof WebSocket !== 'undefined'
+          ? WebSocket
+          : undefined;
     this.eventSourceCtor =
-      options.eventSourceCtor ??
-      (typeof EventSource !== 'undefined' ? EventSource : undefined);
+      'eventSourceCtor' in options
+        ? options.eventSourceCtor
+        : typeof EventSource !== 'undefined'
+          ? EventSource
+          : undefined;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1200;
   }
 
@@ -210,25 +216,69 @@ export class TinaDaemonClient implements TinaDaemonClientLike {
       onEvent(envelope);
     };
 
+    const SSE_EVENT_TYPES = [
+      'daemon.heartbeat',
+      'session.delta',
+      'session.reasoning',
+      'session.tool_call',
+      'session.tool_result',
+      'session.turn_completed',
+      'session.aborted',
+      'session.error',
+      'session.model_switched',
+      'session.harness_switched',
+      'session.rewound',
+      'session.forked',
+      'session.archived',
+      'session.rolled_over',
+      'memory.distilled',
+      'worktree.created',
+      'worktree.cleaned',
+      'item.created',
+      'item.updated',
+      'item.message_synced',
+      'approval.created',
+      'approval.resolved',
+      'approval.cancelled',
+      'bot_hop.created',
+      'bot_hop.tripped',
+      'worker.status',
+      'channel.status',
+      'cron.triggered',
+      'cron.completed',
+      'ingress.received',
+      'ingress.triaged',
+    ] as const;
+
     const connectSse = (): void => {
       if (!this.eventSourceCtor) {
         scheduleReconnect();
         return;
       }
-      const sse = new this.eventSourceCtor(`${this._httpUrl}/events`);
+      const sseUrl =
+        lastSeq > 0 ? `${this._httpUrl}/events?afterSeq=${lastSeq}` : `${this._httpUrl}/events`;
+      const sse = new this.eventSourceCtor(sseUrl);
       activeSse = sse;
-      sse.onopen = () => {
-        reconnectAttempt = 0;
-        emitState('connected');
-      };
-      sse.onmessage = (ev) => {
+      const onSseFrame = (ev: Event): void => {
+        const msgEv = ev as MessageEvent;
+        if (typeof msgEv.data !== 'string') return;
         try {
-          const env = JSON.parse(ev.data as string) as DaemonEventEnvelope;
+          const env = JSON.parse(msgEv.data) as DaemonEventEnvelope;
           handleEnvelope(env);
         } catch {
           // Ignore malformed event line.
         }
       };
+      sse.onopen = () => {
+        reconnectAttempt = 0;
+        emitState('connected');
+      };
+      sse.onmessage = onSseFrame;
+      if (typeof sse.addEventListener === 'function') {
+        for (const eventType of SSE_EVENT_TYPES) {
+          sse.addEventListener(eventType, onSseFrame);
+        }
+      }
       sse.onerror = () => {
         sse.close();
         activeSse = null;

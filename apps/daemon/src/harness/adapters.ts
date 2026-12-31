@@ -17,6 +17,19 @@ import {
   type ThinkingLevel,
 } from '@tina/core';
 import {
+  AcpHandshakeError,
+  computeAcpThinkingDurationMs,
+  createAcpParseState,
+  extractAcpPromptUsage,
+  parseAcpSessionUpdate,
+  pickAcpPermissionOption,
+  startAcpTurn,
+  stripAnsi,
+  summarizeToolInput,
+  summarizeToolOutput,
+  truncateRawPayload,
+} from './acp-client.js';
+import {
   AGY_EFFORT_SUFFIX_RE,
   buildCleanChildEnv,
   buildEffortOptions,
@@ -24,6 +37,19 @@ import {
   scanSingleHarness,
   type HarnessScanOptions,
 } from './discovery.js';
+
+export {
+  AcpHandshakeError,
+  computeAcpThinkingDurationMs,
+  createAcpParseState,
+  extractAcpPromptUsage,
+  parseAcpSessionUpdate,
+  pickAcpPermissionOption,
+  startAcpTurn,
+  summarizeToolInput,
+  summarizeToolOutput,
+  truncateRawPayload,
+};
 
 function composeEffectivePrompt(input: HarnessRunInput): string {
   const parts: string[] = [];
@@ -113,6 +139,79 @@ export interface StreamParseState {
   emittedCompleted: boolean;
   emittedError: boolean;
   lastErrorMessage?: string;
+  hasReasoning?: boolean;
+  turnStartedAtMs?: number;
+  thinkingStartMs?: number;
+  thinkingEndMs?: number;
+  firstNonThinkingMs?: number;
+  thinkingTokens?: number;
+  toolStartTimes?: Map<string, { toolName: string; startedAtMs: number }>;
+}
+
+function recordToolStart(
+  state: StreamParseState,
+  toolCallId: string,
+  toolName: string,
+  nowMs = Date.now(),
+): void {
+  if (!state.toolStartTimes) {
+    state.toolStartTimes = new Map();
+  }
+  if (!state.toolStartTimes.has(toolCallId)) {
+    state.toolStartTimes.set(toolCallId, { toolName, startedAtMs: nowMs });
+  }
+  if (state.firstNonThinkingMs === undefined) {
+    state.firstNonThinkingMs = nowMs;
+  }
+  if (state.thinkingStartMs !== undefined && state.thinkingEndMs === undefined) {
+    state.thinkingEndMs = nowMs;
+  }
+}
+
+function consumeToolEndMeta(
+  state: StreamParseState,
+  toolCallId: string,
+  explicitDurationMs?: number | null,
+  nowMs = Date.now(),
+): { toolName?: string; durationMs?: number } {
+  const tracked = state.toolStartTimes?.get(toolCallId);
+  if (tracked) {
+    state.toolStartTimes?.delete(toolCallId);
+  }
+  const durationMs =
+    typeof explicitDurationMs === 'number' && Number.isFinite(explicitDurationMs)
+      ? Math.max(0, Math.round(explicitDurationMs))
+      : tracked
+        ? Math.max(0, nowMs - tracked.startedAtMs)
+        : undefined;
+  return {
+    ...(tracked?.toolName ? { toolName: tracked.toolName } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
+function noteReasoningChunk(state: StreamParseState, nowMs = Date.now()): void {
+  if (state.thinkingStartMs === undefined) {
+    state.thinkingStartMs = nowMs;
+  }
+  state.thinkingEndMs = nowMs;
+  state.hasReasoning = true;
+}
+
+function computeStreamThinkingDurationMs(
+  state: StreamParseState,
+  nowMs = Date.now(),
+): number | undefined {
+  if (state.thinkingStartMs !== undefined) {
+    const endMs = state.thinkingEndMs ?? state.firstNonThinkingMs ?? nowMs;
+    return Math.max(1, endMs - state.thinkingStartMs);
+  }
+  if (typeof state.thinkingTokens === 'number' && state.thinkingTokens > 0) {
+    const startMs = state.turnStartedAtMs ?? nowMs;
+    const endMs = state.firstNonThinkingMs ?? nowMs;
+    return Math.max(1, endMs - startMs);
+  }
+  return undefined;
 }
 
 class CliHarnessAdapter implements HarnessAdapter {
@@ -231,6 +330,8 @@ class CliHarnessAdapter implements HarnessAdapter {
       accumulatedText: '',
       emittedCompleted: false,
       emittedError: false,
+      turnStartedAtMs: Date.now(),
+      toolStartTimes: new Map(),
     };
     const stderrChunks: string[] = [];
 
@@ -295,12 +396,17 @@ class CliHarnessAdapter implements HarnessAdapter {
         push({ type: 'error', message: cleanErr, code: String(code ?? 'unknown') });
       } else if (!state.emittedCompleted && !state.emittedError) {
         state.emittedCompleted = true;
+        const thinkingDurationMs = computeStreamThinkingDurationMs(state);
         push({
           type: 'turn_completed',
           finalText: state.accumulatedText,
           ...(state.externalSessionId
             ? { externalSessionId: state.externalSessionId }
             : {}),
+          ...(state.thinkingTokens !== undefined
+            ? { thinkingTokens: state.thinkingTokens }
+            : {}),
+          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         });
       }
       finish();
@@ -397,23 +503,36 @@ function parseStreamJsonCommon(
       const b = asRecord(block);
       if (!b) continue;
       if (b['type'] === 'text' && typeof b['text'] === 'string' && b['text']) {
+        if (state.firstNonThinkingMs === undefined) state.firstNonThinkingMs = Date.now();
         out.push({ type: 'text_delta', text: b['text'] });
-      } else if (
-        (b['type'] === 'thinking' || b['type'] === 'reasoning') &&
-        typeof b['thinking'] === 'string'
-      ) {
-        out.push({ type: 'reasoning_delta', text: b['thinking'] });
+      } else if (b['type'] === 'thinking' || b['type'] === 'reasoning') {
+        const thought = asString(b['thinking']) ?? asString(b['text']);
+        if (thought) {
+          noteReasoningChunk(state);
+          out.push({ type: 'reasoning_delta', text: thought });
+        }
       } else if (b['type'] === 'tool_use') {
+        const toolCallId = asString(b['id']) ?? 'tool';
+        const toolName = asString(b['name']) ?? 'tool';
+        const rawInput = b['input'];
+        const inputSummary = summarizeToolInput(toolName, rawInput);
+        recordToolStart(state, toolCallId, toolName);
         out.push({
           type: 'tool_start',
-          toolCallId: asString(b['id']) ?? 'tool',
-          toolName: asString(b['name']) ?? 'tool',
-          input: b['input'],
+          toolCallId,
+          toolName,
+          ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+          ...(inputSummary ? { inputSummary } : {}),
         });
       }
     }
     const usage = extractUsage(msg?.['usage'] ?? obj['usage']);
-    if (usage) out.push(usage);
+    if (usage) {
+      if (usage.type === 'usage' && usage.thinkingTokens !== undefined) {
+        state.thinkingTokens = (state.thinkingTokens ?? 0) + usage.thinkingTokens;
+      }
+      out.push(usage);
+    }
     return out;
   }
 
@@ -423,11 +542,36 @@ function parseStreamJsonCommon(
     for (const block of content) {
       const b = asRecord(block);
       if (!b || b['type'] !== 'tool_result') continue;
+      const toolCallId = asString(b['tool_use_id']) ?? asString(b['id']) ?? 'tool';
+      const rawOutput = b['content'];
+      const outputSummary = summarizeToolOutput(rawOutput);
+      const endMeta = consumeToolEndMeta(state, toolCallId, asNumber(b['duration_ms']));
       out.push({
         type: 'tool_end',
-        toolCallId: asString(b['tool_use_id']) ?? asString(b['id']) ?? 'tool',
+        toolCallId,
+        ...endMeta,
         ok: b['is_error'] !== true,
-        output: b['content'],
+        ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+        ...(outputSummary ? { outputSummary } : {}),
+      });
+    }
+    return out;
+  }
+
+  if (type === 'content_block_start') {
+    const cb = asRecord(obj['content_block']);
+    if (cb?.['type'] === 'tool_use') {
+      const toolCallId = asString(cb['id']) ?? 'tool';
+      const toolName = asString(cb['name']) ?? 'tool';
+      const rawInput = cb['input'];
+      const inputSummary = summarizeToolInput(toolName, rawInput);
+      recordToolStart(state, toolCallId, toolName);
+      out.push({
+        type: 'tool_start',
+        toolCallId,
+        toolName,
+        ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+        ...(inputSummary ? { inputSummary } : {}),
       });
     }
     return out;
@@ -436,11 +580,13 @@ function parseStreamJsonCommon(
   if (type === 'content_block_delta') {
     const delta = asRecord(obj['delta']);
     if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
+      if (state.firstNonThinkingMs === undefined) state.firstNonThinkingMs = Date.now();
       out.push({ type: 'text_delta', text: delta['text'] });
     } else if (
       delta?.['type'] === 'thinking_delta' &&
       typeof delta['thinking'] === 'string'
     ) {
+      noteReasoningChunk(state);
       out.push({ type: 'reasoning_delta', text: delta['thinking'] });
     }
     return out;
@@ -448,7 +594,12 @@ function parseStreamJsonCommon(
 
   if (type === 'result') {
     const usage = extractUsage(obj['usage']);
-    if (usage) out.push(usage);
+    if (usage) {
+      if (usage.type === 'usage' && usage.thinkingTokens !== undefined) {
+        state.thinkingTokens = (state.thinkingTokens ?? 0) + usage.thinkingTokens;
+      }
+      out.push(usage);
+    }
     if (obj['is_error'] === true || asString(obj['subtype']) === 'error') {
       const errMsg =
         asString(obj['result']) ??
@@ -462,12 +613,17 @@ function parseStreamJsonCommon(
     if (resultText && !state.accumulatedText) {
       out.push({ type: 'text_delta', text: resultText });
     }
+    const thinkingDurationMs = computeStreamThinkingDurationMs(state);
     out.push({
       type: 'turn_completed',
       finalText: resultText ?? state.accumulatedText,
       ...(state.externalSessionId
         ? { externalSessionId: state.externalSessionId }
         : {}),
+      ...(state.thinkingTokens !== undefined
+        ? { thinkingTokens: state.thinkingTokens }
+        : {}),
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
     });
     return out;
   }
@@ -517,11 +673,43 @@ export function parseCodexJsonLine(
     const item = asRecord(obj['item']);
     const itemType = asString(item?.['type']);
     if (itemType === 'command_execution') {
+      const toolCallId = asString(item?.['id']) ?? 'cmd';
+      const rawInput = item?.['command'];
+      const inputSummary = summarizeToolInput('command_execution', rawInput);
+      recordToolStart(state, toolCallId, 'command_execution');
       out.push({
         type: 'tool_start',
-        toolCallId: asString(item?.['id']) ?? 'cmd',
+        toolCallId,
         toolName: 'command_execution',
-        input: item?.['command'],
+        ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+        ...(inputSummary ? { inputSummary } : {}),
+      });
+    } else if (itemType === 'mcp_tool_call') {
+      const toolCallId = asString(item?.['id']) ?? 'mcp_tool';
+      const server = asString(item?.['server']);
+      const tool = asString(item?.['tool']) ?? asString(item?.['name']) ?? 'mcp_tool_call';
+      const toolName = server ? `${server}/${tool}` : tool;
+      const rawInput = item?.['arguments'] ?? item?.['input'];
+      const inputSummary = summarizeToolInput(toolName, rawInput);
+      recordToolStart(state, toolCallId, toolName);
+      out.push({
+        type: 'tool_start',
+        toolCallId,
+        toolName,
+        ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+        ...(inputSummary ? { inputSummary } : {}),
+      });
+    } else if (itemType === 'file_change') {
+      const toolCallId = asString(item?.['id']) ?? 'file_change';
+      const rawInput = item?.['changes'] ?? item?.['path'];
+      const inputSummary = summarizeToolInput('file_change', item ?? rawInput);
+      recordToolStart(state, toolCallId, 'file_change');
+      out.push({
+        type: 'tool_start',
+        toolCallId,
+        toolName: 'file_change',
+        ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+        ...(inputSummary ? { inputSummary } : {}),
       });
     }
     return out;
@@ -533,20 +721,73 @@ export function parseCodexJsonLine(
     if (itemType === 'agent_message') {
       const text = asString(item?.['text']);
       if (text) {
+        if (state.firstNonThinkingMs === undefined) state.firstNonThinkingMs = Date.now();
         out.push({ type: 'text_delta', text });
       }
     } else if (itemType === 'reasoning') {
       const text = asString(item?.['text']);
       if (text) {
-        out.push({ type: 'reasoning_delta', text });
+        const prefix = state.hasReasoning ? '\n\n' : '';
+        noteReasoningChunk(state);
+        out.push({ type: 'reasoning_delta', text: `${prefix}${text}` });
       }
     } else if (itemType === 'command_execution') {
       const id = asString(item?.['id']) ?? 'cmd';
+      const rawOutput = item?.['aggregated_output'] ?? item?.['output'];
+      const outputSummary = summarizeToolOutput(rawOutput);
+      const endMeta = consumeToolEndMeta(state, id, asNumber(item?.['duration_ms']));
       out.push({
         type: 'tool_end',
         toolCallId: id,
-        ok: item?.['exit_code'] === 0,
-        output: item?.['aggregated_output'],
+        toolName: endMeta.toolName ?? 'command_execution',
+        ok: item?.['exit_code'] === 0 && asString(item?.['status']) !== 'failed',
+        ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+        ...(outputSummary ? { outputSummary } : {}),
+        ...(endMeta.durationMs !== undefined ? { durationMs: endMeta.durationMs } : {}),
+      });
+    } else if (itemType === 'mcp_tool_call') {
+      const id = asString(item?.['id']) ?? 'mcp_tool';
+      const server = asString(item?.['server']);
+      const tool = asString(item?.['tool']) ?? asString(item?.['name']) ?? 'mcp_tool_call';
+      const fallbackName = server ? `${server}/${tool}` : tool;
+      const rawOutput = item?.['result'] ?? item?.['output'] ?? item?.['error'];
+      const outputSummary = summarizeToolOutput(rawOutput);
+      const endMeta = consumeToolEndMeta(state, id, asNumber(item?.['duration_ms']));
+      const failed = asString(item?.['status']) === 'failed' || Boolean(item?.['error']);
+      out.push({
+        type: 'tool_end',
+        toolCallId: id,
+        toolName: endMeta.toolName ?? fallbackName,
+        ok: !failed,
+        ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+        ...(outputSummary ? { outputSummary } : {}),
+        ...(endMeta.durationMs !== undefined ? { durationMs: endMeta.durationMs } : {}),
+      });
+    } else if (itemType === 'file_change') {
+      const id = asString(item?.['id']) ?? 'file_change';
+      const rawChanges = item?.['changes'] ?? item?.['path'];
+      if (!state.toolStartTimes?.has(id)) {
+        const inputSummary = summarizeToolInput('file_change', item ?? rawChanges);
+        recordToolStart(state, id, 'file_change');
+        out.push({
+          type: 'tool_start',
+          toolCallId: id,
+          toolName: 'file_change',
+          ...(rawChanges !== undefined ? { input: truncateRawPayload(rawChanges) } : {}),
+          ...(inputSummary ? { inputSummary } : {}),
+        });
+      }
+      const rawOutput = item?.['changes'] ?? item?.['status'];
+      const outputSummary = summarizeToolInput('file_change', item ?? rawOutput) ?? summarizeToolOutput(rawOutput);
+      const endMeta = consumeToolEndMeta(state, id, asNumber(item?.['duration_ms']));
+      out.push({
+        type: 'tool_end',
+        toolCallId: id,
+        toolName: endMeta.toolName ?? 'file_change',
+        ok: asString(item?.['status']) !== 'failed',
+        ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+        ...(outputSummary ? { outputSummary } : {}),
+        ...(endMeta.durationMs !== undefined ? { durationMs: endMeta.durationMs } : {}),
       });
     } else if (itemType === 'error') {
       const severity = asString(item?.['severity'])?.toLowerCase();
@@ -562,13 +803,23 @@ export function parseCodexJsonLine(
 
   if (type === 'turn.completed') {
     const usage = extractUsage(obj['usage']);
-    if (usage) out.push(usage);
+    if (usage) {
+      if (usage.type === 'usage' && usage.thinkingTokens !== undefined) {
+        state.thinkingTokens = (state.thinkingTokens ?? 0) + usage.thinkingTokens;
+      }
+      out.push(usage);
+    }
+    const thinkingDurationMs = computeStreamThinkingDurationMs(state);
     out.push({
       type: 'turn_completed',
       finalText: state.accumulatedText,
       ...(state.externalSessionId
         ? { externalSessionId: state.externalSessionId }
         : {}),
+      ...(state.thinkingTokens !== undefined
+        ? { thinkingTokens: state.thinkingTokens }
+        : {}),
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
     });
     return out;
   }
@@ -621,33 +872,79 @@ export function parseAgyJsonLine(
     const thinkingDelta =
       asString(update['thinking_delta']) ?? asString(update['reasoning_delta']);
     if (thinkingDelta) {
+      noteReasoningChunk(state);
       out.push({ type: 'reasoning_delta', text: thinkingDelta });
     }
 
     const textDelta = asString(update['text_delta']);
     if (textDelta) {
+      if (state.firstNonThinkingMs === undefined) state.firstNonThinkingMs = Date.now();
       out.push({ type: 'text_delta', text: textDelta });
     }
 
-    const toolName = asString(update['tool_name']);
+    const toolInfo = asRecord(update['tool_info']);
+    const toolName =
+      asString(update['tool_name']) ??
+      asString(toolInfo?.['name']) ??
+      asString(toolInfo?.['tool_name']) ??
+      asString(toolInfo?.['title']);
     if (toolName) {
       const toolCallId =
         asString(update['tool_call_id']) ??
+        asString(toolInfo?.['call_id']) ??
+        asString(toolInfo?.['id']) ??
         `step_${String(update['step_index'] ?? '0')}`;
-      const stepState = asString(update['state'])?.toUpperCase();
-      if (stepState === 'DONE' || stepState === 'ERROR') {
+      const stepState = (
+        asString(update['state']) ?? asString(toolInfo?.['status'])
+      )?.toUpperCase();
+      const rawInput =
+        toolInfo?.['parameters'] ??
+        toolInfo?.['input'] ??
+        update['tool_input'] ??
+        update['input'];
+      const rawOutput =
+        toolInfo?.['output'] ??
+        toolInfo?.['result'] ??
+        update['tool_output'] ??
+        update['output'];
+
+      if (stepState === 'DONE' || stepState === 'COMPLETED' || stepState === 'ERROR' || stepState === 'FAILED') {
+        if (!state.toolStartTimes?.has(toolCallId) && rawInput !== undefined) {
+          const inputSummary = summarizeToolInput(toolName, rawInput, asString(toolInfo?.['title']));
+          recordToolStart(state, toolCallId, toolName);
+          out.push({
+            type: 'tool_start',
+            toolCallId,
+            toolName,
+            input: truncateRawPayload(rawInput),
+            ...(inputSummary ? { inputSummary } : {}),
+          });
+        }
+        const ok = stepState === 'DONE' || stepState === 'COMPLETED';
+        const outputSummary = summarizeToolOutput(rawOutput);
+        const endMeta = consumeToolEndMeta(
+          state,
+          toolCallId,
+          asNumber(toolInfo?.['duration_ms']) ?? asNumber(update['duration_ms']),
+        );
         out.push({
           type: 'tool_end',
           toolCallId,
-          ok: stepState === 'DONE',
-          output: update['tool_output'] ?? update['output'],
+          toolName: endMeta.toolName ?? toolName,
+          ok,
+          ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+          ...(outputSummary ? { outputSummary } : {}),
+          ...(endMeta.durationMs !== undefined ? { durationMs: endMeta.durationMs } : {}),
         });
       } else {
+        const inputSummary = summarizeToolInput(toolName, rawInput, asString(toolInfo?.['title']));
+        recordToolStart(state, toolCallId, toolName);
         out.push({
           type: 'tool_start',
           toolCallId,
           toolName,
-          input: update['tool_input'] ?? update['input'],
+          ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+          ...(inputSummary ? { inputSummary } : {}),
         });
       }
     }
@@ -665,7 +962,12 @@ export function parseAgyJsonLine(
     }
 
     const usage = extractUsage(res['usage']);
-    if (usage) out.push(usage);
+    if (usage) {
+      if (usage.type === 'usage' && usage.thinkingTokens !== undefined) {
+        state.thinkingTokens = (state.thinkingTokens ?? 0) + usage.thinkingTokens;
+      }
+      out.push(usage);
+    }
 
     const status = asString(res['status']);
     if (status && status.toUpperCase() !== 'SUCCESS') {
@@ -684,12 +986,17 @@ export function parseAgyJsonLine(
       out.push({ type: 'text_delta', text: responseText });
     }
 
+    const thinkingDurationMs = computeStreamThinkingDurationMs(state);
     out.push({
       type: 'turn_completed',
       finalText: responseText ?? state.accumulatedText,
       ...(state.externalSessionId
         ? { externalSessionId: state.externalSessionId }
         : {}),
+      ...(state.thinkingTokens !== undefined
+        ? { thinkingTokens: state.thinkingTokens }
+        : {}),
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
     });
     return out;
   }
@@ -744,6 +1051,7 @@ export function parseDshJsonLine(
   if (type === 'text') {
     const text = asString(obj['text']) ?? asString(obj['delta']);
     if (text) {
+      if (state.firstNonThinkingMs === undefined) state.firstNonThinkingMs = Date.now();
       out.push({ type: 'text_delta', text });
     }
     return out;
@@ -753,27 +1061,61 @@ export function parseDshJsonLine(
     const text =
       asString(obj['text']) ?? asString(obj['thinking']) ?? asString(obj['delta']);
     if (text) {
-      out.push({ type: 'reasoning_delta', text });
+      const prefix = state.hasReasoning ? '\n\n' : '';
+      noteReasoningChunk(state);
+      out.push({ type: 'reasoning_delta', text: `${prefix}${text}` });
     }
     return out;
   }
 
   if (type === 'tool_call' || type === 'tool_start' || type === 'tool_use') {
+    const toolCallId =
+      asString(obj['callId']) ??
+      asString(obj['toolCallId']) ??
+      asString(obj['id']) ??
+      'tool';
+    const toolName =
+      asString(obj['tool']) ??
+      asString(obj['toolName']) ??
+      asString(obj['name']) ??
+      'tool';
+    const rawInput = obj['input'] ?? obj['arguments'] ?? obj['parameters'];
+    const inputSummary = summarizeToolInput(toolName, rawInput);
+    recordToolStart(state, toolCallId, toolName);
     out.push({
       type: 'tool_start',
-      toolCallId: asString(obj['toolCallId']) ?? asString(obj['id']) ?? 'tool',
-      toolName: asString(obj['toolName']) ?? asString(obj['name']) ?? 'tool',
-      input: obj['input'] ?? obj['arguments'],
+      toolCallId,
+      toolName,
+      ...(rawInput !== undefined ? { input: truncateRawPayload(rawInput) } : {}),
+      ...(inputSummary ? { inputSummary } : {}),
     });
     return out;
   }
 
   if (type === 'tool_result' || type === 'tool_end') {
+    const toolCallId =
+      asString(obj['callId']) ??
+      asString(obj['toolCallId']) ??
+      asString(obj['id']) ??
+      'tool';
+    const status = asString(obj['status'])?.toLowerCase();
+    const ok = status
+      ? status === 'completed' || status === 'success' || status === 'ok'
+      : obj['ok'] !== false && obj['isError'] !== true && obj['is_error'] !== true;
+    const rawOutput = obj['result'] ?? obj['output'] ?? obj['error'];
+    const outputSummary = summarizeToolOutput(rawOutput);
+    const endMeta = consumeToolEndMeta(
+      state,
+      toolCallId,
+      asNumber(obj['durationMs']) ?? asNumber(obj['duration_ms']),
+    );
     out.push({
       type: 'tool_end',
-      toolCallId: asString(obj['toolCallId']) ?? asString(obj['id']) ?? 'tool',
-      ok: obj['ok'] !== false && obj['isError'] !== true && obj['is_error'] !== true,
-      output: obj['output'] ?? obj['result'],
+      toolCallId,
+      ...endMeta,
+      ok,
+      ...(rawOutput !== undefined ? { output: truncateRawPayload(rawOutput) } : {}),
+      ...(outputSummary ? { outputSummary } : {}),
     });
     return out;
   }
@@ -800,12 +1142,17 @@ export function parseDshJsonLine(
     if (finalText && !state.accumulatedText) {
       out.push({ type: 'text_delta', text: finalText });
     }
+    const thinkingDurationMs = computeStreamThinkingDurationMs(state);
     out.push({
       type: 'turn_completed',
       finalText: finalText ?? state.accumulatedText,
       ...(state.externalSessionId
         ? { externalSessionId: state.externalSessionId }
         : {}),
+      ...(state.thinkingTokens !== undefined
+        ? { thinkingTokens: state.thinkingTokens }
+        : {}),
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
     });
     return out;
   }
@@ -840,7 +1187,15 @@ function extractUsage(raw: unknown): HarnessStreamEvent | null {
     asNumber(u['completion_tokens']) ??
     asNumber(u['outputTokens']) ??
     asNumber(u['completionTokens']);
-  if (inputTokens === null && outputTokens === null) return null;
+  const thinkingTokens =
+    asNumber(u['thinking_tokens']) ??
+    asNumber(u['thought_tokens']) ??
+    asNumber(u['thinkingTokens']) ??
+    asNumber(u['thoughtTokens']) ??
+    undefined;
+  if (inputTokens === null && outputTokens === null && thinkingTokens === undefined) {
+    return null;
+  }
   return {
     type: 'usage',
     inputTokens: inputTokens ?? 0,
@@ -849,6 +1204,7 @@ function extractUsage(raw: unknown): HarnessStreamEvent | null {
       asNumber(u['cache_read_input_tokens']) ??
       asNumber(u['cache_read_tokens']) ??
       asNumber(u['cached_input_tokens']) ??
+      asNumber(u['cachedReadTokens']) ??
       asNumber(u['cacheReadTokens']) ??
       asNumber(u['cacheReadInputTokens']) ??
       0,
@@ -856,8 +1212,10 @@ function extractUsage(raw: unknown): HarnessStreamEvent | null {
       asNumber(u['cache_creation_input_tokens']) ??
       asNumber(u['cache_write_input_tokens']) ??
       asNumber(u['cache_write_tokens']) ??
+      asNumber(u['cachedWriteTokens']) ??
       asNumber(u['cacheWriteTokens']) ??
       0,
+    ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
     estimatedCostUsd:
       asNumber(u['total_cost_usd']) ?? asNumber(u['totalCostUsd']) ?? 0,
   };
@@ -1156,14 +1514,89 @@ export function buildDshArgs(
   return args;
 }
 
+class AgyHarnessAdapter implements HarnessAdapter {
+  readonly id: HarnessId = 'agy';
+  readonly displayName = 'Antigravity';
+  private readonly streamJsonFallback: CliHarnessAdapter;
+
+  constructor(private readonly scanOptions?: HarnessScanOptions) {
+    this.streamJsonFallback = new CliHarnessAdapter({
+      id: 'agy',
+      displayName: 'Antigravity',
+      scanOptions,
+      buildArgs: (input, prompt, desc) => buildAgyArgs(input, prompt, desc.models),
+      parseJsonLine: parseAgyJsonLine,
+    });
+  }
+
+  async probe(): Promise<HarnessDescriptor> {
+    return this.streamJsonFallback.probe();
+  }
+
+  async listModels(): Promise<HarnessModelDescriptor[]> {
+    return this.streamJsonFallback.listModels();
+  }
+
+  supportsNativeResume(externalSessionId: string): boolean {
+    return this.streamJsonFallback.supportsNativeResume(externalSessionId);
+  }
+
+  buildHandoffPrompt(context: CrossEngineHandoffContext): string {
+    return this.streamJsonFallback.buildHandoffPrompt(context);
+  }
+
+  async run(input: HarnessRunInput): Promise<HarnessRunHandle> {
+    const protocolOverride = (
+      this.scanOptions?.env?.['TINA_AGY_PROTOCOL'] ??
+      process.env['TINA_AGY_PROTOCOL'] ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+
+    if (protocolOverride === 'stream-json') {
+      return this.streamJsonFallback.run(input);
+    }
+
+    const desc = await this.probe();
+    if (!desc.available || !desc.binaryPath) {
+      throw new TinaError(
+        'HARNESS_UNAVAILABLE',
+        'Harness "agy" is not installed or not executable on this machine',
+      );
+    }
+
+    const effectivePrompt = composeEffectivePrompt(input);
+    const resolved = resolveAgyInvocationModel(
+      input.modelId,
+      input.thinkingLevel,
+      desc.models,
+    );
+
+    try {
+      return await startAcpTurn({
+        binaryPath: desc.binaryPath,
+        args: ['acp', '--dangerously-skip-permissions'],
+        cwd: input.cwd,
+        env: buildCleanChildEnv(this.scanOptions?.env),
+        prompt: effectivePrompt,
+        modelId: resolved.modelId,
+        effort: resolved.effort,
+        externalSessionId: input.externalSessionId,
+        signal: input.signal,
+        terminateProcess: terminateChildProcessTree,
+      });
+    } catch (err) {
+      if (err instanceof AcpHandshakeError) {
+        return this.streamJsonFallback.run(input);
+      }
+      throw err;
+    }
+  }
+}
+
 export function createAgyAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
-  return new CliHarnessAdapter({
-    id: 'agy',
-    displayName: 'Antigravity',
-    scanOptions,
-    buildArgs: (input, prompt, desc) => buildAgyArgs(input, prompt, desc.models),
-    parseJsonLine: parseAgyJsonLine,
-  });
+  return new AgyHarnessAdapter(scanOptions);
 }
 
 export function createCodexAdapter(scanOptions?: HarnessScanOptions): HarnessAdapter {
@@ -1523,9 +1956,4 @@ function asString(value: unknown): string | null {
 
 function asNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function stripAnsi(input: string): string {
-  // eslint-disable-next-line no-control-regex
-  return input.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '').trim();
 }

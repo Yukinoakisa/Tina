@@ -72,6 +72,7 @@ export type HarnessStreamEvent =
       toolCallId: string;
       toolName: string;
       input?: unknown;
+      inputSummary?: string;
     }
   | {
       type: 'tool_output';
@@ -81,8 +82,11 @@ export type HarnessStreamEvent =
   | {
       type: 'tool_end';
       toolCallId: string;
+      toolName?: string;
       ok: boolean;
       output?: unknown;
+      outputSummary?: string;
+      durationMs?: number;
     }
   | {
       type: 'usage';
@@ -90,12 +94,15 @@ export type HarnessStreamEvent =
       outputTokens: number;
       cacheReadTokens?: number;
       cacheWriteTokens?: number;
+      thinkingTokens?: number;
       estimatedCostUsd?: number;
     }
   | {
       type: 'turn_completed';
       finalText?: string;
       externalSessionId?: string;
+      thinkingTokens?: number;
+      thinkingDurationMs?: number;
     }
   | {
       type: 'error';

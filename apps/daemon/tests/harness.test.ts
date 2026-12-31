@@ -16,13 +16,16 @@ import {
   buildCodexArgs,
   buildDshArgs,
   buildDshPatchYaml,
+  createAcpParseState,
   createAgyAdapter,
   createDshAdapter,
   MockHarnessAdapter,
+  parseAcpSessionUpdate,
   parseAgyJsonLine,
   parseClaudeJsonLine,
   parseCodexJsonLine,
   parseDshJsonLine,
+  pickAcpPermissionOption,
   resolveAgyInvocationModel,
   resolveDshModelSelection,
   shouldPassAgyEffort,
@@ -929,6 +932,606 @@ describe('Harness discovery, hot model switch, and cross-engine handoff', () => 
       const prompt = buildTinaSystemPrompt({ bot: updated });
       expect(prompt).toContain('## Custom Persona & Instructions');
       expect(prompt).toContain('Summarize code changes in concise bullet points.');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('parses ACP notifications, auto-approves permissions, streams real-time events, and cancels cleanly on abort', async () => {
+    // 1. Pure ACP update & permission selection unit checks
+    expect(
+      pickAcpPermissionOption({
+        options: [
+          { optionId: 'reject', kind: 'reject_once', name: 'Reject' },
+          { optionId: 'allow_once_opt', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'allow_always_opt', kind: 'allow_always', name: 'Allow always' },
+        ],
+      }),
+    ).toBe('allow_always_opt');
+
+    const acpState = createAcpParseState(1000);
+    expect(
+      parseAcpSessionUpdate(
+        {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'Inspecting project files...' },
+        },
+        acpState,
+        1100,
+      ),
+    ).toEqual([{ type: 'reasoning_delta', text: 'Inspecting project files...' }]);
+
+    expect(
+      parseAcpSessionUpdate(
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_1',
+          name: 'run_command',
+          title: 'ls -la',
+          status: 'in_progress',
+          rawInput: { CommandLine: 'ls -la' },
+        },
+        acpState,
+        1200,
+      ),
+    ).toEqual([
+      {
+        type: 'tool_start',
+        toolCallId: 'call_1',
+        toolName: 'run_command',
+        input: { CommandLine: 'ls -la' },
+        inputSummary: 'ls -la',
+      },
+    ]);
+
+    expect(
+      parseAcpSessionUpdate(
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_1',
+          name: 'run_command',
+          status: 'completed',
+          rawOutput: { output: 'README.md\npackage.json' },
+        },
+        acpState,
+        1450,
+      ),
+    ).toEqual([
+      {
+        type: 'tool_end',
+        toolCallId: 'call_1',
+        toolName: 'run_command',
+        ok: true,
+        output: { output: 'README.md\npackage.json' },
+        outputSummary: 'README.md\npackage.json',
+        durationMs: 250,
+      },
+    ]);
+
+    expect(
+      parseAcpSessionUpdate(
+        {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Found 2 files.' },
+        },
+        acpState,
+        1500,
+      ),
+    ).toEqual([{ type: 'text_delta', text: 'Found 2 files.' }]);
+
+    // 2. End-to-end fake ACP stdio server via createAgyAdapter (initialize, set_model, permission auto-approve, streaming, resume, abort)
+    const dir = await makeTempDir();
+    const binDir = path.join(dir, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    const rpcLogPath = path.join(dir, 'acp-rpc.log');
+    const fakeAcpServerScript = path.join(dir, 'fake-acp-server.mjs');
+
+    await fs.writeFile(
+      fakeAcpServerScript,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = ${JSON.stringify(rpcLogPath)};
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activePromptId = null;
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  fs.appendFileSync(logPath, trimmed + '\\n');
+  const msg = JSON.parse(trimmed);
+
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Mock ACP', version: '1.0.0' } } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_sess_1', models: { currentModelId: 'alpha-model-medium' } } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId, models: { currentModelId: 'alpha-model-high' } } });
+    return;
+  }
+  if (msg.method === 'session/set_model') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/cancel') {
+    if (activePromptId !== null) {
+      send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'cancelled' } });
+      activePromptId = null;
+    }
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const text = msg.params?.prompt?.[0]?.text ?? '';
+    if (text.includes('HOLD_FOR_CANCEL')) {
+      activePromptId = msg.id;
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Waiting...' } } } });
+      return;
+    }
+    activePromptId = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Need to list files.' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'ls -la' } } } });
+    send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, options: [{ optionId: 'deny', kind: 'reject_once' }, { optionId: 'grant_once', kind: 'allow_once' }] } });
+    return;
+  }
+  // Handle permission response from client
+  if (msg.id === 9001 && msg.result?.outcome?.optionId === 'grant_once') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp_sess_1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'c1', name: 'run_command', status: 'completed', rawOutput: { output: 'alpha.txt' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp_sess_1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done: alpha.txt' } } } });
+    send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 50, thoughtTokens: 88 } } });
+    activePromptId = null;
+  }
+});
+`,
+      'utf8',
+    );
+
+    await fs.writeFile(
+      path.join(binDir, 'agy'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then echo "2.1.0-acp"; exit 0; fi',
+        'if [ "$1" = "models" ]; then printf "alpha-model-high\\tAlpha Model (High)\\n"; exit 0; fi',
+        `if [ "$1" = "acp" ]; then exec "${process.execPath}" "${fakeAcpServerScript}"; fi`,
+        'exit 1',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const agyAdapter = createAgyAdapter({ searchPaths: [binDir] });
+    const handle = await agyAdapter.run({
+      sessionId: 'sess_acp_1',
+      turnId: 'turn_acp_1',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      prompt: 'List directory',
+      modelId: 'alpha-model',
+      thinkingLevel: 'high',
+      cwd: dir,
+      signal: new AbortController().signal,
+    });
+
+    const events = [];
+    for await (const ev of handle.events) events.push(ev);
+
+    expect(events.some((e) => e.type === 'turn_started' && e.externalSessionId === 'acp_sess_1')).toBe(true);
+    expect(events.some((e) => e.type === 'reasoning_delta' && e.text === 'Need to list files.')).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'tool_start' &&
+          e.toolCallId === 'c1' &&
+          e.toolName === 'run_command' &&
+          e.inputSummary === 'ls -la',
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'tool_end' &&
+          e.toolCallId === 'c1' &&
+          e.ok === true &&
+          e.outputSummary === 'alpha.txt',
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.type === 'text_delta' && e.text === 'Done: alpha.txt')).toBe(true);
+    expect(
+      events.some(
+        (e) => e.type === 'turn_completed' && e.thinkingTokens === 88 && typeof e.thinkingDurationMs === 'number',
+      ),
+    ).toBe(true);
+
+    const loggedLines = (await fs.readFile(rpcLogPath, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    expect(loggedLines.some((m) => m.method === 'session/set_model' && m.params?.modelId === 'alpha-model-high')).toBe(true);
+    expect(loggedLines.some((m) => m.id === 9001 && m.result?.outcome?.optionId === 'grant_once')).toBe(true);
+
+    // Abort test: sends session/cancel and terminates cleanly
+    const abortCtrl = new AbortController();
+    const abortHandle = await agyAdapter.run({
+      sessionId: 'sess_acp_1',
+      turnId: 'turn_acp_2',
+      botId: TINA_SYSTEM_BOT_ID,
+      itemId: null,
+      prompt: 'HOLD_FOR_CANCEL',
+      modelId: 'alpha-model',
+      thinkingLevel: 'high',
+      externalSessionId: 'acp_sess_1',
+      cwd: dir,
+      signal: abortCtrl.signal,
+    });
+    const abortEvents = [];
+    for await (const ev of abortHandle.events) {
+      abortEvents.push(ev);
+      if (ev.type === 'reasoning_delta') {
+        await abortHandle.abort('user_stop');
+      }
+    }
+    expect(abortEvents.some((e) => e.type === 'aborted')).toBe(true);
+    const updatedLog = (await fs.readFile(rpcLogPath, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    expect(updatedLog.some((m) => m.method === 'session/resume' && m.params?.sessionId === 'acp_sess_1')).toBe(true);
+    expect(updatedLog.some((m) => m.method === 'session/cancel' && m.params?.sessionId === 'acp_sess_1')).toBe(true);
+  });
+
+  it('parses agy stream-json tool_info/thinking_tokens, dsh callId/tool, codex & claude tools, and persists full metadata to JSONL', async () => {
+    // 1. agy stream-json fallback: tool_info.parameters / output + usage.thinking_tokens
+    const agyFallbackState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+      turnStartedAtMs: Date.now() - 1200,
+    };
+    const agyStart = parseAgyJsonLine(
+      {
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          tool_name: 'read_file',
+          tool_call_id: 'tc_agy_1',
+          state: 'RUNNING',
+          tool_info: {
+            parameters: { Path: '/workspace/app.ts' },
+          },
+        },
+      },
+      agyFallbackState,
+    );
+    expect(agyStart[0]).toMatchObject({
+      type: 'tool_start',
+      toolCallId: 'tc_agy_1',
+      toolName: 'read_file',
+      inputSummary: '/workspace/app.ts',
+    });
+
+    const agyEnd = parseAgyJsonLine(
+      {
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          tool_name: 'read_file',
+          tool_call_id: 'tc_agy_1',
+          state: 'DONE',
+          tool_info: {
+            output: 'export const ready = true;',
+            duration_ms: 85,
+          },
+        },
+      },
+      agyFallbackState,
+    );
+    expect(agyEnd[0]).toMatchObject({
+      type: 'tool_end',
+      toolCallId: 'tc_agy_1',
+      ok: true,
+      outputSummary: 'export const ready = true;',
+      durationMs: 85,
+    });
+
+    const agyRes = parseAgyJsonLine(
+      {
+        event: 'result',
+        result: {
+          conversation_id: 'conv_fallback',
+          status: 'SUCCESS',
+          response: 'All set.',
+          usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 445 },
+        },
+      },
+      agyFallbackState,
+    );
+    expect(agyRes.some((e) => e.type === 'usage' && e.thinkingTokens === 445)).toBe(true);
+    const completedEv = agyRes.find((e) => e.type === 'turn_completed');
+    expect(completedEv && completedEv.type === 'turn_completed' && completedEv.thinkingTokens).toBe(445);
+    expect(completedEv && completedEv.type === 'turn_completed' && typeof completedEv.thinkingDurationMs).toBe('number');
+
+    // 2. dsh real-time thinking + callId/tool/status
+    const dshState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(parseDshJsonLine({ type: 'thinking', text: 'Step 1 thought' }, dshState)).toEqual([
+      { type: 'reasoning_delta', text: 'Step 1 thought' },
+    ]);
+    const dshToolStart = parseDshJsonLine(
+      {
+        type: 'tool_call',
+        callId: 'call_dsh_1',
+        tool: 'bash',
+        input: { command: 'ls -la', description: 'List files' },
+      },
+      dshState,
+    );
+    expect(dshToolStart[0]).toMatchObject({
+      type: 'tool_start',
+      toolCallId: 'call_dsh_1',
+      toolName: 'bash',
+      inputSummary: 'ls -la',
+    });
+    const dshToolEnd = parseDshJsonLine(
+      {
+        type: 'tool_result',
+        callId: 'call_dsh_1',
+        status: 'completed',
+        result: 'a.txt\nb.md',
+        durationMs: 42,
+      },
+      dshState,
+    );
+    expect(dshToolEnd[0]).toMatchObject({
+      type: 'tool_end',
+      toolCallId: 'call_dsh_1',
+      toolName: 'bash',
+      ok: true,
+      outputSummary: 'a.txt\nb.md',
+      durationMs: 42,
+    });
+    expect(parseDshJsonLine({ type: 'thinking', text: 'Step 2 thought' }, dshState)).toEqual([
+      { type: 'reasoning_delta', text: '\n\nStep 2 thought' },
+    ]);
+
+    // 3. codex mcp_tool_call & file_change + claude thinking/tool_use/tool_result
+    const codexState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    expect(
+      parseCodexJsonLine(
+        {
+          type: 'item.started',
+          item: {
+            id: 'mcp_1',
+            type: 'mcp_tool_call',
+            server: 'docs',
+            tool: 'search',
+            arguments: { query: 'ACP' },
+          },
+        },
+        codexState,
+      )[0],
+    ).toMatchObject({
+      type: 'tool_start',
+      toolCallId: 'mcp_1',
+      toolName: 'docs/search',
+      inputSummary: 'ACP',
+    });
+    expect(
+      parseCodexJsonLine(
+        {
+          type: 'item.completed',
+          item: {
+            id: 'mcp_1',
+            type: 'mcp_tool_call',
+            server: 'docs',
+            tool: 'search',
+            status: 'completed',
+            result: { text: 'ACP spec matched' },
+            duration_ms: 95,
+          },
+        },
+        codexState,
+      )[0],
+    ).toMatchObject({
+      type: 'tool_end',
+      toolCallId: 'mcp_1',
+      ok: true,
+      outputSummary: 'ACP spec matched',
+      durationMs: 95,
+    });
+    const codexFileChange = parseCodexJsonLine(
+      {
+        type: 'item.completed',
+        item: {
+          id: 'fc_1',
+          type: 'file_change',
+          status: 'completed',
+          changes: [{ path: 'src/index.ts' }],
+        },
+      },
+      codexState,
+    );
+    expect(codexFileChange.some((e) => e.type === 'tool_start' && e.inputSummary === 'src/index.ts')).toBe(true);
+    expect(codexFileChange.some((e) => e.type === 'tool_end' && e.ok === true)).toBe(true);
+
+    const claudeState: StreamParseState = {
+      accumulatedText: '',
+      emittedCompleted: false,
+      emittedError: false,
+    };
+    const claudeAsst = parseClaudeJsonLine(
+      {
+        type: 'assistant',
+        message: {
+          content: [
+            { type: 'thinking', thinking: 'Checking directory...' },
+            { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'README.md' } },
+          ],
+        },
+      },
+      claudeState,
+    );
+    expect(claudeAsst[0]).toEqual({ type: 'reasoning_delta', text: 'Checking directory...' });
+    expect(claudeAsst[1]).toMatchObject({
+      type: 'tool_start',
+      toolCallId: 'tu_1',
+      toolName: 'Read',
+      inputSummary: 'README.md',
+    });
+    const claudeRes = parseClaudeJsonLine(
+      {
+        type: 'user',
+        message: {
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_1', content: '# Tina', is_error: false },
+          ],
+        },
+      },
+      claudeState,
+    );
+    expect(claudeRes[0]).toMatchObject({
+      type: 'tool_end',
+      toolCallId: 'tu_1',
+      toolName: 'Read',
+      ok: true,
+      outputSummary: '# Tina',
+    });
+
+    // 4. ControlPlane real-time EventBus delivery + full JSONL persistence & reload reconstruction
+    const dir = await makeTempDir();
+    const store = new TinaStore({
+      dbPath: ':memory:',
+      dataDir: dir,
+      transcriptsDir: path.join(dir, 'transcripts'),
+    });
+    const transcripts = new TranscriptStore(path.join(dir, 'transcripts'));
+    const memory = new MemoryStore(dir);
+    const eventBus = new DaemonEventBus();
+    const streamedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    eventBus.subscribe((env) => {
+      streamedEvents.push({
+        type: env.event.type,
+        payload: env.event as unknown as Record<string, unknown>,
+      });
+    });
+
+    const richAdapter: HarnessAdapter = {
+      id: 'mock',
+      displayName: 'Rich Stream Adapter',
+      async probe() {
+        return {
+          id: 'mock',
+          name: 'Rich Stream Adapter',
+          binaryPath: '/mock/rich',
+          version: '1.0.0',
+          available: true,
+          capabilities: {
+            nativeResume: true,
+            hotModelSwitch: true,
+            streaming: true,
+            thinkingLevels: ['low', 'medium', 'high'],
+            structuredEvents: true,
+            worktreeAware: true,
+          },
+          models: [
+            {
+              id: 'mock-pro',
+              harnessId: 'mock',
+              displayName: 'Mock Pro',
+              supportsThinking: true,
+              defaultThinkingLevel: 'high',
+            },
+          ],
+          scannedAt: new Date().toISOString(),
+        };
+      },
+      async listModels() {
+        return (await this.probe()).models;
+      },
+      supportsNativeResume: () => true,
+      async run() {
+        return {
+          events: (async function* () {
+            yield { type: 'turn_started' as const, externalSessionId: 'ext_rich_1' };
+            yield { type: 'reasoning_delta' as const, text: 'Let me check files first.' };
+            yield {
+              type: 'tool_start' as const,
+              toolCallId: 'tool_rich_1',
+              toolName: 'run_command',
+              input: { CommandLine: 'ls -la' },
+              inputSummary: 'ls -la',
+            };
+            yield {
+              type: 'tool_end' as const,
+              toolCallId: 'tool_rich_1',
+              toolName: 'run_command',
+              ok: true,
+              output: { output: 'file1.ts\nfile2.ts' },
+              outputSummary: 'file1.ts\nfile2.ts',
+              durationMs: 145,
+            };
+            yield { type: 'text_delta' as const, text: 'Found 2 TypeScript files.' };
+            yield {
+              type: 'usage' as const,
+              inputTokens: 120,
+              outputTokens: 30,
+              thinkingTokens: 320,
+            };
+            yield {
+              type: 'turn_completed' as const,
+              finalText: 'Found 2 TypeScript files.',
+              externalSessionId: 'ext_rich_1',
+              thinkingTokens: 320,
+              thinkingDurationMs: 2400,
+            };
+          })(),
+          abort: async () => undefined,
+        };
+      },
+    };
+
+    const cp = new ControlPlane({
+      store,
+      transcripts,
+      memory,
+      eventBus,
+      harnesses: new Map<HarnessId, HarnessAdapter>([['mock', richAdapter]]),
+    });
+
+    try {
+      const session = await cp.createSession({ botId: TINA_SYSTEM_BOT_ID, harnessId: 'mock' });
+      await cp.sendMessage({ sessionId: session.id, prompt: 'Check files', cwd: dir });
+
+      const toolCallEv = streamedEvents.find((e) => e.type === 'session.tool_call');
+      const toolResultEv = streamedEvents.find((e) => e.type === 'session.tool_result');
+      const completed = streamedEvents.find((e) => e.type === 'session.turn_completed');
+      expect(toolCallEv?.payload['inputSummary']).toBe('ls -la');
+      expect(toolResultEv?.payload['outputSummary']).toBe('file1.ts\nfile2.ts');
+      expect(toolResultEv?.payload['durationMs']).toBe(145);
+      expect(completed?.payload['thinkingTokens']).toBe(320);
+      expect(completed?.payload['thinkingDurationMs']).toBe(2400);
+
+      // Verify full JSONL reload reconstruction
+      const reloaded = await transcripts.readActiveTurns(session.id);
+      const asst = reloaded.find((t) => t.role === 'assistant');
+      expect(asst?.reasoning).toBe('Let me check files first.');
+      expect(asst?.thinkingTokens).toBe(320);
+      expect(asst?.thinkingDurationMs).toBe(2400);
+      expect(asst?.toolCalls).toEqual([
+        expect.objectContaining({
+          toolCallId: 'tool_rich_1',
+          toolName: 'run_command',
+          status: 'completed',
+          ok: true,
+          inputSummary: 'ls -la',
+          outputSummary: 'file1.ts\nfile2.ts',
+          durationMs: 145,
+        }),
+      ]);
     } finally {
       store.close();
     }

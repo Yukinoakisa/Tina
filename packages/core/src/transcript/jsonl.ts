@@ -34,6 +34,8 @@ export interface TurnAssistantEntry extends TranscriptBaseEntry {
   turnId: string;
   content: string;
   reasoning?: string | null;
+  thinkingTokens?: number | null;
+  thinkingDurationMs?: number | null;
   harnessId: HarnessId;
   modelId: string;
   thinkingLevel: ThinkingLevel;
@@ -49,14 +51,18 @@ export interface ToolCallEntry extends TranscriptBaseEntry {
   toolCallId: string;
   toolName: string;
   inputSummary?: string;
+  rawInput?: unknown;
 }
 
 export interface ToolResultEntry extends TranscriptBaseEntry {
   type: 'tool_result';
   turnId: string;
   toolCallId: string;
+  toolName?: string;
   ok: boolean;
   outputSummary?: string;
+  rawOutput?: unknown;
+  durationMs?: number;
 }
 
 export interface ModelSwitchEntry extends TranscriptBaseEntry {
@@ -153,9 +159,13 @@ export interface ForkOperation {
 export interface TranscriptToolCallSummary {
   toolCallId: string;
   toolName: string;
+  status?: 'running' | 'completed' | 'error';
   inputSummary?: string;
+  rawInput?: unknown;
   ok?: boolean;
   outputSummary?: string;
+  rawOutput?: unknown;
+  durationMs?: number;
 }
 
 export interface TranscriptTurnSummary {
@@ -165,6 +175,8 @@ export interface TranscriptTurnSummary {
   timestamp: IsoTimestamp;
   level?: 'info' | 'warning' | 'error';
   reasoning?: string | null;
+  thinkingTokens?: number | null;
+  thinkingDurationMs?: number | null;
   harnessId?: HarnessId;
   modelId?: string;
   thinkingLevel?: ThinkingLevel;
@@ -204,20 +216,50 @@ export function reconstructActiveTurns(
   for (const entry of entries) {
     if (entry.type === 'tool_call') {
       const list = toolCallsByTurn.get(entry.turnId) ?? [];
-      list.push({
-        toolCallId: entry.toolCallId,
-        toolName: entry.toolName,
-        ...(entry.inputSummary !== undefined ? { inputSummary: entry.inputSummary } : {}),
-      });
+      const existing = list.find((item) => item.toolCallId === entry.toolCallId);
+      if (existing) {
+        existing.toolName = entry.toolName || existing.toolName;
+        if (entry.inputSummary !== undefined) existing.inputSummary = entry.inputSummary;
+        if (entry.rawInput !== undefined) existing.rawInput = entry.rawInput;
+      } else {
+        list.push({
+          toolCallId: entry.toolCallId,
+          toolName: entry.toolName,
+          status: 'running',
+          ...(entry.inputSummary !== undefined ? { inputSummary: entry.inputSummary } : {}),
+          ...(entry.rawInput !== undefined ? { rawInput: entry.rawInput } : {}),
+        });
+      }
       toolCallsByTurn.set(entry.turnId, list);
     } else if (entry.type === 'tool_result') {
-      const list = toolCallsByTurn.get(entry.turnId);
-      const match = list?.find((item) => item.toolCallId === entry.toolCallId);
+      const list = toolCallsByTurn.get(entry.turnId) ?? [];
+      const match = list.find((item) => item.toolCallId === entry.toolCallId);
       if (match) {
         match.ok = entry.ok;
+        match.status = entry.ok ? 'completed' : 'error';
+        if (entry.toolName && (!match.toolName || match.toolName === 'tool')) {
+          match.toolName = entry.toolName;
+        }
         if (entry.outputSummary !== undefined) {
           match.outputSummary = entry.outputSummary;
         }
+        if (entry.rawOutput !== undefined) {
+          match.rawOutput = entry.rawOutput;
+        }
+        if (entry.durationMs !== undefined) {
+          match.durationMs = entry.durationMs;
+        }
+      } else {
+        list.push({
+          toolCallId: entry.toolCallId,
+          toolName: entry.toolName ?? 'tool',
+          status: entry.ok ? 'completed' : 'error',
+          ok: entry.ok,
+          ...(entry.outputSummary !== undefined ? { outputSummary: entry.outputSummary } : {}),
+          ...(entry.rawOutput !== undefined ? { rawOutput: entry.rawOutput } : {}),
+          ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+        });
+        toolCallsByTurn.set(entry.turnId, list);
       }
     } else if (entry.type === 'turn_user') {
       active.push({
@@ -233,13 +275,28 @@ export function reconstructActiveTurns(
           : {}),
       });
     } else if (entry.type === 'turn_assistant') {
-      const calls = toolCallsByTurn.get(entry.turnId);
+      const rawCalls = toolCallsByTurn.get(entry.turnId);
+      const calls = rawCalls?.map((call) => ({
+        ...call,
+        status:
+          call.status && call.status !== 'running'
+            ? call.status
+            : call.ok === false
+              ? ('error' as const)
+              : ('completed' as const),
+      }));
       active.push({
         turnId: entry.turnId,
         role: 'assistant',
         content: entry.content,
         timestamp: entry.timestamp,
         ...(entry.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
+        ...(entry.thinkingTokens !== undefined
+          ? { thinkingTokens: entry.thinkingTokens }
+          : {}),
+        ...(entry.thinkingDurationMs !== undefined
+          ? { thinkingDurationMs: entry.thinkingDurationMs }
+          : {}),
         harnessId: entry.harnessId,
         modelId: entry.modelId,
         thinkingLevel: entry.thinkingLevel,

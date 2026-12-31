@@ -1,4 +1,4 @@
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -13,7 +13,13 @@ import {
 } from 'lucide-react';
 import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@tina/core';
 import { extractPreviewChips } from '../lib/content-parser.js';
-import { useTinaStore } from '../store/useTinaStore.js';
+import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
+import {
+  LiveReasoningBlock,
+  LiveStatusBar,
+  LiveToolCallList,
+  PersistedTurnActivity,
+} from './TurnActivityStream.js';
 
 function statusBadge(status: ItemStatus): { label: string; className: string } {
   switch (status) {
@@ -64,6 +70,8 @@ export function RightItemsPane() {
     sessions,
     turnsBySessionId,
     streamingBySessionId,
+    pendingItemByItemId,
+    liveSessionIdByItemId,
     itemErrorsByItemId,
     selectedItemId,
     selectedItem,
@@ -82,6 +90,7 @@ export function RightItemsPane() {
   const [itemDraft, setItemDraft] = useState('');
   const [sendingItem, setSendingItem] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const itemThreadRef = useRef<HTMLDivElement | null>(null);
 
   const filteredItems = useMemo(() => {
     if (!projectFilterId) return items;
@@ -122,17 +131,54 @@ export function RightItemsPane() {
     );
   }, [selectedItemId, sessions]);
 
-  const activeItemTurns = activeItemSession
-    ? turnsBySessionId[activeItemSession.id] ?? []
+  const effectiveItemSessionId =
+    activeItemSession?.id ??
+    (selectedItemId ? liveSessionIdByItemId[selectedItemId] ?? null : null);
+
+  const activeItemTurns = effectiveItemSessionId
+    ? turnsBySessionId[effectiveItemSessionId] ?? []
     : [];
-  const activeItemStreaming = activeItemSession
-    ? streamingBySessionId[activeItemSession.id]
+  const pendingItemTurn = selectedItemId ? pendingItemByItemId[selectedItemId] : undefined;
+  const rawItemStreaming = effectiveItemSessionId
+    ? streamingBySessionId[effectiveItemSessionId]
     : undefined;
+  const activeItemStreaming: StreamingBuffer | undefined =
+    rawItemStreaming?.active
+      ? rawItemStreaming
+      : pendingItemTurn
+        ? {
+            turnId: `pending_item_${pendingItemTurn.startedAt}`,
+            startedAt: pendingItemTurn.startedAt,
+            phase: 'starting',
+            text: '',
+            reasoning: '',
+            toolCalls: [],
+            active: true,
+          }
+        : undefined;
+  const showOptimisticItemPrompt =
+    Boolean(pendingItemTurn) &&
+    !activeItemTurns.some(
+      (t) => t.role === 'user' && t.content === pendingItemTurn?.prompt,
+    );
   const activeItemError = selectedItemId ? itemErrorsByItemId[selectedItemId] : undefined;
   const isItemBusy =
     sendingItem ||
     Boolean(activeItemStreaming?.active) ||
     activeItemSession?.status === 'streaming';
+
+  useEffect(() => {
+    const el = itemThreadRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [
+    activeItemTurns.length,
+    showOptimisticItemPrompt,
+    activeItemStreaming?.active,
+    activeItemStreaming?.text,
+    activeItemStreaming?.reasoning,
+    activeItemStreaming?.toolCalls.length,
+  ]);
 
   const activeItemApprovals = useMemo(() => {
     if (!selectedItemId) return [];
@@ -224,10 +270,12 @@ export function RightItemsPane() {
 
         {/* Left / Right Conversation Bubbles + Item-Scoped Needs You Decision Cards */}
         <div
+          ref={itemThreadRef}
           data-testid="item-detail-thread"
           className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 select-text"
         >
           {activeItemTurns.length === 0 &&
+            !showOptimisticItemPrompt &&
             activeItemApprovals.length === 0 &&
             !activeItemError &&
             !activeItemStreaming?.active && (
@@ -284,6 +332,18 @@ export function RightItemsPane() {
                     Synced from main chat
                   </span>
                 )}
+                {!isUser && (
+                  <div className="w-full max-w-[92%]">
+                    <PersistedTurnActivity
+                      turnKey={`item-${turn.turnId}`}
+                      reasoning={turn.reasoning}
+                      thinkingTokens={turn.thinkingTokens}
+                      thinkingDurationMs={turn.thinkingDurationMs}
+                      toolCalls={turn.toolCalls}
+                      compact
+                    />
+                  </div>
+                )}
                 <div
                   data-role={turn.role}
                   className={`max-w-[88%] rounded-[12px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap ${
@@ -329,11 +389,37 @@ export function RightItemsPane() {
             );
           })}
 
-          {activeItemStreaming?.active && (
-            <div className="flex flex-col items-start gap-1">
-              <div className="max-w-[88%] rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap">
-                {activeItemStreaming.text || 'Working...'}
+          {showOptimisticItemPrompt && pendingItemTurn && (
+            <div className="flex flex-col items-end gap-1">
+              <div
+                data-role="user"
+                className="max-w-[88%] rounded-[12px] rounded-br-[4px] bg-[var(--bg-bubble-user)] px-3 py-2 text-[13px] leading-relaxed text-ink whitespace-pre-wrap"
+              >
+                {pendingItemTurn.prompt}
               </div>
+            </div>
+          )}
+
+          {activeItemStreaming?.active && (
+            <div
+              data-testid="item-live-streaming-turn"
+              className="flex flex-col items-start gap-1.5"
+            >
+              <LiveStatusBar streaming={activeItemStreaming} compact />
+              <div className="w-full max-w-[92%] space-y-1.5">
+                <LiveReasoningBlock
+                  reasoning={activeItemStreaming.reasoning}
+                  startedAt={activeItemStreaming.reasoningStartedAt}
+                  endedAt={activeItemStreaming.reasoningEndedAt}
+                  compact
+                />
+                <LiveToolCallList toolCalls={activeItemStreaming.toolCalls} compact />
+              </div>
+              {activeItemStreaming.text && (
+                <div className="max-w-[88%] rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap">
+                  {activeItemStreaming.text}
+                </div>
+              )}
             </div>
           )}
 

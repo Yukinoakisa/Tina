@@ -42,15 +42,20 @@ export type DaemonEvent =
       turnId: string;
       toolCallId: string;
       toolName: string;
+      inputSummary?: string;
       argsSummary?: string;
+      rawInput?: unknown;
     }
   | {
       type: 'session.tool_result';
       sessionId: string;
       turnId: string;
       toolCallId: string;
+      toolName?: string;
       ok: boolean;
       outputSummary?: string;
+      rawOutput?: unknown;
+      durationMs?: number;
     }
   | {
       type: 'session.turn_completed';
@@ -58,6 +63,8 @@ export type DaemonEvent =
       turnId: string;
       inputTokens?: number;
       outputTokens?: number;
+      thinkingTokens?: number;
+      thinkingDurationMs?: number;
       commitSha?: string | null;
       diffSummary?: TurnDiffSummary | null;
       memoryInjected?: MemoryInjectionSummary | null;

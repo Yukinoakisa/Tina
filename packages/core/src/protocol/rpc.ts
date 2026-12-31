@@ -115,6 +115,17 @@ export interface SessionTurnResult {
   workerId: string;
   text: string;
   reasoning?: string | null;
+  thinkingTokens?: number | null;
+  thinkingDurationMs?: number | null;
+  toolCalls?: Array<{
+    toolCallId: string;
+    toolName: string;
+    status?: 'running' | 'completed' | 'error';
+    inputSummary?: string;
+    ok?: boolean;
+    outputSummary?: string;
+    durationMs?: number;
+  }>;
   aborted: boolean;
   commitSha?: string | null;
   diffSummary?: TurnDiffSummary | null;
@@ -122,6 +133,7 @@ export interface SessionTurnResult {
   usage?: {
     inputTokens: number;
     outputTokens: number;
+    thinkingTokens?: number;
     estimatedCostUsd: number;
   };
 }

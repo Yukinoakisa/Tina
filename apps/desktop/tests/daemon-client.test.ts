@@ -78,4 +78,65 @@ describe('TinaDaemonClient concurrent init()', () => {
       'http://127.0.0.1:17999/rpc',
     ]);
   });
+
+  it('receives named SSE events (reasoning, tool_call, tool_result, delta) when falling back to EventSource', async () => {
+    const listeners = new Map<string, Array<(ev: Event) => void>>();
+    const openedUrls: string[] = [];
+
+    class FakeEventSource {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      constructor(public readonly url: string) {
+        openedUrls.push(url);
+        queueMicrotask(() => this.onopen?.());
+      }
+
+      addEventListener(type: string, fn: (ev: Event) => void): void {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      }
+
+      close(): void {
+        // noop
+      }
+    }
+
+    const client = new TinaDaemonClient({
+      httpUrl: 'http://127.0.0.1:17998',
+      webSocketCtor: undefined,
+      eventSourceCtor: FakeEventSource as unknown as typeof EventSource,
+    });
+
+    const received: string[] = [];
+    const unsubscribe = client.subscribeEvents((env) => {
+      received.push(env.event.type);
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(openedUrls).toEqual(['http://127.0.0.1:17998/events']);
+
+    for (const type of ['session.reasoning', 'session.tool_call', 'session.tool_result', 'session.delta']) {
+      const fns = listeners.get(type) ?? [];
+      for (const fn of fns) {
+        fn({
+          data: JSON.stringify({
+            seq: received.length + 1,
+            timestamp: new Date().toISOString(),
+            event: { type, sessionId: 's1', turnId: 't1', text: 'x', toolCallId: 'c1', toolName: 'bash', ok: true },
+          }),
+        } as unknown as Event);
+      }
+    }
+
+    expect(received).toEqual([
+      'session.reasoning',
+      'session.tool_call',
+      'session.tool_result',
+      'session.delta',
+    ]);
+    unsubscribe();
+  });
 });

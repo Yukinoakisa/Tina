@@ -109,6 +109,7 @@ export class HttpTransport {
   }
 
   private handleWsConnection(ws: WebSocket, req: http.IncomingMessage): void {
+    req.socket?.setNoDelay?.(true);
     const url = new URL(req.url ?? '/ws', this.baseUrl);
     const afterSeqParam = url.searchParams.get('afterSeq');
     const parsedAfter = afterSeqParam ? Number.parseInt(afterSeqParam, 10) : Number.NaN;
@@ -231,25 +232,31 @@ export class HttpTransport {
     }
 
     if (req.method === 'GET' && url.pathname === '/events') {
+      req.socket?.setNoDelay?.(true);
       res.writeHead(200, {
         ...corsHeaders,
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
+        'x-accel-buffering': 'no',
       });
+      res.flushHeaders?.();
       res.write(': connected\n\n');
 
       const lastEventIdHeader = req.headers['last-event-id'];
-      const parsedLastId =
+      const afterSeqQuery = url.searchParams.get('afterSeq');
+      const rawAfter =
         typeof lastEventIdHeader === 'string'
-          ? Number.parseInt(lastEventIdHeader, 10)
-          : Number.NaN;
+          ? lastEventIdHeader
+          : afterSeqQuery ?? undefined;
+      const parsedLastId = rawAfter ? Number.parseInt(rawAfter, 10) : Number.NaN;
       const afterSeq = Number.isFinite(parsedLastId) ? parsedLastId : undefined;
 
       const unsubscribe = this.eventBus.subscribe((envelope) => {
-        res.write(`id: ${envelope.seq}\n`);
-        res.write(`event: ${envelope.event.type}\n`);
-        res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+        if (res.writableEnded || res.destroyed) return;
+        res.write(
+          `id: ${envelope.seq}\nevent: ${envelope.event.type}\ndata: ${JSON.stringify(envelope)}\n\n`,
+        );
       }, afterSeq);
 
       req.on('close', () => {

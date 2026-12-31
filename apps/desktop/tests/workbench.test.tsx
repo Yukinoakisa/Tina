@@ -935,7 +935,7 @@ function createMockDaemonClient() {
     }),
   };
 
-  return { client, calls, emit, cronJobs, sessions };
+  return { client, calls, emit, cronJobs, sessions, turnsBySession };
 }
 
 beforeEach(() => {
@@ -1775,6 +1775,293 @@ describe('Tina ADE M2 Desktop Workbench', () => {
         within(center).getByRole('heading', { name: 'Builder · New session' }),
       ).toBeInTheDocument();
       expect(within(center).queryByTestId('archived-session-banner')).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows 0ms optimistic feedback, live reasoning stream, expandable live & persisted tool cards in CenterChatPane and RightItemsPane', async () => {
+    const user = userEvent.setup();
+    const { client, emit, turnsBySession, sessions } = createMockDaemonClient();
+
+    // Intercept sessions.send and sessions.dispatch with controllable deferred promises
+    const baseCall = client.call;
+    let resolveMainSend: ((val: unknown) => void) | null = null;
+    let resolveItemDispatch: ((val: unknown) => void) | null = null;
+
+    client.call = vi.fn(async <M extends RpcMethodName>(method: M, params?: unknown) => {
+      if (method === 'sessions.send') {
+        const p = params as { sessionId: string; prompt: string };
+        return (await new Promise((resolve) => {
+          resolveMainSend = () => {
+            turnsBySession[p.sessionId] = [
+              ...(turnsBySession[p.sessionId] ?? []),
+              {
+                turnId: 'turn_live_1',
+                role: 'user',
+                content: p.prompt,
+                timestamp: new Date().toISOString(),
+              },
+              {
+                turnId: 'turn_live_1',
+                role: 'assistant',
+                content: 'Directory contains README.md and package.json.',
+                reasoning: 'Need to inspect directory contents first.',
+                thinkingDurationMs: 4800,
+                harnessId: 'agy',
+                modelId: 'alpha-model',
+                thinkingLevel: 'high',
+                toolCalls: [
+                  {
+                    toolCallId: 'tc_live_1',
+                    toolName: 'run_command',
+                    status: 'completed',
+                    ok: true,
+                    inputSummary: 'ls -la',
+                    rawInput: { CommandLine: 'ls -la' },
+                    outputSummary: 'README.md\npackage.json',
+                    rawOutput: { output: 'README.md\npackage.json' },
+                    durationMs: 320,
+                  },
+                ],
+                timestamp: new Date().toISOString(),
+              },
+              {
+                turnId: 'turn_tokens_only',
+                role: 'assistant',
+                content: 'Token-only thinking summary.',
+                reasoning: null,
+                thinkingTokens: 445,
+                thinkingDurationMs: 2100,
+                harnessId: 'agy',
+                modelId: 'alpha-model',
+                thinkingLevel: 'high',
+                timestamp: new Date().toISOString(),
+              },
+            ];
+            resolve({
+              session: sessions.find((s) => s.id === p.sessionId)!,
+              turn: {
+                turnId: 'turn_live_1',
+                workerId: 'wrk_live_1',
+                text: 'Directory contains README.md and package.json.',
+                reasoning: 'Need to inspect directory contents first.',
+                thinkingDurationMs: 4800,
+                aborted: false,
+              },
+            });
+          };
+        })) as RpcMethodMap[M]['result'];
+      }
+      if (method === 'sessions.dispatch') {
+        const p = params as { itemId: string; prompt: string };
+        return (await new Promise((resolve) => {
+          resolveItemDispatch = () => {
+            const targetSession = sessions.find((s) => s.itemId === p.itemId)!;
+            turnsBySession[targetSession.id] = [
+              ...(turnsBySession[targetSession.id] ?? []),
+              {
+                turnId: 'item_live_turn',
+                role: 'user',
+                content: p.prompt,
+                timestamp: new Date().toISOString(),
+              },
+              {
+                turnId: 'item_live_turn',
+                role: 'assistant',
+                content: 'Item tool run complete.',
+                reasoning: 'Checking item details.',
+                thinkingDurationMs: 1200,
+                toolCalls: [
+                  {
+                    toolCallId: 'tc_item_1',
+                    toolName: 'read_file',
+                    status: 'completed',
+                    ok: true,
+                    inputSummary: 'wal.ts',
+                    outputSummary: 'export const keep = 7;',
+                    durationMs: 120,
+                  },
+                ],
+                timestamp: new Date().toISOString(),
+              },
+            ];
+            resolve({
+              session: targetSession,
+              created: false,
+              turn: {
+                turnId: 'item_live_turn',
+                workerId: 'wrk_item_1',
+                text: 'Item tool run complete.',
+                aborted: false,
+              },
+            });
+          };
+        })) as RpcMethodMap[M]['result'];
+      }
+      return baseCall(method, params as never);
+    }) as TinaDaemonClientLike['call'];
+
+    render(<App client={client} />);
+    const center = await screen.findByTestId('center-chat-pane');
+    await within(center).findByText('Tina · Main');
+    await within(center).findByTestId('assistant-turn-turn_1');
+    const composer = within(center).getByLabelText('Message composer') as HTMLTextAreaElement;
+
+    // 1. Click send -> 0ms optimistic user message + immediate live status bar before any WS event
+    fireEvent.change(composer, { target: { value: 'Inspect current folder' } });
+    fireEvent.click(within(center).getByRole('button', { name: 'Send message' }));
+
+    expect(await within(center).findByText('Inspect current folder')).toBeInTheDocument();
+    const liveTurn = await within(center).findByTestId('live-streaming-turn');
+    expect(within(liveTurn).getByTestId('live-status-bar')).toBeInTheDocument();
+    expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('Thinking…');
+    expect(within(liveTurn).getByTestId('live-status-timer')).toHaveTextContent(/\d+\.\ds/);
+
+    // 2. Live reasoning stream arrives -> visible & collapsible mid-stream
+    emit({
+      type: 'session.reasoning',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_1',
+      text: 'Need to inspect directory contents first.',
+    });
+    expect(
+      await within(liveTurn).findByTestId('live-reasoning-content'),
+    ).toHaveTextContent('Need to inspect directory contents first.');
+    await user.click(within(liveTurn).getByTestId('live-reasoning-toggle'));
+    expect(within(liveTurn).queryByTestId('live-reasoning-content')).not.toBeInTheDocument();
+    await user.click(within(liveTurn).getByTestId('live-reasoning-toggle'));
+    expect(within(liveTurn).getByTestId('live-reasoning-content')).toBeInTheDocument();
+
+    // 3. Live tool call starts -> status shows tool name & running card
+    emit({
+      type: 'session.tool_call',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_1',
+      toolCallId: 'tc_live_1',
+      toolName: 'run_command',
+      inputSummary: 'ls -la',
+      rawInput: { CommandLine: 'ls -la' },
+    });
+    await waitFor(() => {
+      expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent(
+        'Calling run_command…',
+      );
+      const card = within(liveTurn).getByTestId('tool-call-card-tc_live_1');
+      expect(card).toHaveAttribute('data-tool-status', 'running');
+      expect(card).toHaveTextContent('run_command');
+      expect(card).toHaveTextContent('ls -la');
+    });
+
+    // 4. Live tool result completes -> card updates to completed with duration & expands on click
+    emit({
+      type: 'session.tool_result',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_1',
+      toolCallId: 'tc_live_1',
+      toolName: 'run_command',
+      ok: true,
+      outputSummary: 'README.md\npackage.json',
+      rawOutput: { output: 'README.md\npackage.json' },
+      durationMs: 320,
+    });
+    await waitFor(() => {
+      const card = within(liveTurn).getByTestId('tool-call-card-tc_live_1');
+      expect(card).toHaveAttribute('data-tool-status', 'completed');
+      expect(card).toHaveTextContent('0.3s');
+    });
+    await user.click(
+      within(within(liveTurn).getByTestId('tool-call-card-tc_live_1')).getByRole('button'),
+    );
+    expect(within(liveTurn).getByTestId('tool-call-detail-tc_live_1')).toHaveTextContent(
+      'README.md',
+    );
+
+    // 5. Live text delta arrives -> status transitions to Generating response…
+    emit({
+      type: 'session.delta',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_1',
+      text: 'Directory contains README.md and package.json.',
+    });
+    await waitFor(() => {
+      expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent(
+        'Generating response…',
+      );
+    });
+
+    // 6. Complete turn -> persisted reasoning collapses into compact capsule, tool list expands on click, token-only capsule displays tokens
+    resolveMainSend?.(undefined);
+    emit({
+      type: 'session.turn_completed',
+      sessionId: 'sess_main',
+      turnId: 'turn_live_1',
+      thinkingDurationMs: 4800,
+    });
+
+    const persistedTurn = await within(center).findByTestId('assistant-turn-turn_live_1');
+    const reasoningCapsule = within(persistedTurn).getByTestId('reasoning-capsule-turn_live_1');
+    expect(reasoningCapsule).toHaveTextContent('Thought for 4.8s');
+    expect(within(persistedTurn).queryByTestId('reasoning-detail-turn_live_1')).not.toBeInTheDocument();
+    await user.click(reasoningCapsule);
+    expect(within(persistedTurn).getByTestId('reasoning-detail-turn_live_1')).toHaveTextContent(
+      'Need to inspect directory contents first.',
+    );
+
+    const toolsCapsule = within(persistedTurn).getByTestId('tools-capsule-turn_live_1');
+    expect(toolsCapsule).toHaveTextContent('Ran 1 tool');
+    await user.click(toolsCapsule);
+    expect(within(persistedTurn).getByTestId('tool-call-card-tc_live_1')).toHaveTextContent('ls -la');
+
+    const tokenOnlyTurn = within(center).getByTestId('assistant-turn-turn_tokens_only');
+    expect(within(tokenOnlyTurn).getByTestId('reasoning-capsule-turn_tokens_only')).toHaveTextContent(
+      'Thought for 2.1s · 445 tokens',
+    );
+
+    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback, live reasoning, and live tool cards
+    const right = screen.getByTestId('right-items-pane');
+    await user.click(within(right).getByText('SQLite WAL retention policy'));
+    const itemComposer = await within(right).findByLabelText('Reply in this Item');
+    fireEvent.change(itemComposer, { target: { value: 'Check wal.ts' } });
+    fireEvent.click(within(right).getByRole('button', { name: 'Send Item reply' }));
+
+    expect(await within(right).findByText('Check wal.ts')).toBeInTheDocument();
+    const itemLive = await within(right).findByTestId('item-live-streaming-turn');
+    expect(within(itemLive).getByTestId('live-status-bar')).toBeInTheDocument();
+
+    emit({
+      type: 'session.reasoning',
+      sessionId: 'sess_item_wal',
+      turnId: 'item_live_turn',
+      text: 'Checking item details.',
+    });
+    emit({
+      type: 'session.tool_call',
+      sessionId: 'sess_item_wal',
+      turnId: 'item_live_turn',
+      toolCallId: 'tc_item_1',
+      toolName: 'read_file',
+      inputSummary: 'wal.ts',
+    });
+    await waitFor(() => {
+      expect(within(itemLive).getByTestId('live-reasoning-content')).toHaveTextContent(
+        'Checking item details.',
+      );
+      expect(within(itemLive).getByTestId('tool-call-card-tc_item_1')).toHaveTextContent(
+        'read_file',
+      );
+    });
+
+    resolveItemDispatch?.(undefined);
+    emit({
+      type: 'session.turn_completed',
+      sessionId: 'sess_item_wal',
+      turnId: 'item_live_turn',
+      thinkingDurationMs: 1200,
+    });
+    await waitFor(() => {
+      expect(within(right).getByText('Item tool run complete.')).toBeInTheDocument();
+      expect(within(right).getByTestId('reasoning-capsule-item-item_live_turn')).toHaveTextContent(
+        'Thought for 1.2s',
+      );
     });
   });
 });

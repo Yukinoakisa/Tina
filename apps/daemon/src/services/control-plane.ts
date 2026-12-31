@@ -36,6 +36,11 @@ import {
   type WorktreeStatusSummary,
 } from '@tina/core';
 import {
+  summarizeToolInput,
+  summarizeToolOutput,
+  truncateRawPayload,
+} from '../harness/acp-client.js';
+import {
   scanLocalHarnesses,
   type HarnessScanOptions,
 } from '../harness/discovery.js';
@@ -380,6 +385,9 @@ export class ControlPlane {
         attachments: input.attachments,
         assistantText: turn.text,
         reasoning: turn.reasoning ?? null,
+        thinkingTokens: turn.thinkingTokens ?? null,
+        thinkingDurationMs: turn.thinkingDurationMs ?? null,
+        toolCalls: turn.toolCalls,
         aborted: turn.aborted,
         commitSha: turn.commitSha ?? null,
         diffSummary: turn.diffSummary ?? null,
@@ -427,6 +435,9 @@ export class ControlPlane {
     attachments?: Array<{ path: string; mimeType?: string }>;
     assistantText: string;
     reasoning: string | null;
+    thinkingTokens?: number | null;
+    thinkingDurationMs?: number | null;
+    toolCalls?: SessionTurnResult['toolCalls'];
     aborted: boolean;
     commitSha?: string | null;
     diffSummary?: TurnDiffSummary | null;
@@ -468,6 +479,35 @@ export class ControlPlane {
         : {}),
     });
 
+    if (input.toolCalls && input.toolCalls.length > 0) {
+      for (const tc of input.toolCalls) {
+        await this.deps.transcripts.append(targetSession.id, {
+          id: makeId('evt'),
+          sessionId: targetSession.id,
+          timestamp: now,
+          type: 'tool_call',
+          turnId: input.turnId,
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
+        });
+        if (tc.ok !== undefined || tc.outputSummary !== undefined || tc.durationMs !== undefined) {
+          await this.deps.transcripts.append(targetSession.id, {
+            id: makeId('evt'),
+            sessionId: targetSession.id,
+            timestamp: now,
+            type: 'tool_result',
+            turnId: input.turnId,
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            ok: tc.ok !== false,
+            ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
+            ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+          });
+        }
+      }
+    }
+
     await this.deps.transcripts.append(targetSession.id, {
       id: makeId('evt'),
       sessionId: targetSession.id,
@@ -476,6 +516,12 @@ export class ControlPlane {
       turnId: input.turnId,
       content: input.assistantText,
       reasoning: input.reasoning,
+      ...(input.thinkingTokens !== undefined && input.thinkingTokens !== null
+        ? { thinkingTokens: input.thinkingTokens }
+        : {}),
+      ...(input.thinkingDurationMs !== undefined && input.thinkingDurationMs !== null
+        ? { thinkingDurationMs: input.thinkingDurationMs }
+        : {}),
       harnessId: (input.sourceSession.harnessId ?? 'mock') as HarnessId,
       modelId: input.sourceSession.modelId ?? 'default',
       thinkingLevel: input.sourceSession.thinkingLevel,
@@ -833,6 +879,26 @@ export class ControlPlane {
     let errorMessage: string | null = null;
     let externalSessionId = session.externalSessionId;
     let hasUsage = false;
+    let thinkingTokens: number | null = null;
+    let thinkingDurationMs: number | null = null;
+    let reasoningStartMs: number | null = null;
+    let reasoningEndMs: number | null = null;
+    let firstNonThinkingMs: number | null = null;
+    const toolTracker = new Map<
+      string,
+      {
+        toolCallId: string;
+        toolName: string;
+        status: 'running' | 'completed' | 'error';
+        inputSummary?: string;
+        rawInput?: unknown;
+        ok?: boolean;
+        outputSummary?: string;
+        rawOutput?: unknown;
+        durationMs?: number;
+        startedAtMs: number;
+      }
+    >();
     const usageTotals = {
       inputTokens: 0,
       outputTokens: 0,
@@ -847,8 +913,23 @@ export class ControlPlane {
       botId: session.botId,
     };
 
+    // Serialize non-blocking transcript appends so EventBus publishes happen synchronously with 0ms delay.
+    let pendingTranscriptChain = Promise.resolve();
+    const enqueueTranscriptAppend = (
+      entry: Parameters<TranscriptStore['append']>[1],
+    ): void => {
+      pendingTranscriptChain = pendingTranscriptChain
+        .then(async () => {
+          if (this.deps.store.getSession(session.id)) {
+            await this.deps.transcripts.append(session.id, entry);
+          }
+        })
+        .catch(() => undefined);
+    };
+
     try {
       for await (const ev of handle.events) {
+        const nowMs = Date.now();
         switch (ev.type) {
           case 'turn_started':
             if (ev.externalSessionId) {
@@ -856,6 +937,12 @@ export class ControlPlane {
             }
             break;
           case 'text_delta':
+            if (firstNonThinkingMs === null) {
+              firstNonThinkingMs = nowMs;
+            }
+            if (reasoningStartMs !== null && reasoningEndMs === null) {
+              reasoningEndMs = nowMs;
+            }
             fullText += ev.text;
             this.deps.eventBus.publish(
               {
@@ -868,6 +955,10 @@ export class ControlPlane {
             );
             break;
           case 'reasoning_delta':
+            if (reasoningStartMs === null) {
+              reasoningStartMs = nowMs;
+            }
+            reasoningEndMs = nowMs;
             reasoning += ev.text;
             this.deps.eventBus.publish(
               {
@@ -879,17 +970,33 @@ export class ControlPlane {
               eventMeta,
             );
             break;
-          case 'tool_start':
-            await this.deps.transcripts.append(session.id, {
-              id: makeId('evt'),
-              sessionId: session.id,
-              timestamp: new Date().toISOString(),
-              type: 'tool_call',
-              turnId,
-              toolCallId: ev.toolCallId,
-              toolName: ev.toolName,
-              inputSummary: ev.input !== undefined ? JSON.stringify(ev.input).slice(0, 240) : undefined,
-            });
+          case 'tool_start': {
+            if (firstNonThinkingMs === null) {
+              firstNonThinkingMs = nowMs;
+            }
+            if (reasoningStartMs !== null && reasoningEndMs === null) {
+              reasoningEndMs = nowMs;
+            }
+            const inputSummary =
+              ev.inputSummary ?? summarizeToolInput(ev.toolName, ev.input);
+            const rawInput = truncateRawPayload(ev.input);
+            const existing = toolTracker.get(ev.toolCallId);
+            if (!existing) {
+              toolTracker.set(ev.toolCallId, {
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                status: 'running',
+                ...(inputSummary !== undefined ? { inputSummary } : {}),
+                ...(rawInput !== undefined ? { rawInput } : {}),
+                startedAtMs: nowMs,
+              });
+            } else {
+              existing.toolName = ev.toolName || existing.toolName;
+              if (inputSummary !== undefined) existing.inputSummary = inputSummary;
+              if (rawInput !== undefined) existing.rawInput = rawInput;
+            }
+
+            // Publish synchronously first for zero-latency live tool cards
             this.deps.eventBus.publish(
               {
                 type: 'session.tool_call',
@@ -897,33 +1004,88 @@ export class ControlPlane {
                 turnId,
                 toolCallId: ev.toolCallId,
                 toolName: ev.toolName,
+                ...(inputSummary !== undefined
+                  ? { inputSummary, argsSummary: inputSummary }
+                  : {}),
+                ...(rawInput !== undefined ? { rawInput } : {}),
               },
               eventMeta,
             );
-            break;
-          case 'tool_end':
-            await this.deps.transcripts.append(session.id, {
+            enqueueTranscriptAppend({
               id: makeId('evt'),
               sessionId: session.id,
-              timestamp: new Date().toISOString(),
-              type: 'tool_result',
+              timestamp: new Date(nowMs).toISOString(),
+              type: 'tool_call',
               turnId,
               toolCallId: ev.toolCallId,
-              ok: ev.ok,
-              outputSummary:
-                ev.output !== undefined ? String(ev.output).slice(0, 240) : undefined,
+              toolName: ev.toolName,
+              ...(inputSummary !== undefined ? { inputSummary } : {}),
+              ...(rawInput !== undefined ? { rawInput } : {}),
             });
+            break;
+          }
+          case 'tool_end': {
+            const tracked = toolTracker.get(ev.toolCallId);
+            const toolName = ev.toolName ?? tracked?.toolName ?? 'tool';
+            const outputSummary =
+              ev.outputSummary ?? summarizeToolOutput(ev.output);
+            const rawOutput = truncateRawPayload(ev.output);
+            const toolDurationMs =
+              typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)
+                ? Math.max(0, Math.round(ev.durationMs))
+                : tracked
+                  ? Math.max(0, nowMs - tracked.startedAtMs)
+                  : undefined;
+
+            if (tracked) {
+              tracked.status = ev.ok ? 'completed' : 'error';
+              tracked.ok = ev.ok;
+              if (outputSummary !== undefined) tracked.outputSummary = outputSummary;
+              if (rawOutput !== undefined) tracked.rawOutput = rawOutput;
+              if (toolDurationMs !== undefined) tracked.durationMs = toolDurationMs;
+            } else {
+              toolTracker.set(ev.toolCallId, {
+                toolCallId: ev.toolCallId,
+                toolName,
+                status: ev.ok ? 'completed' : 'error',
+                ok: ev.ok,
+                ...(outputSummary !== undefined ? { outputSummary } : {}),
+                ...(rawOutput !== undefined ? { rawOutput } : {}),
+                ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+                startedAtMs: nowMs,
+              });
+            }
+
+            // Publish synchronously first for zero-latency live tool result updates
             this.deps.eventBus.publish(
               {
                 type: 'session.tool_result',
                 sessionId: session.id,
                 turnId,
                 toolCallId: ev.toolCallId,
+                toolName,
                 ok: ev.ok,
+                ...(outputSummary !== undefined ? { outputSummary } : {}),
+                ...(rawOutput !== undefined ? { rawOutput } : {}),
+                ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
               },
               eventMeta,
             );
+            enqueueTranscriptAppend({
+              id: makeId('evt'),
+              sessionId: session.id,
+              timestamp: new Date(nowMs).toISOString(),
+              type: 'tool_result',
+              turnId,
+              toolCallId: ev.toolCallId,
+              toolName,
+              ok: ev.ok,
+              ...(outputSummary !== undefined ? { outputSummary } : {}),
+              ...(rawOutput !== undefined ? { rawOutput } : {}),
+              ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+            });
             break;
+          }
           case 'usage':
             hasUsage = true;
             usageTotals.inputTokens += ev.inputTokens;
@@ -931,6 +1093,9 @@ export class ControlPlane {
             usageTotals.cacheReadTokens += ev.cacheReadTokens ?? 0;
             usageTotals.cacheWriteTokens += ev.cacheWriteTokens ?? 0;
             usageTotals.estimatedCostUsd += ev.estimatedCostUsd ?? 0;
+            if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
+              thinkingTokens = (thinkingTokens ?? 0) + ev.thinkingTokens;
+            }
             break;
           case 'turn_completed':
             if (ev.finalText && !fullText) {
@@ -938,6 +1103,15 @@ export class ControlPlane {
             }
             if (ev.externalSessionId) {
               externalSessionId = ev.externalSessionId;
+            }
+            if (typeof ev.thinkingTokens === 'number' && ev.thinkingTokens > 0) {
+              thinkingTokens = ev.thinkingTokens;
+            }
+            if (
+              typeof ev.thinkingDurationMs === 'number' &&
+              ev.thinkingDurationMs > 0
+            ) {
+              thinkingDurationMs = Math.round(ev.thinkingDurationMs);
             }
             break;
           case 'aborted':
@@ -951,7 +1125,33 @@ export class ControlPlane {
     } finally {
       this.activeRuns.delete(session.id);
       this.workerToSession.delete(worker.id);
+      await pendingTranscriptChain;
     }
+
+    if (thinkingDurationMs === null) {
+      if (reasoningStartMs !== null) {
+        const endMs = reasoningEndMs ?? firstNonThinkingMs ?? Date.now();
+        thinkingDurationMs = Math.max(1, endMs - reasoningStartMs);
+      } else if (thinkingTokens !== null && thinkingTokens > 0) {
+        const endMs = firstNonThinkingMs ?? Date.now();
+        thinkingDurationMs = Math.max(1, endMs - startedAtMs);
+      }
+    }
+
+    const completedToolCalls = Array.from(toolTracker.values()).map((tc) => ({
+      toolCallId: tc.toolCallId,
+      toolName: tc.toolName,
+      status:
+        tc.status === 'running'
+          ? tc.ok === false
+            ? ('error' as const)
+            : ('completed' as const)
+          : tc.status,
+      ...(tc.inputSummary !== undefined ? { inputSummary: tc.inputSummary } : {}),
+      ...(tc.ok !== undefined ? { ok: tc.ok } : {}),
+      ...(tc.outputSummary !== undefined ? { outputSummary: tc.outputSummary } : {}),
+      ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {}),
+    }));
 
     // If the session was deleted while this turn was aborting, exit cleanly without
     // writing back to removed SQLite rows or recreating its JSONL transcript.
@@ -961,6 +1161,9 @@ export class ControlPlane {
         workerId: worker.id,
         text: fullText,
         reasoning: reasoning || null,
+        thinkingTokens,
+        thinkingDurationMs,
+        ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
         aborted: true,
         commitSha: null,
         diffSummary: null,
@@ -1000,6 +1203,8 @@ export class ControlPlane {
         turnId,
         content: fullText,
         reasoning: reasoning || null,
+        ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+        ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
         harnessId,
         modelId,
         thinkingLevel: session.thinkingLevel,
@@ -1091,6 +1296,8 @@ export class ControlPlane {
         turnId,
         content: fullText,
         reasoning: reasoning || null,
+        ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+        ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
         harnessId,
         modelId,
         thinkingLevel: session.thinkingLevel,
@@ -1134,6 +1341,8 @@ export class ControlPlane {
           turnId,
           inputTokens: hasUsage ? usageTotals.inputTokens : undefined,
           outputTokens: hasUsage ? usageTotals.outputTokens : undefined,
+          ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+          ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
           commitSha: turnCommitSha,
           diffSummary: turnDiffSummary,
           memoryInjected,
@@ -1147,6 +1356,9 @@ export class ControlPlane {
       workerId: worker.id,
       text: fullText,
       reasoning: reasoning || null,
+      ...(thinkingTokens !== null ? { thinkingTokens } : {}),
+      ...(thinkingDurationMs !== null ? { thinkingDurationMs } : {}),
+      ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
       aborted,
       commitSha: turnCommitSha,
       diffSummary: turnDiffSummary,
@@ -1156,6 +1368,7 @@ export class ControlPlane {
             usage: {
               inputTokens: usageTotals.inputTokens,
               outputTokens: usageTotals.outputTokens,
+              ...(thinkingTokens !== null ? { thinkingTokens } : {}),
               estimatedCostUsd: usageTotals.estimatedCostUsd,
             },
           }

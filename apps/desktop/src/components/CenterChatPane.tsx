@@ -14,7 +14,6 @@ import {
   Archive,
   ArrowUp,
   BookmarkPlus,
-  Brain,
   Check,
   ChevronDown,
   FileCode2,
@@ -30,7 +29,6 @@ import {
   Search,
   Square,
   Upload,
-  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -51,6 +49,12 @@ import {
 } from '../lib/model-helpers.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 import { MarkdownContent } from './MarkdownContent.js';
+import {
+  LiveReasoningBlock,
+  LiveStatusBar,
+  LiveToolCallList,
+  PersistedTurnActivity,
+} from './TurnActivityStream.js';
 
 interface ComposerAttachment {
   name: string;
@@ -134,8 +138,6 @@ export function CenterChatPane() {
   const [modelSearch, setModelSearch] = useState('');
   const [activeProviderTab, setActiveProviderTab] = useState<string>('');
   const [syncWithSelectedItem, setSyncWithSelectedItem] = useState(true);
-  const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [focusedComposer, setFocusedComposer] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -157,12 +159,18 @@ export function CenterChatPane() {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [draft]);
 
-  // Auto-scroll to bottom on new turns or streaming deltas
+  // Auto-scroll to bottom on new turns or streaming deltas (reasoning, tools, text)
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [turns.length, streaming?.text]);
+  }, [
+    turns.length,
+    streaming?.active,
+    streaming?.text,
+    streaming?.reasoning,
+    streaming?.toolCalls.length,
+  ]);
 
   const currentHarnessId = (activeSession?.harnessId ?? 'mock') as HarnessId;
   const currentModelId = activeSession?.modelId ?? 'default';
@@ -739,10 +747,6 @@ export function CenterChatPane() {
               );
             }
 
-            const isReasoningOpen = expandedReasoning[key] ?? false;
-            const isToolsOpen = expandedTools[key] ?? false;
-            const toolCount = turn.toolCalls?.length ?? 0;
-
             return (
               <article
                 key={key}
@@ -807,66 +811,13 @@ export function CenterChatPane() {
                 </div>
 
                 {/* Collapsible compact 1-line thinking & tool-call capsules */}
-                {(turn.reasoning || toolCount > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {turn.reasoning && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedReasoning((p) => ({ ...p, [key]: !isReasoningOpen }))
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary transition-colors"
-                      >
-                        <Brain size={13} strokeWidth={1.5} />
-                        <span>Thought process</span>
-                        <ChevronDown
-                          size={12}
-                          strokeWidth={1.5}
-                          className={`transition-transform ${isReasoningOpen ? 'rotate-180' : ''}`}
-                        />
-                      </button>
-                    )}
-
-                    {toolCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedTools((p) => ({ ...p, [key]: !isToolsOpen }))
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[12px] text-ink-muted hover:bg-[var(--bg-hover)] hover:text-ink-secondary transition-colors"
-                      >
-                        <Wrench size={13} strokeWidth={1.5} />
-                        <span className="tabular-nums">
-                          Ran {toolCount} {toolCount === 1 ? 'tool' : 'tools'}
-                        </span>
-                        <ChevronDown
-                          size={12}
-                          strokeWidth={1.5}
-                          className={`transition-transform ${isToolsOpen ? 'rotate-180' : ''}`}
-                        />
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {isReasoningOpen && turn.reasoning && (
-                  <div className="rounded-md bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-ink-secondary whitespace-pre-wrap">
-                    {turn.reasoning}
-                  </div>
-                )}
-
-                {isToolsOpen && turn.toolCalls && (
-                  <div className="space-y-1.5 rounded-md bg-[var(--bg-surface-soft)] p-3 text-[12px] font-mono text-ink-secondary">
-                    {turn.toolCalls.map((tc) => (
-                      <div key={tc.toolCallId} className="flex items-start justify-between gap-2">
-                        <span className="text-ink">{tc.toolName}</span>
-                        <span className="truncate text-ink-muted">
-                          {tc.outputSummary ?? tc.inputSummary ?? (tc.ok === false ? 'failed' : 'ok')}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <PersistedTurnActivity
+                  turnKey={turn.turnId}
+                  reasoning={turn.reasoning}
+                  thinkingTokens={turn.thinkingTokens}
+                  thinkingDurationMs={turn.thinkingDurationMs}
+                  toolCalls={turn.toolCalls}
+                />
 
                 {/* Borderless, bubbleless AI Markdown body */}
                 <MarkdownContent content={turn.content} theme={theme} />
@@ -903,24 +854,21 @@ export function CenterChatPane() {
             );
           })}
 
-          {/* Live streaming buffer */}
+          {/* Live streaming buffer: 0ms status strip + live reasoning + live tool cards + streaming markdown */}
           {streaming?.active && (
-            <article className="flex flex-col gap-2">
+            <article data-testid="live-streaming-turn" className="flex flex-col gap-2">
               <div className="flex items-center gap-2 text-[12px] text-ink-muted">
                 <span className="font-medium text-ink-secondary">
                   {activeBot?.name ?? 'Tina'}
                 </span>
-                <span className="inline-flex items-center gap-1 text-[11px] text-running">
-                  <span className="h-1.5 w-1.5 rounded-full bg-running animate-pulse" />
-                  Streaming
-                </span>
               </div>
-              {streaming.reasoning && (
-                <div className="inline-flex items-center gap-1.5 self-start rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1 text-[12px] text-ink-muted">
-                  <Brain size={13} strokeWidth={1.5} />
-                  <span>Thinking...</span>
-                </div>
-              )}
+              <LiveStatusBar streaming={streaming} />
+              <LiveReasoningBlock
+                reasoning={streaming.reasoning}
+                startedAt={streaming.reasoningStartedAt}
+                endedAt={streaming.reasoningEndedAt}
+              />
+              <LiveToolCallList toolCalls={streaming.toolCalls} />
               {streaming.text && (
                 <MarkdownContent content={streaming.text} isAnimating theme={theme} />
               )}
