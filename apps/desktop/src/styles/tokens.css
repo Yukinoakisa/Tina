@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "../../node_modules/streamdown/dist/*.js";
 @import "streamdown/styles.css";
 
 @custom-variant dark (&:is(.dark, .dark *));
@@ -44,6 +45,33 @@
   --border-subtle: rgba(24, 24, 27, 0.065);
   --border-default: rgba(24, 24, 27, 0.095);
   --border-strong: rgba(24, 24, 27, 0.2);
+
+  /* Markdown table & code surface tokens (Warm Paper) */
+  --table-bg: #ffffff;
+  --table-header-bg: #f4f3ee;
+  --table-row-hover: rgba(24, 24, 27, 0.028);
+  --table-border: rgba(24, 24, 27, 0.11);
+  --table-divider: rgba(24, 24, 27, 0.075);
+  --code-block-bg: #f4f3ee;
+  --code-block-body-bg: #ffffff;
+
+  /* Streamdown / shadcn semantic CSS variable mappings (Warm Paper) */
+  --background: var(--bg-canvas);
+  --foreground: var(--text-primary);
+  --card: var(--bg-surface);
+  --card-foreground: var(--text-primary);
+  --popover: var(--bg-elevated);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--accent);
+  --primary-foreground: #ffffff;
+  --secondary: var(--bg-sidebar);
+  --secondary-foreground: var(--text-primary);
+  --muted: #f2f1ec;
+  --muted-foreground: var(--text-secondary);
+  --border: var(--border-default);
+  --input: var(--border-default);
+  --ring: var(--accent-ring);
+  --radius: 0.5rem;
 
   /* Actions & Accent (default: Slate Blue) */
   --action-primary-bg: #18181b;
@@ -109,6 +137,33 @@
   --border-subtle: rgba(255, 255, 255, 0.058);
   --border-default: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* Markdown table & code surface tokens (Graphite) */
+  --table-bg: #1a1a1e;
+  --table-header-bg: #222228;
+  --table-row-hover: rgba(255, 255, 255, 0.035);
+  --table-border: rgba(255, 255, 255, 0.11);
+  --table-divider: rgba(255, 255, 255, 0.075);
+  --code-block-bg: #1b1b1f;
+  --code-block-body-bg: #121215;
+
+  /* Streamdown / shadcn semantic CSS variable mappings (Graphite) */
+  --background: var(--bg-canvas);
+  --foreground: var(--text-primary);
+  --card: var(--bg-surface);
+  --card-foreground: var(--text-primary);
+  --popover: var(--bg-elevated);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--accent);
+  --primary-foreground: #111113;
+  --secondary: var(--bg-surface);
+  --secondary-foreground: var(--text-primary);
+  --muted: #222228;
+  --muted-foreground: var(--text-secondary);
+  --border: var(--border-default);
+  --input: var(--border-default);
+  --ring: var(--accent-ring);
+  --radius: 0.5rem;
 
   /* Actions & Accent (default: Slate Blue) */
   --action-primary-bg: #f4f4f5;
@@ -176,6 +231,23 @@
   --color-done: var(--status-done);
   --color-danger: var(--status-error);
 
+  /* Streamdown / shadcn semantic color utilities */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -232,11 +304,18 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle Streamdown prose tuning for calm workbench readability */
+/* ==========================================================================
+   Streamdown Markdown Prose Styling (Warm Paper + Graphite)
+   ========================================================================== */
 .tina-prose {
   font-size: 14px;
   line-height: 1.65;
   color: var(--text-primary);
+  min-width: 0;
+}
+
+.tina-prose > :first-child {
+  margin-top: 0;
 }
 
 .tina-prose p {
@@ -247,57 +326,289 @@ body,
   margin-bottom: 0;
 }
 
+/* Compact, balanced heading hierarchy */
 .tina-prose h1 {
-  font-size: 18px;
+  font-size: 17px;
   line-height: 1.35;
   font-weight: 600;
-  margin: 0.75em 0 0.4em;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  margin: 0.9em 0 0.4em;
 }
 
 .tina-prose h2 {
-  font-size: 16px;
+  font-size: 15.5px;
   line-height: 1.35;
   font-weight: 600;
-  margin: 0.75em 0 0.4em;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin: 0.85em 0 0.35em;
 }
 
 .tina-prose h3 {
   font-size: 14.5px;
-  line-height: 1.35;
+  line-height: 1.38;
   font-weight: 600;
-  margin: 0.6em 0 0.3em;
+  color: var(--text-primary);
+  margin: 0.7em 0 0.3em;
 }
 
-.tina-prose ul,
+.tina-prose h4,
+.tina-prose h5,
+.tina-prose h6 {
+  font-size: 13.5px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0.6em 0 0.25em;
+}
+
+.tina-prose h1:first-child,
+.tina-prose h2:first-child,
+.tina-prose h3:first-child {
+  margin-top: 0;
+}
+
+/* Lists with crisp hanging indentation & subtle markers */
+.tina-prose ul {
+  list-style-type: disc;
+  list-style-position: outside;
+  margin: 0.45em 0 0.7em;
+  padding-left: 1.4em;
+}
+
 .tina-prose ol {
-  margin: 0.4em 0 0.65em;
-  padding-left: 1.25em;
+  list-style-type: decimal;
+  list-style-position: outside;
+  margin: 0.45em 0 0.7em;
+  padding-left: 1.5em;
 }
 
+.tina-prose ul ul {
+  list-style-type: circle;
+  margin: 0.2em 0;
+}
+
+.tina-prose ol ol,
+.tina-prose ul ol,
+.tina-prose ol ul {
+  margin: 0.2em 0;
+}
+
+.tina-prose li {
+  padding: 0.14em 0;
+  line-height: 1.65;
+}
+
+.tina-prose li::marker {
+  color: var(--text-muted);
+}
+
+/* Blockquote */
+.tina-prose blockquote {
+  margin: 0.75em 0;
+  padding: 0.3em 0 0.3em 0.95em;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-style: normal;
+}
+
+.tina-prose blockquote p {
+  margin: 0.25em 0;
+}
+
+/* Horizontal rule */
+.tina-prose hr {
+  border: none;
+  border-top: 1px solid var(--border-default);
+  margin: 1.1em 0;
+}
+
+/* Inline code */
 .tina-prose code:not(pre code) {
   font-family: var(--font-mono);
   font-size: 12.5px;
-  padding: 1px 5px;
+  line-height: 1.45;
+  padding: 1.5px 5px;
   border-radius: 4px;
   background-color: var(--bg-surface-soft);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
 }
 
-.tina-prose pre {
+/* Streamdown fenced code blocks */
+.tina-prose [data-streamdown="code-block"] {
+  position: relative;
+  margin: 0.75em 0;
+  padding: 0;
+  gap: 0;
+  border-radius: 10px;
+  border: 1px solid var(--table-border);
+  background-color: var(--code-block-bg);
+  overflow: hidden;
+}
+
+.tina-prose [data-streamdown="code-block-header"] {
+  height: 32px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.tina-prose [data-streamdown="code-block-actions"] {
+  border: none;
+  background: transparent;
+  padding: 0;
+  gap: 4px;
+}
+
+.tina-prose [data-streamdown="code-block-body"] {
+  border: none;
+  border-radius: 0;
+  background-color: var(--code-block-body-bg);
+  padding: 12px 14px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+.tina-prose [data-streamdown="code-block-body"] pre {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+/* Standalone pre fallback */
+.tina-prose > pre {
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
   border-radius: 10px;
   padding: 12px 14px;
   overflow-x: auto;
-  background-color: var(--bg-surface);
-  box-shadow: var(--shadow-card);
-  margin: 0.6em 0;
+  background-color: var(--code-block-body-bg);
+  border: 1px solid var(--table-border);
+  margin: 0.75em 0;
 }
 
 .tina-prose a {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+/* ==========================================================================
+   Commercial-Grade GFM Markdown Tables (Horizontal Scroll + Crisp CJK)
+   ========================================================================== */
+.tina-prose .tina-md-table-wrapper {
+  position: relative;
+  margin: 0.85em 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.tina-prose .tina-md-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+  border-radius: 10px;
+  border: 1px solid var(--table-border);
+  background-color: var(--table-bg);
+  -webkit-overflow-scrolling: touch;
+}
+
+.tina-prose .tina-md-table-scroll::-webkit-scrollbar {
+  height: 7px;
+}
+
+.tina-prose .tina-md-table-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tina-prose .tina-md-table-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 999px;
+}
+
+.tina-prose .tina-md-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.tina-prose .tina-md-table thead {
+  background-color: var(--table-header-bg);
+}
+
+.tina-prose .tina-md-table thead th {
+  background-color: var(--table-header-bg);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  padding: 9px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--table-border);
+}
+
+.tina-prose .tina-md-table tbody td {
+  padding: 9px 14px;
+  vertical-align: top;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--table-divider);
+  max-width: 300px;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.tina-prose .tina-md-table th[align="center"],
+.tina-prose .tina-md-table td[align="center"] {
+  text-align: center;
+}
+
+.tina-prose .tina-md-table th[align="right"],
+.tina-prose .tina-md-table td[align="right"] {
+  text-align: right;
+}
+
+.tina-prose .tina-md-table th[align="left"],
+.tina-prose .tina-md-table td[align="left"] {
+  text-align: left;
+}
+
+.tina-prose .tina-md-table tbody tr {
+  transition: background-color 120ms ease;
+}
+
+.tina-prose .tina-md-table tbody tr:hover td {
+  background-color: var(--table-row-hover);
+}
+
+.tina-prose .tina-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.tina-prose .tina-md-table code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+  background-color: var(--bg-surface-soft);
+  border: 1px solid var(--border-subtle);
 }
 
 /* Electron drag region helper */

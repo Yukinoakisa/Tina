@@ -20,6 +20,7 @@ import {
   resolveProjectMemoryPaths,
   schema,
   sessions,
+  settings,
   SQLITE_DDL_STATEMENTS,
   SQLITE_PRAGMAS,
   TINA_SYSTEM_BOT_ID,
@@ -49,6 +50,8 @@ import {
   type FilterRule,
   type FilterRuleAction,
   type FilterRuleRow,
+  type GlobalGuardrailSettings,
+  type GlobalSettings,
   type HarnessId,
   type Item,
   type ItemPriority,
@@ -274,12 +277,110 @@ export class TinaStore {
   }
 
   // ---------------------------------------------------------------------------
+  // Global Settings (KV store for unified cross-bot guardrails)
+  // ---------------------------------------------------------------------------
+
+  getSetting(key: string): string | null {
+    const row = this.db.select().from(settings).where(eq(settings.key, key)).get();
+    return row ? row.value : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .insert(settings)
+      .values({ key, value, updatedAt: now })
+      .onConflictDoUpdate({
+        target: settings.key,
+        set: { value, updatedAt: now },
+      })
+      .run();
+  }
+
+  getStoredGuardrailOverrides(): { maxHops?: number; tokenBudget?: number } {
+    const rawMaxHops = this.getSetting('guardrails.max_hops');
+    const rawTokenBudget = this.getSetting('guardrails.token_budget');
+    const parsedMaxHops = rawMaxHops !== null ? Number.parseInt(rawMaxHops, 10) : Number.NaN;
+    const parsedTokenBudget =
+      rawTokenBudget !== null ? Number.parseInt(rawTokenBudget, 10) : Number.NaN;
+
+    return {
+      ...(Number.isFinite(parsedMaxHops) && parsedMaxHops >= 1
+        ? { maxHops: parsedMaxHops }
+        : {}),
+      ...(Number.isFinite(parsedTokenBudget) && parsedTokenBudget >= 1000
+        ? { tokenBudget: parsedTokenBudget }
+        : {}),
+    };
+  }
+
+  getGlobalSettings(): GlobalSettings {
+    const overrides = this.getStoredGuardrailOverrides();
+    return {
+      guardrails: {
+        maxHops: overrides.maxHops ?? DEFAULT_BOT_HOP_MAX_DEPTH,
+        tokenBudget: overrides.tokenBudget ?? DEFAULT_BOT_HOP_TOKEN_BUDGET,
+      },
+    };
+  }
+
+  updateGlobalSettings(input: {
+    guardrails?: Partial<GlobalGuardrailSettings>;
+  }): GlobalSettings {
+    if (input.guardrails) {
+      if (input.guardrails.maxHops !== undefined) {
+        const safeMaxHops = Math.max(1, Math.round(input.guardrails.maxHops));
+        this.setSetting('guardrails.max_hops', String(safeMaxHops));
+      }
+      if (input.guardrails.tokenBudget !== undefined) {
+        const safeTokenBudget = Math.max(1000, Math.round(input.guardrails.tokenBudget));
+        this.setSetting('guardrails.token_budget', String(safeTokenBudget));
+      }
+    }
+    return this.getGlobalSettings();
+  }
+
+  // ---------------------------------------------------------------------------
   // Bots
   // ---------------------------------------------------------------------------
 
+  private generateUniqueBotSlug(name: string): string {
+    const asciiBase = name
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+
+    const hasNonAscii = /[^\x20-\x7e]/.test(name);
+
+    if (asciiBase && !hasNonAscii) {
+      if (!this.getBotBySlug(asciiBase)) {
+        return asciiBase;
+      }
+      for (let i = 2; i < 1000; i += 1) {
+        const candidate = `${asciiBase}-${i}`;
+        if (!this.getBotBySlug(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
+    const prefix = asciiBase ? `${asciiBase.slice(0, 20)}-` : 'bot-';
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const candidate = `${prefix}${suffix}`;
+      if (!this.getBotBySlug(candidate)) {
+        return candidate;
+      }
+    }
+    return `bot-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+  }
+
   createBot(input: {
     id?: string;
-    slug: string;
+    slug?: string;
     name: string;
     role?: BotRole;
     description?: string | null;
@@ -293,14 +394,18 @@ export class TinaStore {
   }): Bot {
     const id = input.id ?? makeId('bot');
     const now = new Date().toISOString();
-    const memPaths = resolveBotMemoryPaths(input.slug, this.dataDir);
+    const resolvedSlug = input.slug?.trim()
+      ? input.slug.trim()
+      : this.generateUniqueBotSlug(input.name);
+    const memPaths = resolveBotMemoryPaths(resolvedSlug, this.dataDir);
+    const globalGuardrails = this.getGlobalSettings().guardrails;
 
     try {
       this.db
         .insert(bots)
         .values({
           id,
-          slug: input.slug,
+          slug: resolvedSlug,
           name: input.name,
           role: input.role ?? 'specialist',
           description: input.description ?? null,
@@ -311,15 +416,15 @@ export class TinaStore {
           defaultThinkingLevel: input.defaultThinkingLevel ?? 'medium',
           soulPath: memPaths.soulFile,
           memoryPath: memPaths.memoryFile,
-          maxHops: input.maxHops ?? DEFAULT_BOT_HOP_MAX_DEPTH,
-          tokenBudget: input.tokenBudget ?? DEFAULT_BOT_HOP_TOKEN_BUDGET,
+          maxHops: input.maxHops ?? globalGuardrails.maxHops,
+          tokenBudget: input.tokenBudget ?? globalGuardrails.tokenBudget,
           isSystem: false,
           createdAt: now,
           updatedAt: now,
         })
         .run();
     } catch (err) {
-      throw mapSqliteError(err, `Bot slug already exists: ${input.slug}`);
+      throw mapSqliteError(err, `Bot slug already exists: ${resolvedSlug}`);
     }
 
     const row = this.db.select().from(bots).where(eq(bots.id, id)).get();

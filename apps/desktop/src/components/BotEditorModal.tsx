@@ -1,13 +1,33 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { Trash2, X } from 'lucide-react';
-import { TINA_SYSTEM_BOT_ID, type Bot, type HarnessId } from '@tina/core';
+import {
+  TINA_SYSTEM_BOT_ID,
+  type Bot,
+  type HarnessId,
+  type ThinkingLevel,
+} from '@tina/core';
+import {
+  findModelDescriptor,
+  getHarnessDisplayName,
+  getModelEfforts,
+  resolveEffortForModelSwitch,
+} from '../lib/model-helpers.js';
 import { useTinaStore } from '../store/useTinaStore.js';
 
 interface BotEditorModalProps {
   open: boolean;
   editingBot: Bot | null;
   onOpenChange: (open: boolean) => void;
+}
+
+function summarizePrompt(prompt: string): string | null {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return null;
+  return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
 }
 
 export function BotEditorModal({
@@ -18,66 +38,125 @@ export function BotEditorModal({
   const { harnesses, createBot, updateBot, deleteBot } = useTinaStore();
 
   const [name, setName] = useState('');
-  const [slug, setSlug] = useState('');
-  const [description, setDescription] = useState('');
+  const [systemPrompt, setSystemPrompt] = useState('');
   const [harnessId, setHarnessId] = useState<string>('mock');
-  const [maxHops, setMaxHops] = useState('6');
-  const [tokenBudget, setTokenBudget] = useState('120000');
+  const [modelId, setModelId] = useState<string>('');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
+  const [submitting, setSubmitting] = useState(false);
+
+  const selectableHarnesses = useMemo(() => {
+    const list = harnesses.filter((h) => h.models.length > 0 || h.available);
+    return list.length > 0 ? list : harnesses;
+  }, [harnesses]);
 
   useEffect(() => {
+    if (!open) return;
+
+    const preferredHarnessId = editingBot
+      ? editingBot.defaultHarnessId ??
+        selectableHarnesses.find((h) => h.available)?.id ??
+        selectableHarnesses[0]?.id ??
+        'mock'
+      : selectableHarnesses.find((h) => h.available && h.id !== 'mock')?.id ??
+        selectableHarnesses.find((h) => h.available)?.id ??
+        selectableHarnesses[0]?.id ??
+        'mock';
+
+    const harnessObj = harnesses.find((h) => String(h.id) === String(preferredHarnessId));
+    const matchedModel = editingBot
+      ? findModelDescriptor(harnessObj, editingBot.defaultModelId) ?? harnessObj?.models[0]
+      : harnessObj?.models[0];
+    const resolvedBaseModelId =
+      matchedModel?.baseModelId ?? matchedModel?.id ?? editingBot?.defaultModelId ?? '';
+    const reconciled = resolveEffortForModelSwitch(
+      matchedModel,
+      editingBot?.defaultThinkingLevel ?? 'medium',
+    );
+
     if (editingBot) {
       setName(editingBot.name);
-      setSlug(editingBot.slug);
-      setDescription(editingBot.description ?? '');
-      setHarnessId(editingBot.defaultHarnessId ?? 'mock');
-      setMaxHops(String(editingBot.maxHops));
-      setTokenBudget(String(editingBot.tokenBudget));
+      setSystemPrompt(editingBot.systemPrompt ?? editingBot.description ?? '');
+      setHarnessId(String(preferredHarnessId));
+      setModelId(resolvedBaseModelId);
+      setThinkingLevel(reconciled.thinkingLevel);
     } else {
       setName('');
-      setSlug('');
-      setDescription('');
-      setHarnessId(harnesses.find((h) => h.available)?.id ?? 'mock');
-      setMaxHops('6');
-      setTokenBudget('120000');
+      setSystemPrompt('');
+      setHarnessId(String(preferredHarnessId));
+      setModelId(resolvedBaseModelId);
+      setThinkingLevel(reconciled.thinkingLevel);
     }
-  }, [editingBot, open, harnesses]);
+  }, [editingBot, open, harnesses, selectableHarnesses]);
+
+  const selectedHarness = useMemo(
+    () => harnesses.find((h) => String(h.id) === harnessId),
+    [harnesses, harnessId],
+  );
+
+  const selectedModel = useMemo(
+    () => findModelDescriptor(selectedHarness, modelId),
+    [selectedHarness, modelId],
+  );
+
+  const selectedEfforts = useMemo(
+    () => getModelEfforts(selectedModel),
+    [selectedModel],
+  );
+
+  const handleHarnessChange = (nextHarnessId: string) => {
+    setHarnessId(nextHarnessId);
+    const nextHarness = harnesses.find((h) => String(h.id) === nextHarnessId);
+    const firstModel = nextHarness?.models[0];
+    const nextModelId = firstModel?.baseModelId ?? firstModel?.id ?? '';
+    setModelId(nextModelId);
+    const reconciled = resolveEffortForModelSwitch(firstModel, thinkingLevel);
+    setThinkingLevel(reconciled.thinkingLevel);
+  };
+
+  const handleModelChange = (nextModelId: string) => {
+    setModelId(nextModelId);
+    const modelObj = findModelDescriptor(selectedHarness, nextModelId);
+    const reconciled = resolveEffortForModelSwitch(modelObj, thinkingLevel);
+    setThinkingLevel(reconciled.thinkingLevel);
+  };
 
   const isSystem = Boolean(editingBot?.isSystem || editingBot?.id === TINA_SYSTEM_BOT_ID);
 
   const handleSubmit = async () => {
     const cleanName = name.trim();
-    if (!cleanName) return;
+    if (!cleanName || submitting) return;
 
-    const parsedHops = Math.max(1, Number.parseInt(maxHops, 10) || 6);
-    const parsedBudget = Math.max(1000, Number.parseInt(tokenBudget, 10) || 120000);
+    setSubmitting(true);
+    try {
+      const cleanPrompt = systemPrompt.trim();
+      const summary = summarizePrompt(cleanPrompt);
+      const reconciled = resolveEffortForModelSwitch(selectedModel, thinkingLevel);
+      const resolvedModelId = modelId.trim() ? reconciled.modelId : null;
 
-    if (editingBot) {
-      await updateBot({
-        botId: editingBot.id,
-        name: cleanName,
-        description: description.trim() || null,
-        defaultHarnessId: (harnessId || null) as HarnessId | null,
-        maxHops: parsedHops,
-        tokenBudget: parsedBudget,
-      });
-    } else {
-      const derivedSlug =
-        slug.trim() ||
-        cleanName
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') ||
-        `bot-${Date.now()}`;
-      await createBot({
-        slug: derivedSlug,
-        name: cleanName,
-        description: description.trim() || undefined,
-        defaultHarnessId: (harnessId || null) as HarnessId | null,
-        maxHops: parsedHops,
-        tokenBudget: parsedBudget,
-      });
+      if (editingBot) {
+        await updateBot({
+          botId: editingBot.id,
+          name: cleanName,
+          description: summary,
+          systemPrompt: cleanPrompt || null,
+          defaultHarnessId: (harnessId || null) as HarnessId | null,
+          defaultModelId: resolvedModelId,
+          defaultThinkingLevel: reconciled.thinkingLevel,
+        });
+      } else {
+        await createBot({
+          name: cleanName,
+          description: summary ?? undefined,
+          systemPrompt: cleanPrompt || null,
+          defaultHarnessId: (harnessId || null) as HarnessId | null,
+          defaultModelId: resolvedModelId,
+          defaultThinkingLevel: reconciled.thinkingLevel,
+        });
+      }
+      onOpenChange(false);
+    } finally {
+      setSubmitting(false);
     }
-    onOpenChange(false);
   };
 
   const handleDelete = async () => {
@@ -90,92 +169,119 @@ export function BotEditorModal({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-40 bg-[var(--scrim)] backdrop-blur-[2px]" />
-        <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[min(440px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[14px] bg-elevated p-5 text-ink shadow-[var(--shadow-popover)] space-y-4">
+        <Dialog.Popup
+          data-testid="bot-editor-modal"
+          className="fixed left-1/2 top-1/2 z-50 w-[min(480px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[14px] bg-elevated p-5 text-ink shadow-[var(--shadow-popover)] space-y-4"
+        >
           <div className="flex items-center justify-between">
-            <Dialog.Title className="text-[14px] font-semibold text-ink">
-              {editingBot ? `Edit ${editingBot.name}` : 'New Specialist Bot'}
+            <Dialog.Title className="text-[14.5px] font-semibold text-ink">
+              {editingBot ? `编辑机器人 · ${editingBot.name}` : '新建机器人'}
             </Dialog.Title>
             <Dialog.Close
-              aria-label="Close bot editor"
+              aria-label="关闭机器人编辑窗口"
               className="flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary hover:bg-[var(--bg-hover)] hover:text-ink"
             >
               <X size={16} strokeWidth={1.5} />
             </Dialog.Close>
           </div>
 
-          <div className="space-y-3 text-[12.5px]">
-            <label className="block space-y-1">
-              <span className="text-ink-secondary">Name</span>
+          <div className="space-y-3.5 text-[12.5px]">
+            <label className="block space-y-1.5">
+              <span className="font-medium text-ink-secondary">机器人名称</span>
               <input
                 type="text"
+                aria-label="机器人名称"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. Builder, Reviewer"
-                className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-3 py-1.5 text-ink focus:outline-none"
+                placeholder="例如：代码审查员、前端专家"
+                className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-3 py-2 text-ink placeholder:text-ink-muted focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
               />
             </label>
 
-            {!editingBot && (
-              <label className="block space-y-1">
-                <span className="text-ink-secondary">Slug (memory folder)</span>
-                <input
-                  type="text"
-                  value={slug}
-                  onChange={(e) => setSlug(e.target.value)}
-                  placeholder="builder"
-                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-3 py-1.5 font-mono text-ink focus:outline-none"
-                />
-              </label>
-            )}
-
-            <label className="block space-y-1">
-              <span className="text-ink-secondary">Description</span>
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Short specialist responsibility"
-                className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-3 py-1.5 text-ink focus:outline-none"
+            <label className="block space-y-1.5">
+              <span className="font-medium text-ink-secondary">职责 / 人设提示词</span>
+              <textarea
+                aria-label="职责 / 人设提示词"
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                rows={4}
+                placeholder="描述该机器人的核心职责、工作风格或约束要求…"
+                className="w-full resize-y rounded-sm bg-[var(--bg-surface-soft)] px-3 py-2 leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
               />
             </label>
 
-            <div className="grid grid-cols-3 gap-2">
-              <label className="block space-y-1">
-                <span className="text-ink-secondary">Harness</span>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block space-y-1.5">
+                <span className="font-medium text-ink-secondary">默认引擎</span>
                 <select
+                  aria-label="默认引擎"
                   value={harnessId}
-                  onChange={(e) => setHarnessId(e.target.value)}
-                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5 text-ink focus:outline-none"
+                  onChange={(e) => handleHarnessChange(e.target.value)}
+                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-2 text-ink focus:outline-none"
                 >
-                  {harnesses.map((h) => (
+                  {selectableHarnesses.map((h) => (
                     <option key={h.id} value={h.id}>
-                      {h.id}
+                      {getHarnessDisplayName(h)}
+                      {h.available ? '' : ' (未安装)'}
                     </option>
                   ))}
-                  {!harnesses.some((h) => h.id === 'mock') && (
-                    <option value="mock">mock</option>
+                  {!selectableHarnesses.some((h) => String(h.id) === harnessId) && (
+                    <option value={harnessId}>{harnessId}</option>
                   )}
                 </select>
               </label>
-              <label className="block space-y-1">
-                <span className="text-ink-secondary">Max hops</span>
-                <input
-                  type="number"
-                  value={maxHops}
-                  onChange={(e) => setMaxHops(e.target.value)}
-                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5 font-mono text-ink focus:outline-none"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-ink-secondary">Token budget</span>
-                <input
-                  type="number"
-                  value={tokenBudget}
-                  onChange={(e) => setTokenBudget(e.target.value)}
-                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2 py-1.5 font-mono text-ink focus:outline-none"
-                />
+
+              <label className="block space-y-1.5">
+                <span className="font-medium text-ink-secondary">默认模型</span>
+                <select
+                  aria-label="默认模型"
+                  value={modelId}
+                  onChange={(e) => handleModelChange(e.target.value)}
+                  className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-2 text-ink focus:outline-none"
+                >
+                  {(selectedHarness?.models ?? []).length === 0 ? (
+                    <option value="">默认模型</option>
+                  ) : (
+                    (selectedHarness?.models ?? []).map((m) => (
+                      <option key={m.id} value={m.baseModelId ?? m.id}>
+                        {m.displayName}
+                      </option>
+                    ))
+                  )}
+                </select>
               </label>
             </div>
+
+            {selectedEfforts.length > 0 && (
+              <div className="space-y-1.5">
+                <span className="font-medium text-ink-secondary">默认思考深度</span>
+                <div
+                  role="group"
+                  aria-label="默认思考深度"
+                  data-testid="bot-editor-thinking-control"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {selectedEfforts.map((opt) => {
+                    const active = thinkingLevel === opt.level;
+                    return (
+                      <button
+                        key={opt.level}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setThinkingLevel(opt.level as ThinkingLevel)}
+                        className={`rounded-sm px-2.5 py-1 text-[12px] transition-colors ${
+                          active
+                            ? 'bg-[var(--action-primary-bg)] font-medium text-[var(--action-primary-fg)]'
+                            : 'bg-[var(--bg-surface-soft)] text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between pt-2">
@@ -186,7 +292,7 @@ export function BotEditorModal({
                 className="inline-flex items-center gap-1 rounded-sm bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[12px] font-medium text-danger"
               >
                 <Trash2 size={14} strokeWidth={1.5} />
-                <span>Delete Bot</span>
+                <span>删除机器人</span>
               </button>
             ) : (
               <span />
@@ -198,15 +304,15 @@ export function BotEditorModal({
                 onClick={() => onOpenChange(false)}
                 className="rounded-sm px-3 py-1.5 text-[12.5px] text-ink-secondary hover:bg-[var(--bg-hover)]"
               >
-                Cancel
+                取消
               </button>
               <button
                 type="button"
                 onClick={() => void handleSubmit()}
-                disabled={name.trim().length === 0}
+                disabled={name.trim().length === 0 || submitting}
                 className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-40"
               >
-                {editingBot ? 'Save' : 'Create Bot'}
+                {editingBot ? '保存修改' : '创建机器人'}
               </button>
             </div>
           </div>

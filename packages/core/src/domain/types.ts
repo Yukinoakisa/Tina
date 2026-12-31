@@ -33,6 +33,15 @@ export const DEFAULT_CHANNEL_DEBOUNCE_MS = 5_000;
 export const DEFAULT_HOME_ROLLOVER_MAX_TURNS = 40;
 export const DEFAULT_HOME_ROLLOVER_MAX_TOKENS = 80_000;
 
+export interface GlobalGuardrailSettings {
+  maxHops: number;
+  tokenBudget: number;
+}
+
+export interface GlobalSettings {
+  guardrails: GlobalGuardrailSettings;
+}
+
 export type TinaErrorCode =
   | 'CONFLICT'
   | 'NOT_FOUND'

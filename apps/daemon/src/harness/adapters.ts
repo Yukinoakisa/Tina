@@ -51,6 +51,16 @@ export {
   truncateRawPayload,
 };
 
+function createAbortedRunHandle(reason: string): HarnessRunHandle {
+  const events = (async function* (): AsyncGenerator<HarnessStreamEvent> {
+    yield { type: 'aborted', reason };
+  })();
+  return {
+    events,
+    abort: async () => undefined,
+  };
+}
+
 function composeEffectivePrompt(input: HarnessRunInput): string {
   const parts: string[] = [];
   if (input.systemPrompt?.trim()) {
@@ -241,7 +251,14 @@ class CliHarnessAdapter implements HarnessAdapter {
   }
 
   async run(input: HarnessRunInput): Promise<HarnessRunHandle> {
+    if (input.signal.aborted) {
+      return createAbortedRunHandle('signal_already_aborted');
+    }
+
     const desc = await this.probe();
+    if (input.signal.aborted) {
+      return createAbortedRunHandle('signal_aborted');
+    }
     if (!desc.available || !desc.binaryPath) {
       throw new TinaError(
         'HARNESS_UNAVAILABLE',
@@ -267,6 +284,11 @@ class CliHarnessAdapter implements HarnessAdapter {
       }
     };
 
+    if (input.signal.aborted) {
+      runCleanup();
+      return createAbortedRunHandle('signal_aborted');
+    }
+
     let child: ChildProcess;
     try {
       child = spawn(desc.binaryPath, prepared.args, {
@@ -282,12 +304,17 @@ class CliHarnessAdapter implements HarnessAdapter {
 
     let aborted = false;
     let abortReason = 'aborted';
+    let abortPromise: Promise<void> | null = null;
 
     const abort = async (reason = 'user_stop'): Promise<void> => {
-      if (aborted) return;
-      aborted = true;
-      abortReason = reason;
-      await terminateChildProcessTree(child);
+      if (!aborted) {
+        aborted = true;
+        abortReason = reason;
+      }
+      if (!abortPromise) {
+        abortPromise = terminateChildProcessTree(child);
+      }
+      await abortPromise;
     };
 
     const onSignalAbort = (): void => {
@@ -302,7 +329,7 @@ class CliHarnessAdapter implements HarnessAdapter {
 
     const events = this.streamChildEvents(
       child,
-      () => aborted,
+      () => aborted || input.signal.aborted,
       () => abortReason,
       () => {
         input.signal.removeEventListener('abort', onSignalAbort);
@@ -336,6 +363,9 @@ class CliHarnessAdapter implements HarnessAdapter {
     const stderrChunks: string[] = [];
 
     const push = (ev: HarnessStreamEvent): void => {
+      if (isAborted() && ev.type !== 'aborted') {
+        return;
+      }
       queue.push(ev);
       if (notify) {
         const wake = notify;
@@ -358,9 +388,11 @@ class CliHarnessAdapter implements HarnessAdapter {
     let stdoutBuffer = '';
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
+      if (isAborted()) return;
       stdoutBuffer += chunk;
       let idx = stdoutBuffer.indexOf('\n');
       while (idx !== -1) {
+        if (isAborted()) break;
         const line = stdoutBuffer.slice(0, idx).trim();
         stdoutBuffer = stdoutBuffer.slice(idx + 1);
         if (line.length > 0) {
@@ -383,7 +415,7 @@ class CliHarnessAdapter implements HarnessAdapter {
     });
 
     child.on('close', (code) => {
-      if (stdoutBuffer.trim().length > 0) {
+      if (!isAborted() && stdoutBuffer.trim().length > 0) {
         this.handleStdoutLine(stdoutBuffer.trim(), state, push);
       }
 
@@ -1546,6 +1578,10 @@ class AgyHarnessAdapter implements HarnessAdapter {
   }
 
   async run(input: HarnessRunInput): Promise<HarnessRunHandle> {
+    if (input.signal.aborted) {
+      return createAbortedRunHandle('signal_already_aborted');
+    }
+
     const protocolOverride = (
       this.scanOptions?.env?.['TINA_AGY_PROTOCOL'] ??
       process.env['TINA_AGY_PROTOCOL'] ??
@@ -1559,6 +1595,9 @@ class AgyHarnessAdapter implements HarnessAdapter {
     }
 
     const desc = await this.probe();
+    if (input.signal.aborted) {
+      return createAbortedRunHandle('signal_aborted');
+    }
     if (!desc.available || !desc.binaryPath) {
       throw new TinaError(
         'HARNESS_UNAVAILABLE',
@@ -1587,6 +1626,9 @@ class AgyHarnessAdapter implements HarnessAdapter {
         terminateProcess: terminateChildProcessTree,
       });
     } catch (err) {
+      if (input.signal.aborted) {
+        return createAbortedRunHandle('signal_aborted');
+      }
       if (err instanceof AcpHandshakeError) {
         return this.streamJsonFallback.run(input);
       }

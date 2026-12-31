@@ -11,6 +11,8 @@ import type {
   CronTriggerResult,
   FilterRule,
   FilterRuleAction,
+  GlobalGuardrailSettings,
+  GlobalSettings,
   HarnessId,
   IngressAggregateStats,
   IngressProcessResult,
@@ -225,7 +227,7 @@ export interface RpcMethodMap {
   };
   'bots.create': {
     params: {
-      slug: string;
+      slug?: string;
       name: string;
       role?: Bot['role'];
       description?: string | null;
@@ -779,6 +781,18 @@ export interface RpcMethodMap {
       totalCostUsd: number;
       entries: UsageLedgerEntry[];
     };
+  };
+
+  // Global Daemon Settings (unified guardrails across all bots)
+  'settings.get': {
+    params: Record<string, never> | undefined;
+    result: { settings: GlobalSettings };
+  };
+  'settings.update': {
+    params: {
+      guardrails?: Partial<GlobalGuardrailSettings>;
+    };
+    result: { settings: GlobalSettings };
   };
 
   // Safe read-only Preview Split Pane RPCs

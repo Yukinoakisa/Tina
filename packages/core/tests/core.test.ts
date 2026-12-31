@@ -19,8 +19,9 @@ import {
 } from '../src/index.js';
 
 describe('@tina/core schema & primitives', () => {
-  it('defines all 11 core SQLite tables, DDL statements, and key invariants', () => {
-    expect(Object.keys(schema)).toHaveLength(11);
+  it('defines all 12 core SQLite tables (including settings), DDL statements, and key invariants', () => {
+    expect(Object.keys(schema)).toHaveLength(12);
+    expect(Object.keys(schema)).toContain('settings');
     expect(SQLITE_PRAGMAS).toContain('PRAGMA journal_mode = WAL;');
     expect(SQLITE_DDL_STATEMENTS.length).toBeGreaterThanOrEqual(20);
 

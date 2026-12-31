@@ -50,9 +50,7 @@ import {
 import { useTinaStore } from '../store/useTinaStore.js';
 import { MarkdownContent } from './MarkdownContent.js';
 import {
-  LiveReasoningBlock,
-  LiveStatusBar,
-  LiveToolCallList,
+  LiveTurnActivity,
   PersistedTurnActivity,
 } from './TurnActivityStream.js';
 
@@ -812,6 +810,8 @@ export function CenterChatPane() {
 
                 {/* Collapsible compact 1-line thinking & tool-call capsules */}
                 <PersistedTurnActivity
+                  sessionId={activeSession?.id}
+                  turnId={turn.turnId}
                   turnKey={turn.turnId}
                   reasoning={turn.reasoning}
                   thinkingTokens={turn.thinkingTokens}
@@ -854,7 +854,7 @@ export function CenterChatPane() {
             );
           })}
 
-          {/* Live streaming buffer: 0ms status strip + live reasoning + live tool cards + streaming markdown */}
+          {/* Live streaming buffer: unified collapsible thinking & tool summary + streaming markdown */}
           {streaming?.active && (
             <article data-testid="live-streaming-turn" className="flex flex-col gap-2">
               <div className="flex items-center gap-2 text-[12px] text-ink-muted">
@@ -862,13 +862,10 @@ export function CenterChatPane() {
                   {activeBot?.name ?? 'Tina'}
                 </span>
               </div>
-              <LiveStatusBar streaming={streaming} />
-              <LiveReasoningBlock
-                reasoning={streaming.reasoning}
-                startedAt={streaming.reasoningStartedAt}
-                endedAt={streaming.reasoningEndedAt}
+              <LiveTurnActivity
+                sessionId={activeSession?.id}
+                streaming={streaming}
               />
-              <LiveToolCallList toolCalls={streaming.toolCalls} />
               {streaming.text && (
                 <MarkdownContent content={streaming.text} isAnimating theme={theme} />
               )}

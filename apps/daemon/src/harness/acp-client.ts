@@ -557,6 +557,17 @@ export interface AcpTurnHandle {
   abort: (reason?: string) => Promise<void>;
 }
 
+function createAbortedAcpHandle(reason: string, pid?: number): AcpTurnHandle {
+  const events = (async function* (): AsyncGenerator<HarnessStreamEvent> {
+    yield { type: 'aborted', reason };
+  })();
+  return {
+    ...(pid !== undefined ? { pid } : {}),
+    events,
+    abort: async () => undefined,
+  };
+}
+
 /**
  * Starts a single ACP JSON-RPC 2.0 stdio turn:
  * 1. Handshakes via `initialize` (throws `AcpHandshakeError` if binary does not speak ACP).
@@ -566,6 +577,10 @@ export interface AcpTurnHandle {
  * 5. Streams `session/update` notifications live and cleanly cancels/kills on `abort()`.
  */
 export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle> {
+  if (opts.signal.aborted) {
+    return createAbortedAcpHandle('signal_already_aborted');
+  }
+
   const child = spawn(opts.binaryPath, opts.args, {
     cwd: opts.cwd,
     env: opts.env,
@@ -583,6 +598,7 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
   let acpSessionId: string | null = null;
   let aborted = false;
   let abortReason = 'aborted';
+  let abortPromise: Promise<void> | null = null;
   let childExited = false;
 
   const queue: HarnessStreamEvent[] = [];
@@ -591,6 +607,9 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
   const parseState = createAcpParseState();
 
   const pushEvent = (ev: HarnessStreamEvent): void => {
+    if ((aborted || opts.signal.aborted) && ev.type !== 'aborted') {
+      return;
+    }
     queue.push(ev);
     if (notifyQueue) {
       const wake = notifyQueue;
@@ -675,6 +694,9 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
 
     // 2. Server -> Client JSON-RPC Request (e.g. session/request_permission)
     if (hasId && method) {
+      if (aborted || opts.signal.aborted) {
+        return;
+      }
       if (method === 'session/request_permission') {
         const optionId = pickAcpPermissionOption(msg['params']);
         writeJsonLine({
@@ -699,6 +721,9 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
 
     // 3. Server -> Client Notification (session/update)
     if (method === 'session/update') {
+      if (aborted || opts.signal.aborted) {
+        return;
+      }
       const params = asRecord(msg['params']);
       const events = parseAcpSessionUpdate(params?.['update'], parseState);
       for (const ev of events) {
@@ -751,25 +776,31 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
   });
 
   const abort = async (reason = 'user_stop'): Promise<void> => {
-    if (aborted) return;
-    aborted = true;
-    abortReason = reason;
-    if (acpSessionId && !childExited) {
-      sendNotification('session/cancel', { sessionId: acpSessionId });
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 250);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+    if (!aborted) {
+      aborted = true;
+      abortReason = reason;
     }
-    try {
-      child.stdin?.end();
-    } catch {
-      // Ignore.
+    if (!abortPromise) {
+      abortPromise = (async () => {
+        if (acpSessionId && !childExited) {
+          sendNotification('session/cancel', { sessionId: acpSessionId });
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 150);
+            child.once('exit', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        try {
+          child.stdin?.end();
+        } catch {
+          // Ignore.
+        }
+        await opts.terminateProcess(child, 250);
+      })();
     }
-    await opts.terminateProcess(child, 300);
+    await abortPromise;
   };
 
   const onSignalAbort = (): void => {
@@ -778,11 +809,13 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
 
   if (opts.signal.aborted) {
     await abort('signal_already_aborted');
+    return createAbortedAcpHandle(abortReason, child.pid);
   } else {
     opts.signal.addEventListener('abort', onSignalAbort, { once: true });
   }
 
   // Handshake BEFORE returning handle so non-ACP binaries can cleanly fall back to stream-json.
+  // If aborted during handshake, NEVER throw AcpHandshakeError (must not trigger stream-json fallback!).
   const initTimeoutMs = opts.initTimeoutMs ?? 5000;
   try {
     await Promise.race([
@@ -803,10 +836,20 @@ export async function startAcpTurn(opts: AcpTurnOptions): Promise<AcpTurnHandle>
     ]);
   } catch (err) {
     opts.signal.removeEventListener('abort', onSignalAbort);
+    if (aborted || opts.signal.aborted) {
+      await abort(abortReason || 'signal_aborted');
+      return createAbortedAcpHandle(abortReason || 'signal_aborted', child.pid);
+    }
     await opts.terminateProcess(child, 200);
     throw new AcpHandshakeError(
       err instanceof Error ? err.message : 'ACP initialize failed',
     );
+  }
+
+  if (aborted || opts.signal.aborted) {
+    opts.signal.removeEventListener('abort', onSignalAbort);
+    await abort(abortReason || 'signal_aborted');
+    return createAbortedAcpHandle(abortReason || 'signal_aborted', child.pid);
   }
 
   // Drive the rest of the ACP session lifecycle asynchronously while yielding events live.

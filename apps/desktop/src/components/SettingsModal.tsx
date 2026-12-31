@@ -74,6 +74,8 @@ export function SettingsModal() {
     scanHarnesses,
     bots,
     updateBot,
+    globalSettings,
+    updateGlobalSettings,
     cronJobs,
     channels,
     filterRules,
@@ -107,6 +109,11 @@ export function SettingsModal() {
   const [tinaThinkingLevel, setTinaThinkingLevel] = useState<ThinkingLevel>('medium');
   const [tinaSystemPrompt, setTinaSystemPrompt] = useState<string>('');
   const [savingTina, setSavingTina] = useState(false);
+
+  // Global cross-bot guardrails state (unified across all bots)
+  const [guardrailMaxHops, setGuardrailMaxHops] = useState<string>('6');
+  const [guardrailTokenBudget, setGuardrailTokenBudget] = useState<string>('120000');
+  const [savingGuardrails, setSavingGuardrails] = useState(false);
 
   // Channel form state
   const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
@@ -154,6 +161,12 @@ export function SettingsModal() {
     setTinaThinkingLevel(tinaBot.defaultThinkingLevel ?? 'medium');
     setTinaSystemPrompt(tinaBot.systemPrompt ?? '');
   }, [settingsOpen, tinaBot, harnesses]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setGuardrailMaxHops(String(globalSettings.guardrails.maxHops));
+    setGuardrailTokenBudget(String(globalSettings.guardrails.tokenBudget));
+  }, [settingsOpen, globalSettings]);
 
   useEffect(() => {
     if (settingsOpen && (settingsTab === 'cron' || settingsTab === 'channels')) {
@@ -221,6 +234,27 @@ export function SettingsModal() {
       });
     } finally {
       setSavingTina(false);
+    }
+  };
+
+  const handleSaveGuardrails = async () => {
+    setSavingGuardrails(true);
+    try {
+      const parsedMaxHops = Math.max(1, Number.parseInt(guardrailMaxHops, 10) || 6);
+      const parsedTokenBudget = Math.max(
+        1000,
+        Number.parseInt(guardrailTokenBudget, 10) || 120000,
+      );
+      const updated = await updateGlobalSettings({
+        guardrails: {
+          maxHops: parsedMaxHops,
+          tokenBudget: parsedTokenBudget,
+        },
+      });
+      setGuardrailMaxHops(String(updated.guardrails.maxHops));
+      setGuardrailTokenBudget(String(updated.guardrails.tokenBudget));
+    } finally {
+      setSavingGuardrails(false);
     }
   };
 
@@ -615,6 +649,68 @@ export function SettingsModal() {
                         className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-45"
                       >
                         {savingTina ? '保存中...' : '保存配置'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Unified cross-bot safety guardrails */}
+                  <div
+                    data-testid="settings-guardrails-section"
+                    className="space-y-3.5 rounded-md bg-surface p-4 shadow-[var(--shadow-card)]"
+                  >
+                    <div className="space-y-1">
+                      <h3 className="text-[13px] font-semibold text-ink">
+                        协作安全上限（全部机器人统一）
+                      </h3>
+                      <p className="text-[12px] text-ink-muted">
+                        统一约束所有机器人之间的跨角色转交次数与单次任务 Token 预算，超出上限时自动熔断并等待你的确认。
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="block space-y-1.5">
+                        <span className="text-[12px] font-medium text-ink-secondary">
+                          机器人间最大转交次数
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          step={1}
+                          aria-label="机器人间最大转交次数"
+                          data-testid="guardrail-max-hops-input"
+                          value={guardrailMaxHops}
+                          onChange={(e) => setGuardrailMaxHops(e.target.value)}
+                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
+                        />
+                      </label>
+
+                      <label className="block space-y-1.5">
+                        <span className="text-[12px] font-medium text-ink-secondary">
+                          单次任务 Token 预算上限
+                        </span>
+                        <input
+                          type="number"
+                          min={1000}
+                          step={1000}
+                          aria-label="单次任务 Token 预算上限"
+                          data-testid="guardrail-token-budget-input"
+                          value={guardrailTokenBudget}
+                          onChange={(e) => setGuardrailTokenBudget(e.target.value)}
+                          className="w-full rounded-sm bg-[var(--bg-surface-soft)] px-2.5 py-1.5 font-mono text-[12.5px] tabular-nums text-ink focus:outline-none focus:ring-1 focus:ring-[var(--accent-ring)]"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        data-testid="save-guardrails-btn"
+                        aria-label="保存安全上限"
+                        disabled={savingGuardrails}
+                        onClick={() => void handleSaveGuardrails()}
+                        className="rounded-sm bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] disabled:opacity-45"
+                      >
+                        {savingGuardrails ? '保存中...' : '保存安全上限'}
                       </button>
                     </div>
                   </div>

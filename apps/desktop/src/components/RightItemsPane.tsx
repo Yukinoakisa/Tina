@@ -15,9 +15,7 @@ import { TINA_SYSTEM_BOT_ID, type Approval, type Item, type ItemStatus } from '@
 import { extractPreviewChips } from '../lib/content-parser.js';
 import { useTinaStore, type StreamingBuffer } from '../store/useTinaStore.js';
 import {
-  LiveReasoningBlock,
-  LiveStatusBar,
-  LiveToolCallList,
+  LiveTurnActivity,
   PersistedTurnActivity,
 } from './TurnActivityStream.js';
 
@@ -335,6 +333,8 @@ export function RightItemsPane() {
                 {!isUser && (
                   <div className="w-full max-w-[92%]">
                     <PersistedTurnActivity
+                      sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
+                      turnId={turn.turnId}
                       turnKey={`item-${turn.turnId}`}
                       reasoning={turn.reasoning}
                       thinkingTokens={turn.thinkingTokens}
@@ -405,15 +405,12 @@ export function RightItemsPane() {
               data-testid="item-live-streaming-turn"
               className="flex flex-col items-start gap-1.5"
             >
-              <LiveStatusBar streaming={activeItemStreaming} compact />
-              <div className="w-full max-w-[92%] space-y-1.5">
-                <LiveReasoningBlock
-                  reasoning={activeItemStreaming.reasoning}
-                  startedAt={activeItemStreaming.reasoningStartedAt}
-                  endedAt={activeItemStreaming.reasoningEndedAt}
+              <div className="w-full max-w-[92%]">
+                <LiveTurnActivity
+                  sessionId={effectiveItemSessionId ?? `item:${selectedItem.id}`}
+                  streaming={activeItemStreaming}
                   compact
                 />
-                <LiveToolCallList toolCalls={activeItemStreaming.toolCalls} compact />
               </div>
               {activeItemStreaming.text && (
                 <div className="max-w-[88%] rounded-[12px] rounded-bl-[4px] bg-[var(--bg-bubble-ai)] px-3 py-2 text-[13px] leading-relaxed text-ink shadow-[var(--shadow-card)] whitespace-pre-wrap">

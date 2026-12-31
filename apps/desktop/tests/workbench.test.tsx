@@ -22,6 +22,8 @@ import type {
 
 function createMockDaemonClient() {
   const now = '2026-12-31T04:00:00.000Z';
+  const globalGuardrails = { maxHops: 6, tokenBudget: 120000 };
+
   const projects: Project[] = [
     {
       id: 'proj_1',
@@ -434,9 +436,31 @@ function createMockDaemonClient() {
           return { projects } as RpcMethodMap[M]['result'];
         case 'bots.list':
           return { bots: bots.map((b) => ({ ...b })) } as RpcMethodMap[M]['result'];
+        case 'settings.get':
+          return {
+            settings: {
+              guardrails: { ...globalGuardrails },
+            },
+          } as RpcMethodMap[M]['result'];
+        case 'settings.update': {
+          const p = params as {
+            guardrails?: { maxHops?: number; tokenBudget?: number };
+          };
+          if (p.guardrails?.maxHops !== undefined) {
+            globalGuardrails.maxHops = p.guardrails.maxHops;
+          }
+          if (p.guardrails?.tokenBudget !== undefined) {
+            globalGuardrails.tokenBudget = p.guardrails.tokenBudget;
+          }
+          return {
+            settings: {
+              guardrails: { ...globalGuardrails },
+            },
+          } as RpcMethodMap[M]['result'];
+        }
         case 'bots.create': {
           const p = params as {
-            slug: string;
+            slug?: string;
             name: string;
             description?: string;
             systemPrompt?: string | null;
@@ -446,9 +470,16 @@ function createMockDaemonClient() {
             maxHops?: number;
             tokenBudget?: number;
           };
+          const autoSlug =
+            p.slug?.trim() ||
+            p.name
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '') ||
+            `bot-${bots.length + 1}`;
           const created: Bot = {
             id: `bot_${bots.length + 1}`,
-            slug: p.slug,
+            slug: autoSlug,
             name: p.name,
             role: 'specialist',
             description: p.description ?? null,
@@ -456,10 +487,10 @@ function createMockDaemonClient() {
             defaultHarnessId: p.defaultHarnessId ?? 'mock',
             defaultModelId: p.defaultModelId ?? null,
             defaultThinkingLevel: p.defaultThinkingLevel ?? 'medium',
-            soulPath: `/data/memory/bots/${p.slug}/SOUL.md`,
-            memoryPath: `/data/memory/bots/${p.slug}/MEMORY.md`,
-            maxHops: p.maxHops ?? 6,
-            tokenBudget: p.tokenBudget ?? 120000,
+            soulPath: `/data/memory/bots/${autoSlug}/SOUL.md`,
+            memoryPath: `/data/memory/bots/${autoSlug}/MEMORY.md`,
+            maxHops: p.maxHops ?? globalGuardrails.maxHops,
+            tokenBudget: p.tokenBudget ?? globalGuardrails.tokenBudget,
             isSystem: false,
             isBuiltin: false,
             systemPrompt: p.systemPrompt ?? null,
@@ -1616,20 +1647,23 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     const newBotBtn = within(left).getByTestId('sidebar-new-bot-btn');
     expect(newBotBtn).toHaveTextContent('New Bot');
 
-    // 1. Clicking LeftSidebar "New Bot" opens BotEditorModal and creates a specialist Bot
+    // 1. Clicking LeftSidebar "New Bot" opens streamlined Chinese BotEditorModal and creates a specialist Bot
     await user.click(newBotBtn);
-    expect(await screen.findByText('New Specialist Bot')).toBeInTheDocument();
+    expect(await screen.findByText('新建机器人')).toBeInTheDocument();
+    expect(screen.queryByText(/Slug/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Max hops/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Token budget/i)).not.toBeInTheDocument();
 
-    await user.type(screen.getByPlaceholderText('e.g. Builder, Reviewer'), 'Reviewer');
-    await user.click(screen.getByRole('button', { name: 'Create Bot' }));
+    await user.type(screen.getByLabelText('机器人名称'), 'Reviewer');
+    await user.click(screen.getByRole('button', { name: '创建机器人' }));
 
     await waitFor(() => {
       expect(
         calls.some(
           (c) =>
             c.method === 'bots.create' &&
-            (c.params as { name: string; slug: string }).name === 'Reviewer' &&
-            (c.params as { slug: string }).slug === 'reviewer',
+            (c.params as { name: string; slug?: string }).name === 'Reviewer' &&
+            (c.params as { slug?: string }).slug === undefined,
         ),
       ).toBe(true);
       expect(within(left).getByTestId('sidebar-bot-reviewer')).toBeInTheDocument();
@@ -1644,7 +1678,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await user.click(paletteNewBot);
     await waitFor(() => {
       expect(screen.queryByTestId('command-palette')).not.toBeInTheDocument();
-      expect(screen.getByText('New Specialist Bot')).toBeInTheDocument();
+      expect(screen.getByText('新建机器人')).toBeInTheDocument();
     });
   });
 
@@ -1916,22 +1950,22 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent('Thinking…');
     expect(within(liveTurn).getByTestId('live-status-timer')).toHaveTextContent(/\d+\.\ds/);
 
-    // 2. Live reasoning stream arrives -> visible & collapsible mid-stream
+    // 2. Live reasoning stream arrives -> collapsed by default on the single status strip (no double placeholder), expands on click
     emit({
       type: 'session.reasoning',
       sessionId: 'sess_main',
       turnId: 'turn_live_1',
       text: 'Need to inspect directory contents first.',
     });
-    expect(
-      await within(liveTurn).findByTestId('live-reasoning-content'),
-    ).toHaveTextContent('Need to inspect directory contents first.');
-    await user.click(within(liveTurn).getByTestId('live-reasoning-toggle'));
+    const liveReasoningToggle = await within(liveTurn).findByTestId('live-reasoning-toggle');
+    expect(within(liveTurn).queryByTestId('live-status-bar')).not.toBeInTheDocument();
     expect(within(liveTurn).queryByTestId('live-reasoning-content')).not.toBeInTheDocument();
-    await user.click(within(liveTurn).getByTestId('live-reasoning-toggle'));
-    expect(within(liveTurn).getByTestId('live-reasoning-content')).toBeInTheDocument();
+    await user.click(liveReasoningToggle);
+    expect(within(liveTurn).getByTestId('live-reasoning-content')).toHaveTextContent(
+      'Need to inspect directory contents first.',
+    );
 
-    // 3. Live tool call starts -> status shows tool name & running card
+    // 3. Live tool call starts -> collapsed by default into 1-line tool summary strip; expands on click
     emit({
       type: 'session.tool_call',
       sessionId: 'sess_main',
@@ -1942,16 +1976,18 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       rawInput: { CommandLine: 'ls -la' },
     });
     await waitFor(() => {
-      expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent(
-        'Calling run_command…',
+      expect(within(liveTurn).getByTestId('live-tools-summary')).toHaveTextContent(
+        /Running run_command.*1 step/,
       );
-      const card = within(liveTurn).getByTestId('tool-call-card-tc_live_1');
-      expect(card).toHaveAttribute('data-tool-status', 'running');
-      expect(card).toHaveTextContent('run_command');
-      expect(card).toHaveTextContent('ls -la');
+      expect(within(liveTurn).queryByTestId('tool-call-card-tc_live_1')).not.toBeInTheDocument();
     });
+    await user.click(within(liveTurn).getByTestId('live-tools-toggle'));
+    const runningCard = await within(liveTurn).findByTestId('tool-call-card-tc_live_1');
+    expect(runningCard).toHaveAttribute('data-tool-status', 'running');
+    expect(runningCard).toHaveTextContent('run_command');
+    expect(runningCard).toHaveTextContent('ls -la');
 
-    // 4. Live tool result completes -> card updates to completed with duration & expands on click
+    // 4. Live tool result completes -> stays open (sticky expansion), card updates to completed with duration & expands detail on click
     emit({
       type: 'session.tool_result',
       sessionId: 'sess_main',
@@ -1975,7 +2011,7 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       'README.md',
     );
 
-    // 5. Live text delta arrives -> status transitions to Generating response…
+    // 5. Live text delta arrives -> manually opened reasoning & tool details remain sticky-open
     emit({
       type: 'session.delta',
       sessionId: 'sess_main',
@@ -1983,12 +2019,12 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       text: 'Directory contains README.md and package.json.',
     });
     await waitFor(() => {
-      expect(within(liveTurn).getByTestId('live-status-phase')).toHaveTextContent(
-        'Generating response…',
-      );
+      expect(within(liveTurn).getByText('Directory contains README.md and package.json.')).toBeInTheDocument();
+      expect(within(liveTurn).getByTestId('live-reasoning-content')).toBeInTheDocument();
+      expect(within(liveTurn).getByTestId('tool-call-detail-tc_live_1')).toBeInTheDocument();
     });
 
-    // 6. Complete turn -> persisted reasoning collapses into compact capsule, tool list expands on click, token-only capsule displays tokens
+    // 6. Complete turn -> sticky user-expanded reasoning & tools remain open on persisted turn; token-only capsule displays tokens
     resolveMainSend?.(undefined);
     emit({
       type: 'session.turn_completed',
@@ -1999,24 +2035,23 @@ describe('Tina ADE M2 Desktop Workbench', () => {
 
     const persistedTurn = await within(center).findByTestId('assistant-turn-turn_live_1');
     const reasoningCapsule = within(persistedTurn).getByTestId('reasoning-capsule-turn_live_1');
-    expect(reasoningCapsule).toHaveTextContent('Thought for 4.8s');
-    expect(within(persistedTurn).queryByTestId('reasoning-detail-turn_live_1')).not.toBeInTheDocument();
-    await user.click(reasoningCapsule);
+    expect(reasoningCapsule).toHaveTextContent('Thought process · 4.8s');
+    // Sticky state preserved across live -> persisted transition!
     expect(within(persistedTurn).getByTestId('reasoning-detail-turn_live_1')).toHaveTextContent(
       'Need to inspect directory contents first.',
     );
 
     const toolsCapsule = within(persistedTurn).getByTestId('tools-capsule-turn_live_1');
     expect(toolsCapsule).toHaveTextContent('Ran 1 tool');
-    await user.click(toolsCapsule);
     expect(within(persistedTurn).getByTestId('tool-call-card-tc_live_1')).toHaveTextContent('ls -la');
+    expect(within(persistedTurn).getByTestId('tool-call-detail-tc_live_1')).toHaveTextContent('README.md');
 
     const tokenOnlyTurn = within(center).getByTestId('assistant-turn-turn_tokens_only');
     expect(within(tokenOnlyTurn).getByTestId('reasoning-capsule-turn_tokens_only')).toHaveTextContent(
-      'Thought for 2.1s · 445 tokens',
+      'Thought process · 2.1s · 445 tokens',
     );
 
-    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback, live reasoning, and live tool cards
+    // 7. RightItemsPane dedicated Item thread also shows 0ms feedback and collapsed-by-default live reasoning & tool summaries
     const right = screen.getByTestId('right-items-pane');
     await user.click(within(right).getByText('SQLite WAL retention policy'));
     const itemComposer = await within(right).findByLabelText('Reply in this Item');
@@ -2042,12 +2077,13 @@ describe('Tina ADE M2 Desktop Workbench', () => {
       inputSummary: 'wal.ts',
     });
     await waitFor(() => {
-      expect(within(itemLive).getByTestId('live-reasoning-content')).toHaveTextContent(
-        'Checking item details.',
+      // Both remain collapsed by default in Item thread too (never expanded automatically)
+      expect(within(itemLive).getByTestId('live-reasoning-toggle')).toBeInTheDocument();
+      expect(within(itemLive).queryByTestId('live-reasoning-content')).not.toBeInTheDocument();
+      expect(within(itemLive).getByTestId('live-tools-summary')).toHaveTextContent(
+        /Running read_file.*1 step/,
       );
-      expect(within(itemLive).getByTestId('tool-call-card-tc_item_1')).toHaveTextContent(
-        'read_file',
-      );
+      expect(within(itemLive).queryByTestId('tool-call-card-tc_item_1')).not.toBeInTheDocument();
     });
 
     resolveItemDispatch?.(undefined);
@@ -2060,8 +2096,11 @@ describe('Tina ADE M2 Desktop Workbench', () => {
     await waitFor(() => {
       expect(within(right).getByText('Item tool run complete.')).toBeInTheDocument();
       expect(within(right).getByTestId('reasoning-capsule-item-item_live_turn')).toHaveTextContent(
-        'Thought for 1.2s',
+        'Thought process · 1.2s',
       );
+      // Since user never clicked open, stays collapsed after completion too!
+      expect(within(right).queryByTestId('reasoning-detail-item-item_live_turn')).not.toBeInTheDocument();
+      expect(within(right).queryByTestId('tools-list-item-item_live_turn')).not.toBeInTheDocument();
     });
   });
 });

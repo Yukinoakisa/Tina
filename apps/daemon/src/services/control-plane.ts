@@ -58,7 +58,10 @@ interface ActiveRun {
   workerId: string;
   turnId: string;
   controller: AbortController;
-  handle: HarnessRunHandle;
+  handle: HarnessRunHandle | null;
+  cancelled: boolean;
+  cancelReason?: string;
+  startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
 }
 
@@ -737,8 +740,17 @@ export class ControlPlane {
       project: Boolean(memoryBundle.projectContext),
     };
 
+    const storedGuardrails = this.deps.store.getStoredGuardrailOverrides();
+    const effectiveBotForPrompt = bot
+      ? {
+          ...bot,
+          maxHops: storedGuardrails.maxHops ?? bot.maxHops,
+          tokenBudget: storedGuardrails.tokenBudget ?? bot.tokenBudget,
+        }
+      : undefined;
+
     const systemPrompt = buildTinaSystemPrompt({
-      bot: bot ?? undefined,
+      bot: effectiveBotForPrompt,
       project,
       item,
       memory: memoryBundle,
@@ -791,24 +803,111 @@ export class ControlPlane {
         : input.prompt;
 
     const controller = new AbortController();
-    let handle: HarnessRunHandle;
-    try {
-      handle = await adapter.run({
-        sessionId: session.id,
+    const activeRun: ActiveRun = {
+      sessionId: session.id,
+      workerId: worker.id,
+      turnId,
+      controller,
+      handle: null,
+      cancelled: false,
+    };
+    this.activeRuns.set(session.id, activeRun);
+    this.workerToSession.set(worker.id, session.id);
+
+    const releaseActiveRun = (): void => {
+      if (this.activeRuns.get(session.id) === activeRun) {
+        this.activeRuns.delete(session.id);
+      }
+      if (this.workerToSession.get(worker.id) === session.id) {
+        this.workerToSession.delete(worker.id);
+      }
+    };
+
+    let handle: HarnessRunHandle | null = null;
+    let startError: unknown = null;
+    activeRun.startPromise = (async () => {
+      try {
+        const started = await adapter.run({
+          sessionId: session.id,
+          turnId,
+          botId: session.botId,
+          itemId: session.itemId,
+          prompt: effectiveTurnPrompt,
+          systemPrompt,
+          modelId,
+          thinkingLevel: session.thinkingLevel,
+          cwd,
+          externalSessionId: handoffContext ? null : session.externalSessionId,
+          handoffContext,
+          memory: memoryBundle,
+          signal: controller.signal,
+        });
+        activeRun.handle = started;
+        handle = started;
+        if (started.pid && !activeRun.cancelled) {
+          this.deps.store.updateWorker({ workerId: worker.id, pid: started.pid });
+        }
+        if (activeRun.cancelled || controller.signal.aborted) {
+          await started.abort(activeRun.cancelReason ?? 'user_stop');
+        }
+      } catch (err) {
+        startError = err;
+      }
+    })();
+
+    await activeRun.startPromise;
+
+    if (activeRun.cancelled || controller.signal.aborted) {
+      releaseActiveRun();
+      const finishedAt = new Date().toISOString();
+      const currentWorker = this.deps.store.getWorker(worker.id);
+      if (currentWorker && currentWorker.status !== 'cancelled') {
+        this.deps.store.updateWorker({
+          workerId: worker.id,
+          status: 'cancelled',
+          finishedAt,
+          durationMs: Date.now() - startedAtMs,
+          errorMessage: activeRun.cancelReason ?? 'user_stop',
+        });
+      }
+      if (this.deps.store.getSession(session.id)) {
+        this.deps.store.updateSession({
+          sessionId: session.id,
+          status: 'aborted',
+          lastActivityAt: finishedAt,
+        });
+        await this.deps.transcripts.append(session.id, {
+          id: makeId('evt'),
+          sessionId: session.id,
+          timestamp: finishedAt,
+          type: 'turn_assistant',
+          turnId,
+          content: '',
+          reasoning: null,
+          harnessId,
+          modelId,
+          thinkingLevel: session.thinkingLevel,
+          aborted: true,
+          memoryInjected,
+        });
+      }
+      return {
         turnId,
-        botId: session.botId,
-        itemId: session.itemId,
-        prompt: effectiveTurnPrompt,
-        systemPrompt,
-        modelId,
-        thinkingLevel: session.thinkingLevel,
-        cwd,
-        externalSessionId: handoffContext ? null : session.externalSessionId,
-        handoffContext,
-        memory: memoryBundle,
-        signal: controller.signal,
-      });
-    } catch (err) {
+        workerId: worker.id,
+        text: '',
+        reasoning: null,
+        thinkingTokens: null,
+        thinkingDurationMs: null,
+        aborted: true,
+        commitSha: null,
+        diffSummary: null,
+        memoryInjected,
+      };
+    }
+
+    if (startError || !handle) {
+      releaseActiveRun();
+      const err = startError ?? new Error('Harness failed to start');
       const finishedAt = new Date().toISOString();
       const message = err instanceof Error ? err.message : String(err);
       if (this.deps.store.getWorker(worker.id)) {
@@ -859,19 +958,7 @@ export class ControlPlane {
       throw err;
     }
 
-    if (handle.pid) {
-      this.deps.store.updateWorker({ workerId: worker.id, pid: handle.pid });
-    }
-
-    const activeRun: ActiveRun = {
-      sessionId: session.id,
-      workerId: worker.id,
-      turnId,
-      controller,
-      handle,
-    };
-    this.activeRuns.set(session.id, activeRun);
-    this.workerToSession.set(worker.id, session.id);
+    const runHandle: HarnessRunHandle = handle;
 
     let fullText = '';
     let reasoning = '';
@@ -928,7 +1015,11 @@ export class ControlPlane {
     };
 
     try {
-      for await (const ev of handle.events) {
+      for await (const ev of runHandle.events) {
+        if (activeRun.cancelled || controller.signal.aborted) {
+          aborted = true;
+          break;
+        }
         const nowMs = Date.now();
         switch (ev.type) {
           case 'turn_started':
@@ -1123,8 +1214,7 @@ export class ControlPlane {
         }
       }
     } finally {
-      this.activeRuns.delete(session.id);
-      this.workerToSession.delete(worker.id);
+      releaseActiveRun();
       await pendingTranscriptChain;
     }
 
@@ -1178,7 +1268,12 @@ export class ControlPlane {
     let turnCommitSha: string | null = null;
     let turnDiffSummary: TurnDiffSummary | null = null;
 
-    if (aborted || controller.signal.aborted || currentWorker?.status === 'cancelled') {
+    if (
+      aborted ||
+      activeRun.cancelled ||
+      controller.signal.aborted ||
+      currentWorker?.status === 'cancelled'
+    ) {
       aborted = true;
       if (currentWorker && currentWorker.status !== 'cancelled') {
         this.deps.store.updateWorker({
@@ -1402,10 +1497,20 @@ export class ControlPlane {
     }
 
     if (!active.stopPromise) {
+      active.cancelled = true;
+      active.cancelReason = reason;
       active.stopPromise = (async () => {
         try {
           active.controller.abort();
-          await active.handle.abort(reason);
+          if (active.handle) {
+            await active.handle.abort(reason);
+          } else if (active.startPromise) {
+            await active.startPromise;
+            const startedHandle = (active as ActiveRun).handle;
+            if (startedHandle) {
+              await startedHandle.abort(reason);
+            }
+          }
 
           const now = new Date().toISOString();
           const session = this.deps.store.getSession(sessionId);
@@ -1460,8 +1565,12 @@ export class ControlPlane {
             meta,
           );
         } finally {
-          this.activeRuns.delete(sessionId);
-          this.workerToSession.delete(active.workerId);
+          if (this.activeRuns.get(sessionId) === active) {
+            this.activeRuns.delete(sessionId);
+          }
+          if (this.workerToSession.get(active.workerId) === sessionId) {
+            this.workerToSession.delete(active.workerId);
+          }
         }
       })();
     }
@@ -1532,9 +1641,17 @@ export class ControlPlane {
     const nextDepth = stats.completedOrActiveHops + 1;
     const projectedTokens = stats.effectiveTokens + (input.tokensHint ?? 0);
 
-    const maxHops = input.maxHops ?? fromBot.maxHops ?? DEFAULT_BOT_HOP_MAX_DEPTH;
+    const storedGuardrails = this.deps.store.getStoredGuardrailOverrides();
+    const maxHops =
+      input.maxHops ??
+      storedGuardrails.maxHops ??
+      fromBot.maxHops ??
+      DEFAULT_BOT_HOP_MAX_DEPTH;
     const tokenBudget =
-      input.tokenBudget ?? fromBot.tokenBudget ?? DEFAULT_BOT_HOP_TOKEN_BUDGET;
+      input.tokenBudget ??
+      storedGuardrails.tokenBudget ??
+      fromBot.tokenBudget ??
+      DEFAULT_BOT_HOP_TOKEN_BUDGET;
 
     const depthExceeded = nextDepth > maxHops;
     const budgetExceeded = projectedTokens > tokenBudget;

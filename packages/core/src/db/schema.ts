@@ -337,8 +337,14 @@ export const usageLedger = sqliteTable(
   ],
 );
 
+export const settings = sqliteTable('settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
 /**
- * Idempotent SQLite DDL statements matching the 11 Drizzle tables and indexes.
+ * Idempotent SQLite DDL statements matching the Drizzle tables and indexes.
  * Used at daemon startup for both `:memory:` and persistent WAL databases.
  */
 export const SQLITE_DDL_STATEMENTS = [
@@ -556,6 +562,12 @@ export const SQLITE_DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS usage_ledger_session_idx ON usage_ledger (session_id);`,
   `CREATE INDEX IF NOT EXISTS usage_ledger_item_idx ON usage_ledger (item_id);`,
   `CREATE INDEX IF NOT EXISTS usage_ledger_created_idx ON usage_ledger (created_at);`,
+
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );`,
 ] as const;
 
 export const schema = {
@@ -570,6 +582,7 @@ export const schema = {
   filterRules,
   cronJobs,
   usageLedger,
+  settings,
 } as const;
 
 export type TinaSchema = typeof schema;
@@ -596,3 +609,5 @@ export type CronJobRow = typeof cronJobs.$inferSelect;
 export type NewCronJobRow = typeof cronJobs.$inferInsert;
 export type UsageLedgerRow = typeof usageLedger.$inferSelect;
 export type NewUsageLedgerRow = typeof usageLedger.$inferInsert;
+export type SettingRow = typeof settings.$inferSelect;
+export type NewSettingRow = typeof settings.$inferInsert;

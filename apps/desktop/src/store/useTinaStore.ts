@@ -10,6 +10,8 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  DEFAULT_BOT_HOP_MAX_DEPTH,
+  DEFAULT_BOT_HOP_TOKEN_BUDGET,
   TINA_SYSTEM_BOT_ID,
   type AccentPalette,
   type Approval,
@@ -21,6 +23,8 @@ import {
   type DaemonEventEnvelope,
   type FilterRule,
   type FilterRuleAction,
+  type GlobalGuardrailSettings,
+  type GlobalSettings,
   type HarnessDescriptor,
   type HarnessId,
   type IngressAggregateStats,
@@ -66,6 +70,12 @@ export interface StreamingToolCall {
 }
 
 export type StreamingPhase = 'starting' | 'thinking' | 'tool' | 'responding';
+
+export interface TurnActivityUiState {
+  reasoningOpen?: boolean;
+  toolsOpen?: boolean;
+  openToolIds?: Record<string, boolean>;
+}
 
 export interface StreamingBuffer {
   turnId: string;
@@ -136,6 +146,7 @@ export interface TinaStoreValue {
   filterRules: FilterRule[];
   ingressStats: IngressAggregateStats;
   recentTriageResults: TriageResult[];
+  globalSettings: GlobalSettings;
 
   // Active Navigation
   activeSessionId: string | null;
@@ -164,6 +175,10 @@ export interface TinaStoreValue {
   pendingItemByItemId: Record<string, PendingItemOptimisticTurn>;
   liveSessionIdByItemId: Record<string, string>;
   itemErrorsByItemId: Record<string, string>;
+  turnActivityUiByKey: Record<string, TurnActivityUiState>;
+  toggleTurnReasoningOpen: (activityKey: string) => void;
+  toggleTurnToolsOpen: (activityKey: string) => void;
+  toggleTurnToolDetailOpen: (activityKey: string, toolCallId: string) => void;
   loadSessionHistory: (sessionId: string) => Promise<TranscriptTurnSummary[]>;
 
   // Preview Split Pane (multi-tab)
@@ -214,7 +229,7 @@ export interface TinaStoreValue {
   ) => Promise<void>;
 
   createBot: (params: {
-    slug: string;
+    slug?: string;
     name: string;
     description?: string;
     systemPrompt?: string | null;
@@ -236,6 +251,9 @@ export interface TinaStoreValue {
     tokenBudget?: number;
   }) => Promise<Bot>;
   deleteBot: (botId: string) => Promise<void>;
+  updateGlobalSettings: (params: {
+    guardrails?: Partial<GlobalGuardrailSettings>;
+  }) => Promise<GlobalSettings>;
 
   createItem: (params: {
     title: string;
@@ -481,6 +499,12 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     byChannel: [],
   });
   const [recentTriageResults, setRecentTriageResults] = useState<TriageResult[]>([]);
+  const [globalSettings, setGlobalSettings] = useState<GlobalSettings>({
+    guardrails: {
+      maxHops: DEFAULT_BOT_HOP_MAX_DEPTH,
+      tokenBudget: DEFAULT_BOT_HOP_TOKEN_BUDGET,
+    },
+  });
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -501,6 +525,81 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   >({});
   const [liveSessionIdByItemId, setLiveSessionIdByItemId] = useState<Record<string, string>>({});
   const [itemErrorsByItemId, setItemErrorsByItemId] = useState<Record<string, string>>({});
+  const [turnActivityUiByKey, setTurnActivityUiByKey] = useState<
+    Record<string, TurnActivityUiState>
+  >({});
+
+  const toggleTurnReasoningOpen = useCallback((activityKey: string) => {
+    setTurnActivityUiByKey((prev) => {
+      const curr = prev[activityKey] ?? {};
+      return {
+        ...prev,
+        [activityKey]: {
+          ...curr,
+          reasoningOpen: !curr.reasoningOpen,
+        },
+      };
+    });
+  }, []);
+
+  const toggleTurnToolsOpen = useCallback((activityKey: string) => {
+    setTurnActivityUiByKey((prev) => {
+      const curr = prev[activityKey] ?? {};
+      return {
+        ...prev,
+        [activityKey]: {
+          ...curr,
+          toolsOpen: !curr.toolsOpen,
+        },
+      };
+    });
+  }, []);
+
+  const toggleTurnToolDetailOpen = useCallback((activityKey: string, toolCallId: string) => {
+    setTurnActivityUiByKey((prev) => {
+      const curr = prev[activityKey] ?? {};
+      const prevOpenTools = curr.openToolIds ?? {};
+      return {
+        ...prev,
+        [activityKey]: {
+          ...curr,
+          openToolIds: {
+            ...prevOpenTools,
+            [toolCallId]: !prevOpenTools[toolCallId],
+          },
+        },
+      };
+    });
+  }, []);
+
+  const migratePendingTurnUiKey = useCallback(
+    (sessionId: string, prevTurnId: string | undefined, nextTurnId: string) => {
+      if (!prevTurnId || prevTurnId === nextTurnId || !prevTurnId.startsWith('pending_')) {
+        return;
+      }
+      const fromKey = `${sessionId}:${prevTurnId}`;
+      const toKey = `${sessionId}:${nextTurnId}`;
+      setTurnActivityUiByKey((prev) => {
+        const existing = prev[fromKey];
+        if (!existing) return prev;
+        const copy = { ...prev };
+        delete copy[fromKey];
+        const target = copy[toKey];
+        copy[toKey] = target
+          ? {
+              reasoningOpen: target.reasoningOpen ?? existing.reasoningOpen,
+              toolsOpen: target.toolsOpen ?? existing.toolsOpen,
+              openToolIds: {
+                ...(existing.openToolIds ?? {}),
+                ...(target.openToolIds ?? {}),
+              },
+            }
+          : existing;
+        return copy;
+      });
+    },
+    [],
+  );
 
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>([]);
   const [activePreviewTabId, setActivePreviewTabId] = useState<string | null>(null);
@@ -511,6 +610,29 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
   activeSessionIdRef.current = activeSessionId;
   const streamingBySessionIdRef = useRef<Record<string, StreamingBuffer>>(streamingBySessionId);
   streamingBySessionIdRef.current = streamingBySessionId;
+  const cancelledTurnIdsRef = useRef<Set<string>>(new Set());
+  const cancelledWorkerIdsRef = useRef<Set<string>>(new Set());
+  const stoppingSessionIdsRef = useRef<Set<string>>(new Set());
+
+  const rememberCancelledTurnId = useCallback((turnId?: string | null) => {
+    if (!turnId || turnId.startsWith('pending_')) return;
+    const set = cancelledTurnIdsRef.current;
+    set.add(turnId);
+    if (set.size > 200) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
+
+  const rememberCancelledWorkerId = useCallback((workerId?: string | null) => {
+    if (!workerId) return;
+    const set = cancelledWorkerIdsRef.current;
+    set.add(workerId);
+    if (set.size > 200) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -628,6 +750,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         itemsRes,
         approvalsRes,
         harnessesRes,
+        settingsRes,
       ] = await Promise.all([
         client.call('projects.list'),
         client.call('bots.list'),
@@ -635,6 +758,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         client.call('items.list'),
         client.call('approvals.list'),
         client.call('harness.scan', { forceRescan: false }),
+        client.call('settings.get').catch(() => null),
       ]);
 
       setProjects(projectsRes.projects);
@@ -642,6 +766,9 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
       setItems(itemsRes.items);
       setApprovals(approvalsRes.approvals);
       setHarnesses(harnessesRes.harnesses);
+      if (settingsRes?.settings) {
+        setGlobalSettings(settingsRes.settings);
+      }
 
       let nextSessions = sessionsRes.sessions;
       const tinaBot = botsRes.bots.find((b) => b.id === TINA_SYSTEM_BOT_ID);
@@ -769,7 +896,16 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
           );
         }
         switch (ev.type) {
-          case 'session.delta':
+          case 'session.delta': {
+            if (
+              cancelledTurnIdsRef.current.has(ev.turnId) ||
+              stoppingSessionIdsRef.current.has(ev.sessionId)
+            ) {
+              rememberCancelledTurnId(ev.turnId);
+              break;
+            }
+            const prevPending = streamingBySessionIdRef.current[ev.sessionId]?.turnId;
+            migratePendingTurnUiKey(ev.sessionId, prevPending, ev.turnId);
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
               const isContinuation =
@@ -798,8 +934,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
               };
             });
             break;
+          }
 
-          case 'session.reasoning':
+          case 'session.reasoning': {
+            if (
+              cancelledTurnIdsRef.current.has(ev.turnId) ||
+              stoppingSessionIdsRef.current.has(ev.sessionId)
+            ) {
+              rememberCancelledTurnId(ev.turnId);
+              break;
+            }
+            const prevPending = streamingBySessionIdRef.current[ev.sessionId]?.turnId;
+            migratePendingTurnUiKey(ev.sessionId, prevPending, ev.turnId);
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
               const isContinuation =
@@ -827,8 +973,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
               };
             });
             break;
+          }
 
-          case 'session.tool_call':
+          case 'session.tool_call': {
+            if (
+              cancelledTurnIdsRef.current.has(ev.turnId) ||
+              stoppingSessionIdsRef.current.has(ev.sessionId)
+            ) {
+              rememberCancelledTurnId(ev.turnId);
+              break;
+            }
+            const prevPending = streamingBySessionIdRef.current[ev.sessionId]?.turnId;
+            migratePendingTurnUiKey(ev.sessionId, prevPending, ev.turnId);
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
               const isContinuation =
@@ -877,8 +1033,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
               };
             });
             break;
+          }
 
-          case 'session.tool_result':
+          case 'session.tool_result': {
+            if (
+              cancelledTurnIdsRef.current.has(ev.turnId) ||
+              stoppingSessionIdsRef.current.has(ev.sessionId)
+            ) {
+              rememberCancelledTurnId(ev.turnId);
+              break;
+            }
+            const prevPending = streamingBySessionIdRef.current[ev.sessionId]?.turnId;
+            migratePendingTurnUiKey(ev.sessionId, prevPending, ev.turnId);
             setStreamingBySessionId((prev) => {
               const curr = prev[ev.sessionId];
               const isContinuation =
@@ -949,15 +1115,41 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
               };
             });
             break;
+          }
 
-          case 'session.turn_completed':
           case 'session.aborted': {
+            const completedTurnId = ev.turnId;
+            rememberCancelledTurnId(ev.turnId);
+            rememberCancelledWorkerId(ev.workerId);
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === ev.sessionId ? { ...s, status: 'aborted' } : s,
+              ),
+            );
+            setStreamingBySessionId((prev) => {
+              const curr = prev[ev.sessionId];
+              if (!curr) return prev;
+              if (
+                completedTurnId &&
+                curr.turnId !== completedTurnId &&
+                !curr.turnId.startsWith('pending_')
+              ) {
+                return prev;
+              }
+              const copy = { ...prev };
+              delete copy[ev.sessionId];
+              return copy;
+            });
+            void loadSessionHistory(ev.sessionId);
+            void refreshUsageAndAutomation();
+            break;
+          }
+
+          case 'session.turn_completed': {
             const completedTurnId = ev.turnId;
             setSessions((prev) =>
               prev.map((s) =>
-                s.id === ev.sessionId
-                  ? { ...s, status: ev.type === 'session.aborted' ? 'aborted' : 'idle' }
-                  : s,
+                s.id === ev.sessionId ? { ...s, status: 'idle' } : s,
               ),
             );
             void loadSessionHistory(ev.sessionId).finally(() => {
@@ -1124,6 +1316,11 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
           case 'worker.status':
             if (ev.status === 'failed' || ev.status === 'cancelled') {
+              if (ev.status === 'cancelled') {
+                rememberCancelledWorkerId(ev.workerId);
+                const activeTurnId = streamingBySessionIdRef.current[ev.sessionId]?.turnId;
+                rememberCancelledTurnId(activeTurnId);
+              }
               setStreamingBySessionId((prev) => {
                 if (!prev[ev.sessionId]) return prev;
                 const copy = { ...prev };
@@ -1131,6 +1328,13 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
                 return copy;
               });
             } else if (ev.status === 'running') {
+              if (
+                cancelledWorkerIdsRef.current.has(ev.workerId) ||
+                stoppingSessionIdsRef.current.has(ev.sessionId)
+              ) {
+                rememberCancelledWorkerId(ev.workerId);
+                break;
+              }
               setStreamingBySessionId((prev) => {
                 if (prev[ev.sessionId]?.active) return prev;
                 return {
@@ -1207,7 +1411,15 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     );
 
     return unsubscribe;
-  }, [client, loadSessionHistory, notify, refreshUsageAndAutomation]);
+  }, [
+    client,
+    loadSessionHistory,
+    migratePendingTurnUiKey,
+    notify,
+    refreshUsageAndAutomation,
+    rememberCancelledTurnId,
+    rememberCancelledWorkerId,
+  ]);
 
   // Preview Split Pane operations
   const openPreview = useCallback((target: PreviewTarget, inlinePatch?: string) => {
@@ -1641,16 +1853,45 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
 
   const stopSession = useCallback(
     async (sessionId: string) => {
-      await client.call('sessions.stop', { sessionId, reason: 'user_stop' });
+      const currentStreaming = streamingBySessionIdRef.current[sessionId];
+      rememberCancelledTurnId(currentStreaming?.turnId);
+      stoppingSessionIdsRef.current.add(sessionId);
       setStreamingBySessionId((prev) => {
+        if (!prev[sessionId]) return prev;
         const copy = { ...prev };
         delete copy[sessionId];
         return copy;
       });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, status: 'aborted' } : s)),
+      );
+      try {
+        const res = await client.call('sessions.stop', { sessionId, reason: 'user_stop' });
+        for (const wid of res.workerIds ?? []) {
+          rememberCancelledWorkerId(wid);
+        }
+      } finally {
+        stoppingSessionIdsRef.current.delete(sessionId);
+      }
+      const afterStreaming = streamingBySessionIdRef.current[sessionId];
+      if (
+        afterStreaming &&
+        (afterStreaming.turnId === currentStreaming?.turnId ||
+          cancelledTurnIdsRef.current.has(afterStreaming.turnId) ||
+          afterStreaming.turnId.startsWith('pending_'))
+      ) {
+        rememberCancelledTurnId(afterStreaming.turnId);
+        setStreamingBySessionId((prev) => {
+          if (!prev[sessionId]) return prev;
+          const copy = { ...prev };
+          delete copy[sessionId];
+          return copy;
+        });
+      }
       await loadSessionHistory(sessionId);
       notify('Generation stopped', 'info');
     },
-    [client, loadSessionHistory, notify],
+    [client, loadSessionHistory, notify, rememberCancelledTurnId, rememberCancelledWorkerId],
   );
 
   const rolloverSession = useCallback(
@@ -1749,6 +1990,18 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
         prev.map((s) => (s.id === res.session.id ? res.session : s)),
       );
       notify(`Switched harness to ${harnessId}`, 'info');
+    },
+    [client, notify],
+  );
+
+  const updateGlobalSettings = useCallback(
+    async (params: {
+      guardrails?: Partial<GlobalGuardrailSettings>;
+    }): Promise<GlobalSettings> => {
+      const res = await client.call('settings.update', params);
+      setGlobalSettings(res.settings);
+      notify('已更新全局协作安全上限', 'success');
+      return res.settings;
     },
     [client, notify],
   );
@@ -2147,6 +2400,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     filterRules,
     ingressStats,
     recentTriageResults,
+    globalSettings,
     activeSessionId,
     activeSession,
     activeBot,
@@ -2170,6 +2424,10 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     pendingItemByItemId,
     liveSessionIdByItemId,
     itemErrorsByItemId,
+    turnActivityUiByKey,
+    toggleTurnReasoningOpen,
+    toggleTurnToolsOpen,
+    toggleTurnToolDetailOpen,
     loadSessionHistory,
     previewTabs,
     activePreviewTabId,
@@ -2195,6 +2453,7 @@ export function TinaStoreProvider({ client: providedClient, children }: TinaStor
     createBot,
     updateBot,
     deleteBot,
+    updateGlobalSettings,
     createItem,
     updateItemStatus,
     closeItem,
@@ -2227,4 +2486,8 @@ export function useTinaStore(): TinaStoreValue {
     throw new Error('useTinaStore must be used inside TinaStoreProvider');
   }
   return ctx;
+}
+
+export function useOptionalTinaStore(): TinaStoreValue | null {
+  return useContext(TinaStoreContext);
 }

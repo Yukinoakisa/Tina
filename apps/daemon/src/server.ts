@@ -299,6 +299,10 @@ export class TinaDaemon {
         results: ingress.listRecentTriage(params),
       }))
       .register('usage.summary', (params) => store.getUsageSummary(params))
+      .register('settings.get', () => ({ settings: store.getGlobalSettings() }))
+      .register('settings.update', (params) => ({
+        settings: store.updateGlobalSettings(params),
+      }))
 
       // Preview Split Pane (safe read-only file & diff readers)
       .register('preview.readFile', (params) => readPreviewFile(params))
