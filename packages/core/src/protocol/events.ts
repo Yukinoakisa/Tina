@@ -7,6 +7,8 @@ import type {
   HarnessId,
   IngressPrefilterOutcome,
   Item,
+  ItemEvent,
+  ItemTinaWakeStatus,
   IsoTimestamp,
   MemoryDistillationWrite,
   MemoryInjectionSummary,
@@ -191,6 +193,17 @@ export type DaemonEvent =
   | {
       type: 'item.deleted';
       itemId: string;
+    }
+  | {
+      type: 'item.event_created';
+      itemId: string;
+      event: ItemEvent;
+    }
+  | {
+      type: 'item.tina_wake_status';
+      itemId: string;
+      status: ItemTinaWakeStatus;
+      error?: string;
     }
   | {
       type: 'item.message_synced';

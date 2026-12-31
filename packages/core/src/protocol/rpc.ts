@@ -19,6 +19,9 @@ import type {
   IngressProcessResult,
   Item,
   ItemCloseResult,
+  ItemEvent,
+  ItemEventAuthorRole,
+  ItemEventKind,
   ItemPriority,
   ItemStatus,
   MemoryInjectionSummary,
@@ -287,6 +290,34 @@ export interface RpcMethodMap {
   'items.get': {
     params: { itemId: string };
     result: { item: Item; approvals: Approval[] };
+  };
+  'items.events': {
+    params: { itemId: string };
+    result: { item: Item; events: ItemEvent[]; approvals: Approval[] };
+  };
+  'items.addEvent': {
+    params: {
+      itemId: string;
+      kind: ItemEventKind;
+      content: string;
+      authorRole?: ItemEventAuthorRole;
+      authorBotId?: string | null;
+      linkedSessionId?: string | null;
+      metadata?: Record<string, unknown> | null;
+    };
+    result: { event: ItemEvent };
+  };
+  'items.comment': {
+    params: {
+      itemId: string;
+      content: string;
+      attachments?: Array<{ path: string; mimeType?: string }>;
+    };
+    result: {
+      item: Item;
+      event: ItemEvent;
+      wakeTriggered: boolean;
+    };
   };
   'items.create': {
     params: {

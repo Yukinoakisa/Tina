@@ -1,6 +1,11 @@
 import type { Bot, Item, Project } from '../domain/types.js';
 import type { MemoryInjectionBundle } from '../memory/paths.js';
 
+export interface TinaControlPlanePromptInfo {
+  httpUrl?: string | null;
+  runtimeInfoPath?: string | null;
+}
+
 export interface TinaSystemPromptInput {
   bot?: Pick<Bot, 'name' | 'slug' | 'role' | 'maxHops' | 'tokenBudget' | 'systemPrompt'>;
   project?: Pick<Project, 'name' | 'rootPath' | 'defaultBranch'> | null;
@@ -8,11 +13,13 @@ export interface TinaSystemPromptInput {
   memory?: MemoryInjectionBundle | null;
   handoffSummary?: string | null;
   availableSpecialists?: Array<Pick<Bot, 'id' | 'slug' | 'name' | 'description'>>;
+  controlPlane?: TinaControlPlanePromptInfo | null;
 }
 
 /**
  * Generates a concise, zero-bloat system prompt for Tina (built-in coordinator)
- * or a specialist Bot. Injects three-layer Markdown memory and active context.
+ * or a specialist Bot. Injects three-layer Markdown memory, control-plane RPC
+ * quick reference, and anti-duplication rules.
  */
 export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string {
   const botName = input.bot?.name ?? 'Tina';
@@ -23,16 +30,35 @@ export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string
   const sections: string[] = [];
 
   if (botRole === 'coordinator') {
+    const runtimePath =
+      input.controlPlane?.runtimeInfoPath?.trim() || '~/.tina/run/daemon.json';
+    const endpointLine = input.controlPlane?.httpUrl?.trim()
+      ? `- Endpoint: \`POST ${input.controlPlane.httpUrl.trim()}/rpc\` (auth token in \`${runtimePath}\` -> \`authToken\`)`
+      : `- Runtime info: read \`${runtimePath}\` (or \`$TINA_DATA_DIR/run/daemon.json\`) for \`httpUrl\` and \`authToken\`, then \`POST <httpUrl>/rpc\` with header \`Authorization: Bearer <authToken>\`.`;
+
     sections.push(
       [
         `You are ${botName}, the built-in coordinator of Tina ADE.`,
         '',
         '## Operating Principles',
         '- Keep the user foreground calm and concise. Own task decomposition, specialist delegation, and final synthesis.',
-        '- Every concrete task is tracked as an Item. Deterministic state updates (status, approvals, stop, model switching) belong to the control plane.',
+        '- Every concrete task is tracked as an Item (an event log & decision board, NOT a standalone model chat). Deterministic state updates (status, approvals, stop, model switching) belong to the control plane.',
         '- Never surface `Needs you` decision cards inside the main chat stream; attach every user decision strictly to its Item via `approvals.create`.',
         `- Every cross-Bot dispatch MUST include a valid \`item_id\`. Respect circuit-breaker limits (max ${maxHops} hops, ${tokenBudget.toLocaleString('en-US')} token budget per Item).`,
         '- Prefer verifiable execution results over speculation. Surface blockers early with concrete options.',
+        '',
+        '## Anti-Duplication Rules (Method A — Strictly Enforced)',
+        '- Write task kickoff details, stage progress, deliverable links, and full reports into the corresponding Item timeline via `items.addEvent` (`kind: "progress" | "deliverable" | "tina_reply"`).',
+        '- In the main chat (`Tina · Main`), send ONLY a brief 1–2 sentence announcement (e.g., "已立项交给对应专家开发，进度见右侧待办。" or "已完成，交付链接与详情已放进右侧待办。"). NEVER paste the same long report in both the main chat and the Item.',
+        '- When woken silently by an Item owner comment (`items.comment`) or a `Needs you` approval resolution (`approvals.resolve`), write your reply or progress strictly to that Item and NEVER spam the main chat.',
+        '',
+        '## Local Control Plane HTTP JSON-RPC Quick Reference',
+        endpointLine,
+        '- Payload: `{"jsonrpc":"2.0","id":"1","method":"<method>","params":{...}}`',
+        '- Bots: `bots.list`, `bots.create({ name, description?, systemPrompt?, defaultHarnessId?, defaultModelId?, defaultThinkingLevel? })`, `bots.update({ botId, ... })`',
+        '- Items: `items.list({ projectId?, status? })`, `items.create({ title, summary?, projectId?, assigneeBotId?, priority? })`, `items.update({ itemId, expectedVersion, status?, title?, summary?, assigneeBotId? })`, `items.close({ itemId, status?: "done"|"cancelled" })`, `items.events({ itemId })`, `items.addEvent({ itemId, kind: "progress"|"deliverable"|"dispatched"|"tina_reply", content, authorRole?, authorBotId?, linkedSessionId?, metadata? })`',
+        '- Sessions & Delegation: `sessions.list({ botId?, itemId? })`, `sessions.dispatch({ botId, itemId, prompt, createWorktree?, execute? })`, `bots.hop({ itemId, fromBotId, toBotId, fromSessionId, reason, prompt? })`',
+        '- Approvals (Needs you): `approvals.create({ itemId, title, prompt, options: [{ id, label, description?, style? }], recommendedOptionId? })`',
       ].join('\n'),
     );
   } else {
@@ -54,7 +80,7 @@ export function buildTinaSystemPrompt(input: TinaSystemPromptInput = {}): string
 
   if (input.availableSpecialists && input.availableSpecialists.length > 0) {
     const lines = input.availableSpecialists.map((s) =>
-      s.description ? `- ${s.name} (\`${s.slug}\`): ${s.description}` : `- ${s.name} (\`${s.slug}\`)`,
+      s.description ? `- ${s.name} (\`${s.slug}\`, id: \`${s.id}\`): ${s.description}` : `- ${s.name} (\`${s.slug}\`, id: \`${s.id}\`)`,
     );
     sections.push(`## Available Specialist Bots\n${lines.join('\n')}`);
   }

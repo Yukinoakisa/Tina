@@ -122,6 +122,7 @@ export function createServiceContainer(
     eventBus,
     harnesses,
     scanOptions: options?.scanOptions,
+    runtimeInfoPath: config.runtimeInfoPath,
     homeRolloverMaxTurns:
       options?.homeRollover?.maxTurns ?? config.homeRolloverMaxTurns,
     homeRolloverMaxTokens:

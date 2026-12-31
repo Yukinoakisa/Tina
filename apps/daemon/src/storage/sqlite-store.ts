@@ -18,6 +18,7 @@ import {
   GUARDRAIL_MAX_HOPS_MIN,
   GUARDRAIL_TOKEN_BUDGET_MAX,
   GUARDRAIL_TOKEN_BUDGET_MIN,
+  itemEvents,
   items,
   projects,
   resolveBotMemoryPaths,
@@ -58,6 +59,10 @@ import {
   type GlobalSettings,
   type HarnessId,
   type Item,
+  type ItemEvent,
+  type ItemEventAuthorRole,
+  type ItemEventKind,
+  type ItemEventRow,
   type ItemPriority,
   type ItemRow,
   type ItemStatus,
@@ -720,6 +725,97 @@ export class TinaStore {
   deleteItem(itemId: string): boolean {
     const res = this.db.delete(items).where(eq(items.id, itemId)).run();
     return res.changes > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Item Events (append-only chronological timeline per Item)
+  // ---------------------------------------------------------------------------
+
+  createItemEvent(input: {
+    id?: string;
+    itemId: string;
+    kind: ItemEventKind;
+    authorRole?: ItemEventAuthorRole;
+    authorBotId?: string | null;
+    linkedSessionId?: string | null;
+    content: string;
+    metadata?: Record<string, unknown> | null;
+    createdAt?: string;
+  }): ItemEvent {
+    const existingItem = this.getItem(input.itemId);
+    if (!existingItem) {
+      throw new TinaError('NOT_FOUND', `Item not found: ${input.itemId}`);
+    }
+
+    const id = input.id ?? makeId('ievt');
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const resolvedAuthorBotId =
+      input.authorBotId && this.getBot(input.authorBotId) ? input.authorBotId : null;
+    const resolvedLinkedSessionId =
+      input.linkedSessionId && this.getSession(input.linkedSessionId)
+        ? input.linkedSessionId
+        : null;
+
+    this.db
+      .insert(itemEvents)
+      .values({
+        id,
+        itemId: input.itemId,
+        kind: input.kind,
+        authorRole: input.authorRole ?? 'system',
+        authorBotId: resolvedAuthorBotId,
+        linkedSessionId: resolvedLinkedSessionId,
+        content: input.content,
+        metadataJson:
+          input.metadata !== undefined && input.metadata !== null
+            ? JSON.stringify(input.metadata)
+            : null,
+        createdAt,
+      })
+      .run();
+
+    const row = this.db.select().from(itemEvents).where(eq(itemEvents.id, id)).get();
+    if (!row) {
+      throw new TinaError('INTERNAL_ERROR', 'Failed to load created item event');
+    }
+    return mapItemEvent(row);
+  }
+
+  listItemEvents(itemId: string): ItemEvent[] {
+    return this.db
+      .select()
+      .from(itemEvents)
+      .where(eq(itemEvents.itemId, itemId))
+      .orderBy(asc(itemEvents.createdAt), sql`rowid ASC`)
+      .all()
+      .map(mapItemEvent);
+  }
+
+  listItemEventAttachmentPaths(): string[] {
+    const rows = this.db
+      .select({ metadataJson: itemEvents.metadataJson })
+      .from(itemEvents)
+      .where(isNotNull(itemEvents.metadataJson))
+      .all();
+
+    const paths: string[] = [];
+    for (const row of rows) {
+      if (!row.metadataJson) continue;
+      const meta = safeJsonParse<Record<string, unknown> | null>(row.metadataJson, null);
+      const attachments = meta?.['attachments'];
+      if (!Array.isArray(attachments)) continue;
+      for (const att of attachments) {
+        if (
+          att &&
+          typeof att === 'object' &&
+          typeof (att as { path?: unknown }).path === 'string'
+        ) {
+          const p = (att as { path: string }).path.trim();
+          if (p) paths.push(p);
+        }
+      }
+    }
+    return paths;
   }
 
   // ---------------------------------------------------------------------------
@@ -2039,6 +2135,22 @@ function mapItem(row: ItemRow): Item {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     completedAt: row.completedAt,
+  };
+}
+
+function mapItemEvent(row: ItemEventRow): ItemEvent {
+  return {
+    id: row.id,
+    itemId: row.itemId,
+    kind: row.kind as ItemEventKind,
+    authorRole: row.authorRole as ItemEventAuthorRole,
+    authorBotId: row.authorBotId ?? null,
+    linkedSessionId: row.linkedSessionId ?? null,
+    content: row.content,
+    metadata: row.metadataJson
+      ? safeJsonParse<Record<string, unknown> | null>(row.metadataJson, null)
+      : null,
+    createdAt: row.createdAt,
   };
 }
 

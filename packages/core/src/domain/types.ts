@@ -108,6 +108,33 @@ export interface Item {
   completedAt: IsoTimestamp | null;
 }
 
+export type ItemEventKind =
+  | 'created'
+  | 'dispatched'
+  | 'progress'
+  | 'deliverable'
+  | 'owner_comment'
+  | 'tina_reply'
+  | 'approval_created'
+  | 'approval_resolved'
+  | 'status_changed';
+
+export type ItemEventAuthorRole = 'owner' | 'tina' | 'bot' | 'system';
+
+export type ItemTinaWakeStatus = 'running' | 'idle' | 'error';
+
+export interface ItemEvent {
+  id: string;
+  itemId: string;
+  kind: ItemEventKind;
+  authorRole: ItemEventAuthorRole;
+  authorBotId?: string | null;
+  linkedSessionId?: string | null;
+  content: string;
+  metadata?: Record<string, unknown> | null;
+  createdAt: IsoTimestamp;
+}
+
 export type BotRole = 'coordinator' | 'specialist' | 'triage';
 export type BotRuntimeStatus = 'idle' | 'running' | 'paused' | 'error';
 

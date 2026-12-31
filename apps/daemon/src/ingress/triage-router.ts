@@ -318,7 +318,7 @@ export class TriageRouter {
         classification.suggestedTitle?.trim() ||
         deriveItemTitle(message.text, message.conversationName);
       const summary = `Inbound from ${message.senderName || message.senderId} (${message.platform})`;
-      targetItem = this.deps.store.createItem({
+      const item = this.deps.store.createItem({
         title,
         summary,
         ownerBotId: TINA_SYSTEM_BOT_ID,
@@ -327,8 +327,26 @@ export class TriageRouter {
         sourceChannel: message.channelId,
         sourceRef: message.conversationId,
       });
+      targetItem = item;
       this.deps.eventBus.publish(
         { type: 'item.created', item: targetItem },
+        { itemId: targetItem.id, botId: TINA_SYSTEM_BOT_ID },
+      );
+      const createdEvent = this.deps.store.createItemEvent({
+        itemId: targetItem.id,
+        kind: 'created',
+        authorRole: 'system',
+        authorBotId: TINA_SYSTEM_BOT_ID,
+        content: `已由消息代理创建待办「${targetItem.title}」（${summary}）`,
+        metadata: {
+          source: 'ingress',
+          channelId: message.channelId,
+          platform: message.platform,
+        },
+        createdAt: processedAt,
+      });
+      this.deps.eventBus.publish(
+        { type: 'item.event_created', itemId: targetItem.id, event: createdEvent },
         { itemId: targetItem.id, botId: TINA_SYSTEM_BOT_ID },
       );
     }
@@ -431,6 +449,38 @@ export class TriageRouter {
       {
         itemId: targetItem.id,
         sessionId: itemSession.id,
+        botId: TINA_SYSTEM_BOT_ID,
+      },
+    );
+
+    const ingressEventContent = [
+      formattedInbound,
+      ...(replyDraft ? ['', `> 建议回复：${replyDraft}`] : []),
+    ].join('\n');
+    const ingressEvent = this.deps.store.createItemEvent({
+      itemId: targetItem.id,
+      kind: 'progress',
+      authorRole: 'system',
+      authorBotId: TINA_SYSTEM_BOT_ID,
+      content: ingressEventContent,
+      metadata: {
+        source: 'ingress',
+        decision,
+        channelId: message.channelId,
+        platform: message.platform,
+        messageId: message.messageId,
+        mergedCount: message.mergedCount,
+        replyDraft,
+      },
+    });
+    this.deps.eventBus.publish(
+      {
+        type: 'item.event_created',
+        itemId: targetItem.id,
+        event: ingressEvent,
+      },
+      {
+        itemId: targetItem.id,
         botId: TINA_SYSTEM_BOT_ID,
       },
     );

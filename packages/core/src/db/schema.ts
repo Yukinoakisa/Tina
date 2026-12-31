@@ -91,6 +91,30 @@ export const items = sqliteTable(
   ],
 );
 
+export const itemEvents = sqliteTable(
+  'item_events',
+  {
+    id: text('id').primaryKey(),
+    itemId: text('item_id')
+      .notNull()
+      .references(() => items.id, { onDelete: 'cascade' }),
+    kind: text('kind').notNull(),
+    authorRole: text('author_role').notNull().default('system'),
+    authorBotId: text('author_bot_id').references(() => bots.id, {
+      onDelete: 'set null',
+    }),
+    linkedSessionId: text('linked_session_id').references(() => sessions.id, {
+      onDelete: 'set null',
+    }),
+    content: text('content').notNull(),
+    metadataJson: text('metadata_json'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('item_events_item_created_idx').on(table.itemId, table.createdAt),
+  ],
+);
+
 export const sessions = sqliteTable(
   'sessions',
   {
@@ -402,6 +426,19 @@ export const SQLITE_DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS items_project_idx ON items (project_id);`,
   `CREATE INDEX IF NOT EXISTS items_owner_bot_idx ON items (owner_bot_id);`,
 
+  `CREATE TABLE IF NOT EXISTS item_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    author_role TEXT NOT NULL DEFAULT 'system',
+    author_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    linked_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    content TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS item_events_item_created_idx ON item_events (item_id, created_at);`,
+
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL,
     bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -574,6 +611,7 @@ export const schema = {
   projects,
   bots,
   items,
+  itemEvents,
   sessions,
   workers,
   approvals,
@@ -593,6 +631,8 @@ export type BotRow = typeof bots.$inferSelect;
 export type NewBotRow = typeof bots.$inferInsert;
 export type ItemRow = typeof items.$inferSelect;
 export type NewItemRow = typeof items.$inferInsert;
+export type ItemEventRow = typeof itemEvents.$inferSelect;
+export type NewItemEventRow = typeof itemEvents.$inferInsert;
 export type SessionRow = typeof sessions.$inferSelect;
 export type NewSessionRow = typeof sessions.$inferInsert;
 export type WorkerRow = typeof workers.$inferSelect;

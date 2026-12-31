@@ -19,11 +19,33 @@ import {
 } from '../src/index.js';
 
 describe('@tina/core schema & primitives', () => {
-  it('defines all 12 core SQLite tables (including settings), DDL statements, and key invariants', () => {
-    expect(Object.keys(schema)).toHaveLength(12);
+  it('defines all 13 core SQLite tables (including item_events and settings), DDL statements, and key invariants', () => {
+    expect(Object.keys(schema)).toHaveLength(13);
     expect(Object.keys(schema)).toContain('settings');
+    expect(Object.keys(schema)).toContain('itemEvents');
     expect(SQLITE_PRAGMAS).toContain('PRAGMA journal_mode = WAL;');
-    expect(SQLITE_DDL_STATEMENTS.length).toBeGreaterThanOrEqual(20);
+    expect(SQLITE_DDL_STATEMENTS.length).toBeGreaterThanOrEqual(22);
+
+    const itemEventsConfig = getTableConfig(schema.itemEvents);
+    const itemEventCols = itemEventsConfig.columns.map((c) => c.name);
+    expect(itemEventCols).toEqual(
+      expect.arrayContaining([
+        'id',
+        'item_id',
+        'kind',
+        'author_role',
+        'author_bot_id',
+        'linked_session_id',
+        'content',
+        'metadata_json',
+        'created_at',
+      ]),
+    );
+    expect(
+      itemEventsConfig.indexes.some(
+        (idx) => idx.config.name === 'item_events_item_created_idx',
+      ),
+    ).toBe(true);
 
     const itemsConfig = getTableConfig(schema.items);
     const itemColumnNames = itemsConfig.columns.map((c) => c.name);
@@ -170,7 +192,10 @@ describe('@tina/core schema & primitives', () => {
     expect(prompt).toContain('Always run pnpm typecheck before commit.');
     expect(prompt).toContain('Calm, concise coordinator.');
     expect(prompt).toContain('Monorepo using pnpm workspace and Drizzle ORM.');
-    expect(prompt).toContain('Builder (`builder`)');
+    expect(prompt).toContain('Builder (`builder`');
+    expect(prompt).toContain('Anti-Duplication Rules');
+    expect(prompt).toContain('items.addEvent');
+    expect(prompt).toContain('Local Control Plane HTTP JSON-RPC Quick Reference');
   });
 
   it('formats cross-engine handoff prompts with git state and turns', () => {

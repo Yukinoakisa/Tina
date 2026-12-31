@@ -53,6 +53,7 @@ export class TinaDaemon {
       (channelId, headers, rawBody) =>
         this.services.ingress.handleWebhook(channelId, headers, rawBody),
     );
+    this.services.controlPlane.setHttpUrlProvider(() => this.httpTransport.baseUrl);
   }
 
   get authToken(): string {
@@ -99,6 +100,10 @@ export class TinaDaemon {
     for (const worker of store.listWorkers()) {
       if (worker.worktreePath) allowedRoots.add(worker.worktreePath);
       if (worker.repoPath) allowedRoots.add(worker.repoPath);
+    }
+
+    for (const attPath of store.listItemEventAttachmentPaths()) {
+      allowedFiles.add(attPath);
     }
 
     if (sessionId) {
@@ -205,20 +210,17 @@ export class TinaDaemon {
         const approvals = store.listApprovals({ itemId: item.id });
         return { item, approvals };
       })
-      .register('items.create', (params) => {
-        const item = store.createItem(params);
-        eventBus.publish({ type: 'item.created', item }, { itemId: item.id });
-        return { item };
-      })
-      .register('items.update', async (params) => {
-        const before = store.getItem(params.itemId);
-        const item = store.updateItem(params);
-        eventBus.publish({ type: 'item.updated', item }, { itemId: item.id });
-        if (before && before.status !== 'done' && item.status === 'done') {
-          await controlPlane.closeItem({ itemId: item.id, status: 'done' });
-        }
-        return { item: store.getItem(item.id) ?? item };
-      })
+      .register('items.events', (params) => controlPlane.getItemEvents(params.itemId))
+      .register('items.addEvent', (params) => ({
+        event: controlPlane.addItemEvent(params),
+      }))
+      .register('items.comment', (params) => controlPlane.commentOnItem(params))
+      .register('items.create', (params) => ({
+        item: controlPlane.createItem(params),
+      }))
+      .register('items.update', async (params) => ({
+        item: await controlPlane.updateItem(params),
+      }))
       .register('items.delete', (params) => {
         const deleted = store.deleteItem(params.itemId);
         if (deleted) {
@@ -518,6 +520,7 @@ export class TinaDaemon {
   async stop(): Promise<void> {
     this.services.cronEngine.stop();
     await this.services.ingress.stop();
+    await this.services.controlPlane.dispose();
     await Promise.all([this.unixTransport.stop(), this.httpTransport.stop()]);
     await fs.rm(this.config.runtimeInfoPath, { force: true }).catch(() => undefined);
     this.services.store.close();
